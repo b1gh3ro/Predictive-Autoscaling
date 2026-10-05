@@ -163,7 +163,7 @@ Local Kubernetes:
 
     uv run pas cluster up        # ~6 min the first time, seconds afterwards
     uv run pas cluster status
-    uv run pas smoke --host-port 8000
+    uv run pas smoke --target cluster
     kubectl --context kind-pas -n llm scale deployment/llm-server --replicas=3
     uv run python scripts/stage2/load_spread.py 12        # how requests spread over pods
     uv run python scripts/stage2/scaledown_inflight.py    # what scale-down does to running requests

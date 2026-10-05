@@ -93,6 +93,10 @@ class ModelServerBackend(ABC):
     metric_map: dict[Metric, str] = {}
     # Each backend sets this to its own BackendParams subclass.
     Params: type[BackendParams] = BackendParams
+    # Startup phases as seen in the server's own log, in order: (phase, text of
+    # the log line that ENDS that phase). The startup profiler measures the time
+    # between consecutive markers, so each backend only declares its markers.
+    startup_log_markers: list[tuple[str, str]] = []
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -107,6 +111,14 @@ class ModelServerBackend(ABC):
     @abstractmethod
     def max_concurrency(self) -> int:
         """Most requests one replica processes at once (its batch limit); more get queued."""
+
+    @abstractmethod
+    def tokenize_request(self, text: str) -> tuple[str, dict]:
+        """(path, JSON body) asking the server to tokenize `text` with the model's own tokenizer."""
+
+    @abstractmethod
+    def token_count(self, response: dict) -> int:
+        """Number of tokens in the server's answer to tokenize_request."""
 
     def completion_request(self, prompt: str, max_tokens: int, ignore_eos: bool = True) -> tuple[str, dict]:
         """(path, JSON body) for a streaming completion of exactly `max_tokens` tokens.

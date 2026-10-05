@@ -1,0 +1,54 @@
+"""The profile file: what we measured about one model on one kind of hardware, machine-readable.
+
+    profiles/<hardware.profile>/<model.name>.yaml
+
+It has one section per measurement (`startup`, `capacity`). Each `pas profile`
+command rewrites only its own section and records which results folder the
+numbers came from. Autoscalers (capacity per replica, startup time) and the
+Phase 3 simulator read this file. It is committed to git; the raw
+per-request data in results/ is not.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+from pas.config import REPO_ROOT, Config
+
+
+def profile_path(cfg: Config) -> Path:
+    return REPO_ROOT / cfg.profiling.profiles_dir / cfg.hardware.profile / f"{cfg.model.name}.yaml"
+
+
+def load_profile(cfg: Config) -> dict:
+    path = profile_path(cfg)
+    return yaml.safe_load(path.read_text()) if path.exists() else {}
+
+
+def update_profile(cfg: Config, section: list[str], data: dict, source: Path) -> Path:
+    """Replace one (possibly nested) section of the profile file, keeping everything else.
+
+    section=["startup", "warm_page_cache"] replaces profile["startup"]["warm_page_cache"].
+    """
+    profile = load_profile(cfg)
+    profile.update({
+        "hardware": cfg.hardware.profile,
+        "model": cfg.model.name,
+        "backend": {"kind": cfg.backend.kind, "image": cfg.backend.image, "params": cfg.backend.params},
+        "cpus_per_replica": cfg.hardware.cpus_per_replica,
+    })
+    parent = profile
+    for key in section[:-1]:
+        parent = parent.setdefault(key, {})
+    parent[section[-1]] = {
+        "measured_at": datetime.now().isoformat(timespec="seconds"),
+        "source": str(source.relative_to(REPO_ROOT)),   # results folder holding the raw data
+        **data,
+    }
+    path = profile_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(profile, sort_keys=False))
+    return path

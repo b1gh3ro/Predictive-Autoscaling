@@ -1,0 +1,156 @@
+"""Stage 3 tests: statistics, load-generation helpers, results folders, profile file,
+startup-phase arithmetic and log parsing, emulated startup delay. No cluster needed."""
+
+import json
+import random
+import subprocess
+
+import pytest
+
+from pas.config import load_config, server_url
+from pas.deploy.manifests import EMULATED_DELAY_CONTAINER, llm_manifests
+from pas.loadgen import poisson_arrivals, step_summary
+from pas.stats import percentile, summarize
+
+
+def test_percentile_matches_linear_interpolation():
+    v = [1.0, 2.0, 3.0, 4.0]
+    assert percentile(v, 0) == 1.0 and percentile(v, 100) == 4.0
+    assert percentile(v, 50) == 2.5            # halfway between 2 and 3
+    assert percentile(v, 25) == pytest.approx(1.75)
+
+
+def test_summarize_ignores_none_and_handles_empty():
+    s = summarize([3.0, None, 1.0, 2.0])
+    assert s["n"] == 3 and s["p50"] == 2.0 and s["min"] == 1.0 and s["max"] == 3.0
+    assert s["std"] == pytest.approx(1.0)
+    assert summarize([]) == {"n": 0}
+
+
+def test_poisson_arrivals_rate_and_reproducibility():
+    a = poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)
+    assert a == poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)   # same seed, same schedule
+    assert all(0 < x < 200 for x in a) and a == sorted(a)
+    assert 1800 < len(a) < 2200                                            # ~ rate * duration
+    gaps = [b - a_ for a_, b in zip(a, a[1:], strict=False)]
+    assert sum(gaps) / len(gaps) == pytest.approx(0.1, rel=0.1)           # mean gap = 1 / rate
+
+
+def _rec(sent, e2e, tokens=10, ok=True, ttft=0.1, tpot=0.01):
+    return {"sent_at": sent, "e2e_s": e2e, "ok": ok, "completion_tokens": tokens, "prompt_tokens": 5,
+            "ttft_s": ttft, "tpot_s": tpot}
+
+
+def test_step_summary_throughput_uses_wall_time():
+    s = step_summary([_rec(0.0, 1.0), _rec(1.0, 1.0), _rec(0.5, 0.2, ok=False)])
+    assert s["requests"] == 3 and s["ok"] == 2 and s["errors"] == 1
+    assert s["wall_s"] == pytest.approx(2.0)          # first send at 0, last finish at 2
+    assert s["output_tok_per_s"] == pytest.approx(10.0)
+    assert step_summary([_rec(0, 1, ok=False)])["ok"] == 0
+
+
+def test_server_url_targets():
+    cfg = load_config()
+    assert server_url(cfg, "local") == f"http://localhost:{cfg.backend.local_host_port}"
+    assert server_url(cfg, "cluster") == f"http://localhost:{cfg.cluster.llm_host_port}"
+
+
+def test_emulated_delay_adds_init_container_only_when_set():
+    def pod(cfg):
+        return next(o for o in llm_manifests(cfg) if o["kind"] == "Deployment")["spec"]["template"]["spec"]
+
+    assert pod(load_config())["initContainers"] == []
+    init = pod(load_config(sets=["cluster.emulated_startup_delay_s=45"]))["initContainers"]
+    assert len(init) == 1 and init[0]["name"] == EMULATED_DELAY_CONTAINER
+    assert init[0]["command"] == ["sh", "-c", "sleep 45"]
+    # It must hold the same resources as the server: the point is to emulate a replica that costs while loading.
+    main = pod(load_config())["containers"][0]
+    assert init[0]["resources"] == main["resources"]
+
+
+def test_run_dir_never_overwrites(tmp_path, monkeypatch):
+    from pas import results
+
+    monkeypatch.setattr(results, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(results, "environment_snapshot", lambda cfg: {"stub": True})
+    cfg = load_config(sets=["experiment.name=t"])
+    a, b = results.RunDir(cfg, "x"), results.RunDir(cfg, "x")    # same second -> must not collide
+    assert a.path != b.path and a.path.exists() and b.path.exists()
+    assert (a.path / "config.yaml").exists()
+    a.append_jsonl("r.jsonl", {"i": 1})
+    a.append_jsonl("r.jsonl", {"i": 2})
+    assert [json.loads(x)["i"] for x in (a.path / "r.jsonl").read_text().splitlines()] == [1, 2]
+
+
+def test_require_ac_power(monkeypatch):
+    from pas import results
+    from pas.util import PasError
+
+    monkeypatch.setattr(results, "power_source", lambda: "battery")
+    with pytest.raises(PasError):
+        results.require_ac_power(load_config())
+    assert results.require_ac_power(load_config(sets=["experiment.require_ac_power=false"])) == "battery"
+
+
+def test_update_profile_replaces_only_its_section(tmp_path, monkeypatch):
+    from pas.profiling import store
+
+    monkeypatch.setattr(store, "REPO_ROOT", tmp_path)
+    cfg = load_config()
+    src = tmp_path / "results" / "run1"
+    src.mkdir(parents=True)
+    store.update_profile(cfg, ["startup", "warm"], {"x": 1}, src)
+    store.update_profile(cfg, ["startup", "cold"], {"x": 2}, src)
+    store.update_profile(cfg, ["capacity"], {"y": 3}, src)
+    store.update_profile(cfg, ["startup", "warm"], {"x": 4}, src)   # re-measure one condition
+    p = store.load_profile(cfg)
+    assert p["startup"]["warm"]["x"] == 4 and p["startup"]["cold"]["x"] == 2 and p["capacity"]["y"] == 3
+    assert p["startup"]["warm"]["source"] == "results/run1" and p["model"] == cfg.model.name
+
+
+def test_startup_phases_are_consecutive_and_sum_to_total():
+    from pas.profiling.startup import _phases
+
+    markers = [("a", "x"), ("b", "y")]
+    t = {"scale": 100.0, "created": 100.2, "scheduled": 100.3, "init_done": 105.3, "ready": 109.0}
+    logs = {"process_start": 106.0, "a": 107.0, "b": 108.5}
+    p = _phases(t, logs, markers, first_token_at=109.4)
+    assert list(p)[:8] == ["api", "scheduling", "init_emulated_delay", "container_start", "a", "b",
+                           "ready_detection", "first_token"]
+    assert p["init_emulated_delay"] == pytest.approx(5.0) and p["b"] == pytest.approx(1.5)
+    assert sum(p[k] for k in list(p)[:8]) == pytest.approx(p["total_to_first_token"])
+    assert p["total_to_ready"] == pytest.approx(9.0)
+
+
+def test_startup_log_parsing(monkeypatch):
+    from pas.profiling import startup
+    from pas.util import PasError
+
+    log = ("2026-10-05T20:17:12.128141163Z warn: something\n"
+           "2026-10-05T20:17:12.143519089Z I srv load_model: loading model '/models/x.gguf'\n"
+           "2026-10-05T20:17:12.914344318Z I srv load_model: initializing, n_slots = 4\n"
+           "2026-10-05T20:17:12.937340717Z I srv llama_server: model loaded\n"
+           "2026-10-05T20:17:12.937401311Z I srv llama_server: listening on http://0.0.0.0:8080\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=log))
+    cfg = load_config()
+    from pas.backends import get_backend
+    markers = get_backend(cfg).startup_log_markers
+    times = startup._log_times(cfg, "pod", markers)
+    assert times["weights_load"] - times["runtime_init"] == pytest.approx(0.770825, abs=1e-5)
+    assert times["process_start"] < times["runtime_init"]
+    with pytest.raises(PasError):   # a missing marker must fail loudly, not give a wrong phase
+        startup._log_times(cfg, "pod", markers + [("never", "no such line")])
+
+
+def test_prompt_factory_reaches_exact_length():
+    """Fake tokenizer: words count 1 token, except 'information' = 2. The factory must land exactly."""
+    from pas.backends import get_backend
+    from pas.prompts import PromptFactory
+
+    pf = PromptFactory("http://unused", get_backend(load_config()), seed=3)
+    pf._count = lambda client, text: sum(2 if w == "information" else 1 for w in text.split())
+    pf.rng = random.Random(3)
+    for n in (1, 5, 64, 300):
+        assert pf._count(None, pf.make(n)) == n
+    prompts = pf.make_many(20, 5)
+    assert len(set(prompts)) == 5    # distinct: no shared prefixes for a prefix cache to exploit

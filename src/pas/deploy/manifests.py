@@ -98,6 +98,31 @@ def scrape_pool_prefix(cfg: Config) -> str:
     return f"podMonitor/{cfg.cluster.namespace}/{APP}/"
 
 
+EMULATED_DELAY_CONTAINER = "emulated-startup-delay"
+
+
+def _init_containers(cfg: Config, image: str, resources: dict) -> list[dict]:
+    """Optional init container that emulates a slow (GPU-like) startup. Empty when the delay is 0.
+
+    Kubernetes runs init containers to completion, in order, before starting
+    the main container, and the pod already holds its reserved resources
+    meanwhile. A container that just sleeps N seconds is therefore a faithful
+    stand-in for "a replica that costs money but can't serve yet", which is
+    what a GPU replica is while loading ~50 s+ of weights. It reuses the
+    server image (already on the node) with `sh -c sleep`.
+    """
+    delay = cfg.cluster.emulated_startup_delay_s
+    if delay <= 0:
+        return []
+    return [{
+        "name": EMULATED_DELAY_CONTAINER,
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": ["sh", "-c", f"sleep {delay:g}"],   # override the image's entrypoint (llama-server)
+        "resources": {"requests": resources, "limits": resources},
+    }]
+
+
 def llm_manifests(cfg: Config) -> list[dict]:
     spec = get_backend(cfg).container_spec()
     grace_s, lifecycle = _scale_down_behavior(cfg)
@@ -128,6 +153,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
                     # since termination began. See _scale_down_behavior. FLAG
                     # for months 5+: migrate/replay hook in here.
                     "terminationGracePeriodSeconds": grace_s,
+                    "initContainers": _init_containers(cfg, spec.image, resources),
                     "containers": [{
                         "name": "server",
                         "image": spec.image,

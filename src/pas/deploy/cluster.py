@@ -75,6 +75,16 @@ def wait_rollout(cfg: Config, timeout_s: int = 180) -> None:
 
 # ------------------------------------------------------------ cluster state
 
+def apply_model_server(cfg: Config, manifests: list[dict] | None = None) -> None:
+    """Make the model-server objects match `cfg` (kubectl apply), then wait for the rollout.
+
+    Measurements call this first, so the replicas they measure were deployed
+    from exactly the config saved with their results.
+    """
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*(manifests or llm_manifests(cfg))))
+    wait_rollout(cfg)
+
+
 def cluster_drift(cfg: Config) -> list[str]:
     """Settings kind fixes at creation time that differ between the config and the live cluster.
 
@@ -140,14 +150,47 @@ def load_image(cfg: Config, image: str) -> None:
         raise PasError(f"import reported success but {image} is not in the node")
 
 
-def ready_pods(cfg: Config) -> set[str]:
-    """Names of model-server pods that are Ready and not shutting down."""
+def pods(cfg: Config) -> list[dict]:
+    """All model-server pods, as Kubernetes JSON objects (including ones starting or terminating)."""
     out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}", "-o", "json"),
               echo=False, capture=True).stdout
-    # A terminating (draining) pod can still report Ready=True; it's on its way out, so skip it.
-    return {p["metadata"]["name"] for p in json.loads(out)["items"]
-            if "deletionTimestamp" not in p["metadata"]
-            and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))}
+    return json.loads(out)["items"]
+
+
+def is_ready(pod: dict) -> bool:
+    """Ready condition is True and the pod is not shutting down.
+
+    A terminating (draining) pod can still report Ready=True; it's on its way out, so it doesn't count.
+    """
+    return ("deletionTimestamp" not in pod["metadata"]
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", [])))
+
+
+def ready_pods(cfg: Config) -> set[str]:
+    """Names of model-server pods that are Ready and not shutting down."""
+    return {p["metadata"]["name"] for p in pods(cfg) if is_ready(p)}
+
+
+def wait_settled(cfg: Config, replicas: int, timeout_s: float = 300) -> None:
+    """Scale to `replicas` and wait until exactly that many pods exist, all ready, none terminating."""
+    scale(cfg, replicas)
+
+    def settled() -> bool:
+        current = pods(cfg)
+        return len(current) == replicas and all(is_ready(p) for p in current)
+
+    if not wait_until(settled, timeout_s, interval_s=0.5, retry_on=(subprocess.CalledProcessError,)):
+        raise PasError(f"deployment did not settle at {replicas} ready replicas within {timeout_s:g}s")
+
+
+def drop_page_cache(cfg: Config) -> None:
+    """Make Linux forget cached file contents (including the model file), so the next read hits the disk.
+
+    The kind node is a privileged container sharing the kernel with WSL, so
+    this clears the cache of the whole WSL VM. It's harmless, just slower afterwards.
+    """
+    run(["docker", "exec", node_container(cfg), "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"],
+        echo=False, capture=True)
 
 
 def scrape_targets(cfg: Config) -> dict[str, str]:
@@ -199,7 +242,7 @@ def up(cfg: Config) -> None:
     manifests = llm_manifests(cfg)
     dashboard = monitoring.dashboard_configmap(cfg)
 
-    print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
+    print("[1/6] kind cluster (a Kubernetes node running as a Docker container)")
     if cluster_exists(cfg):
         print(f"  cluster '{c.name}' already exists, keeping it")
         drift = cluster_drift(cfg)
@@ -214,7 +257,7 @@ def up(cfg: Config) -> None:
                      echo=False, capture=True).stdout.strip()
     print(f"  node image: {node_image}")
 
-    print("[2/7] load the model-server image into the node (so pods never download it)")
+    print("[2/6] load the model-server image into the node (so pods never download it)")
     image = cfg.backend.image
     if image_in_node(cfg, image):
         print(f"  {image} already in node")
@@ -223,7 +266,7 @@ def up(cfg: Config) -> None:
             run(["docker", "pull", image])
         load_image(cfg, image)
 
-    print("[3/7] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
+    print("[3/6] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
     run(["helm", "repo", "add", *HELM_REPO, "--force-update"], echo=False, capture=True)
     with _yaml_file(monitoring.helm_values(cfg)) as values:
         run(["helm", "upgrade", "--install", monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack",
@@ -231,22 +274,20 @@ def up(cfg: Config) -> None:
              "--namespace", monitoring.NAMESPACE, "--create-namespace",
              "-f", values, "--wait", "--timeout", "10m"])
 
-    print("[4/7] Grafana dashboard")
+    print("[4/6] Grafana dashboard")
     run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(dashboard))
 
-    print("[5/7] model server: Namespace, Deployment, Service, PodMonitor")
-    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*manifests))
+    print("[5/6] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
+    apply_model_server(cfg, manifests)
 
-    print("[6/7] wait until the replicas are ready")
-    wait_rollout(cfg)
 
-    print("[7/7] wait until Prometheus is actually scraping every model-server pod")
+    print("[6/6] wait until Prometheus is actually scraping every model-server pod")
     if not wait_for_scrape_targets(cfg):
         raise PasError("Prometheus is not scraping all model-server pods yet; dashboards would be empty")
 
     print(f"""
 ready.
-  model server (via Service) : http://localhost:{c.llm_host_port}      try: uv run pas smoke --host-port {c.llm_host_port}
+  model server (via Service) : http://localhost:{c.llm_host_port}      try: uv run pas smoke --target cluster
   Prometheus                 : http://localhost:{c.prometheus_host_port}
   Grafana                    : http://localhost:{c.grafana_host_port}/d/{monitoring.DASHBOARD_UID}   (no login)
   scale by hand              : {" ".join(kubectl(cfg, "-n", c.namespace, "scale", f"deployment/{APP}", "--replicas=3"))}""")

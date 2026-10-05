@@ -13,6 +13,13 @@ Stage 2 commands (local Kubernetes):
   pas cluster render  print all generated Kubernetes YAML (read this to learn)
   pas cluster down    delete the whole cluster
 
+Stage 3 commands (measurements; results go to results/, summaries to profiles/):
+  pas profile startup   time each phase of a replica's startup, over many runs
+  pas profile capacity  load sweep on one replica: throughput and latency vs load
+
+`--target local` (default) talks to the `pas serve` container;
+`--target cluster` talks to the Kubernetes Service.
+
 Every command takes `-c FILE` (repeatable override files) and
 `--set key.path=value` (repeatable), so it uses the same config system as
 experiments.
@@ -32,15 +39,11 @@ import pydantic
 from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.client import REQUEST_TIMEOUT_S, stream_completion
-from pas.config import Config, dump_config, load_config
+from pas.config import Config, dump_config, load_config, server_url
 from pas.metrics import parse_prometheus_text
 from pas.util import PasError, run, wait_until
 
 CONTAINER = "pas-local"   # name of the single local `pas serve` container
-
-
-def _base_url(args) -> str:
-    return f"http://localhost:{args.host_port}"
 
 
 def cmd_config(cfg: Config, args) -> None:
@@ -71,9 +74,11 @@ def cmd_serve(cfg: Config, args) -> None:
     run(["docker", "rm", "-f", CONTAINER], echo=False, capture=True, check=False)   # replace any previous one
     cmd = [
         "docker", "run", "-d", "--name", CONTAINER,
-        "-p", f"{args.host_port}:{spec.port}",
+        "-p", f"{cfg.backend.local_host_port}:{spec.port}",
         # Same CPU budget the Kubernetes pod gets, so local and cluster numbers are comparable.
         f"--cpus={cfg.hardware.cpus_per_replica:g}",
+        # Optionally pin to specific CPUs, e.g. to compare performance and efficiency cores.
+        *([f"--cpuset-cpus={cfg.hardware.cpuset}"] if cfg.hardware.cpuset else []),
         "-v", f"{model_path.parent}:{spec.model_mount}:ro",
         *[f"-e{k}={v}" for k, v in spec.env.items()],
         spec.image, *spec.args,
@@ -83,13 +88,14 @@ def cmd_serve(cfg: Config, args) -> None:
     t_started = time.perf_counter() - t0
     # Poll the health endpoint. This is a crude version of the Stage 3
     # cold-start breakdown: "container started" vs "model ready to serve".
-    health = _base_url(args) + spec.health_path
+    url = server_url(cfg, "local")
+    health = url + spec.health_path
     # A connection error just means the server isn't listening yet.
     if not wait_until(lambda: httpx.get(health, timeout=1).status_code == 200,
                       timeout_s=args.timeout, interval_s=0.1, retry_on=(httpx.HTTPError,)):
         raise PasError(f"server did not become ready in {args.timeout:g}s; see: docker logs {CONTAINER}")
     print(f"container started in {t_started:.2f}s, ready (health 200) after {time.perf_counter() - t0:.2f}s")
-    print(f"serving at {_base_url(args)}  (metrics: {_base_url(args)}{spec.metrics_path})")
+    print(f"serving at {url}  (metrics: {url}{spec.metrics_path})")
 
 
 def cmd_stop(cfg: Config, args) -> None:
@@ -100,7 +106,7 @@ def cmd_stop(cfg: Config, args) -> None:
 async def _smoke(cfg: Config, args) -> None:
     backend = get_backend(cfg)
     spec = backend.container_spec()
-    base = _base_url(args)
+    base = server_url(cfg, args.target)
     # One TCP connection, reused for all three calls. A Kubernetes Service
     # (kube-proxy) picks a backend pod per *connection*, not per request, so
     # this keeps metrics-before, the request and metrics-after on the same pod.
@@ -160,11 +166,21 @@ def cmd_cluster(cfg: Config, args) -> None:
         {"up": cluster.up, "down": cluster.down, "status": cluster.status}[args.action](cfg)
 
 
+def cmd_profile(cfg: Config, args) -> None:
+    if args.what == "startup":
+        from pas.profiling.startup import profile_startup
+        profile_startup(cfg)
+    else:
+        from pas.profiling.capacity import profile_capacity
+        profile_capacity(cfg, args.target)
+
+
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-c", "--config", action="append", default=[], help="override YAML file (repeatable)")
     common.add_argument("--set", action="append", default=[], help="override one value: key.path=value (repeatable)")
-    common.add_argument("--host-port", type=int, default=18080, help="localhost port of the model server to use")
+    common.add_argument("--target", choices=["local", "cluster"], default="local",
+                        help="which model server to talk to: the `pas serve` container or the Kubernetes Service")
 
     p = argparse.ArgumentParser(prog="pas", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -181,6 +197,9 @@ def main(argv: list[str] | None = None) -> int:
     cl = sub.add_parser("cluster", parents=[common])
     cl.add_argument("action", choices=["up", "down", "status", "render"])
     cl.set_defaults(fn=cmd_cluster)
+    pr = sub.add_parser("profile", parents=[common])
+    pr.add_argument("what", choices=["startup", "capacity"])
+    pr.set_defaults(fn=cmd_profile)
 
     args = p.parse_args(argv)
     try:

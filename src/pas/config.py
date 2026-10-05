@@ -42,6 +42,7 @@ class ExperimentCfg(_Strict):
     name: str
     seed: int
     results_dir: str
+    require_ac_power: bool
 
 
 class ModelCfg(_Strict):
@@ -63,6 +64,7 @@ class ModelCfg(_Strict):
 
 class BackendCfg(_Strict):
     kind: str
+    local_host_port: int
     image: str
     port: int
     # Backend-specific knobs. Each backend validates them with its own schema
@@ -74,6 +76,7 @@ class HardwareCfg(_Strict):
     profile: str
     cpus_per_replica: float = Field(gt=0)
     memory_per_replica: str
+    cpuset: str | None
 
 
 class ClusterCfg(_Strict):
@@ -90,6 +93,7 @@ class ClusterCfg(_Strict):
     prometheus_host_port: int
     grafana_host_port: int
     monitoring_chart_version: str
+    emulated_startup_delay_s: float = Field(ge=0)
 
     @model_validator(mode="after")
     def _replica_bounds(self) -> ClusterCfg:
@@ -121,6 +125,27 @@ class SloCfg(_Strict):
     tpot_ms: float
 
 
+class StartupProfilingCfg(_Strict):
+    runs: int = Field(ge=1)
+    drop_page_cache: bool
+    probe_output_tokens: int = Field(ge=2)   # >= 2 so TPOT is defined
+
+
+class CapacityProfilingCfg(_Strict):
+    mixes: list[tuple[int, int]] = Field(min_length=1)   # (input tokens, output tokens)
+    concurrency: list[int] = Field(min_length=1)
+    step_duration_s: float = Field(gt=0)
+    rate_fractions: list[float] = Field(min_length=1)
+    rate_step_duration_s: float = Field(gt=0)
+    settle_s: float = Field(ge=0)
+
+
+class ProfilingCfg(_Strict):
+    profiles_dir: str
+    startup: StartupProfilingCfg
+    capacity: CapacityProfilingCfg
+
+
 class PluginCfg(_Strict):
     """Selects one implementation of a pluggable interface, plus its knobs."""
 
@@ -136,10 +161,21 @@ class Config(_Strict):
     cluster: ClusterCfg
     trace: TraceCfg
     slo: SloCfg
+    profiling: ProfilingCfg
     autoscaler: PluginCfg
     victim_selection: PluginCfg
     routing: PluginCfg
     request_action: PluginCfg
+
+
+def server_url(cfg: Config, target: str) -> str:
+    """Base URL of the model server to talk to.
+
+    target "local"   = the single `pas serve` Docker container
+    target "cluster" = the Kubernetes Service, which spreads requests over all replicas
+    """
+    port = {"local": cfg.backend.local_host_port, "cluster": cfg.cluster.llm_host_port}[target]
+    return f"http://localhost:{port}"
 
 
 def deep_merge(base: dict, override: dict) -> dict:

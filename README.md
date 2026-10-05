@@ -62,7 +62,7 @@ uv run pas smoke -c configs/my-override.yaml --max-tokens 256
 uv run pas cluster render        # read the generated YAML
 uv run pas cluster up            # kind + Prometheus + Grafana + model server (first run takes a few minutes)
 uv run pas cluster status
-uv run pas smoke --host-port 8000                           # request through the Kubernetes Service
+uv run pas smoke --target cluster                           # request through the Kubernetes Service
 kubectl --context kind-pas -n llm scale deployment/llm-server --replicas=3
 uv run pas cluster down          # delete everything
 ```

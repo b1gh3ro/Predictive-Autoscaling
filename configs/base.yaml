@@ -8,7 +8,10 @@
 experiment:
   name: default
   seed: 0
-  results_dir: results          # each run writes results/<timestamp>_<name>/ (never overwritten)
+  results_dir: results          # each run writes results/<timestamp>_<kind>_<name>/ (never overwritten)
+  # Refuse to measure on battery: Windows throttles the CPU, which changed
+  # TTFT by 3x and TPOT by 1.5x in our tests (NOTES.md, 2026-10-04).
+  require_ac_power: true
 
 model:
   name: qwen2.5-0.5b-instruct
@@ -22,6 +25,7 @@ backend:
   # backend-specific flags, endpoints and metric names; everything else in the
   # repo talks to it through pas.backends.base.ModelServerBackend.
   kind: llamacpp
+  local_host_port: 18080        # localhost port of the single `pas serve` replica (--target local)
   # Pinned build (b11382). The plain `:server` tag is rebuilt daily, which would
   # silently change performance between experiments.
   image: ghcr.io/ggml-org/llama.cpp:server-b11382
@@ -41,7 +45,11 @@ backend:
 hardware:
   profile: laptop-cpu           # later: a100-80g, h100-80g, ... (selects capacity/startup profiles)
   cpus_per_replica: 4           # Kubernetes CPU request/limit per model-server pod (Stage 2)
-  memory_per_replica: 1Gi       # (Stage 2)
+  memory_per_replica: 1Gi
+  # Pin the local `pas serve` replica to specific CPUs (docker --cpuset-cpus),
+  # e.g. "0-3" or "12-15". null = no pinning. Used to compare performance
+  # cores with efficiency cores. Not applied in Kubernetes.
+  cpuset: null
 
 cluster:
   provider: kind
@@ -60,6 +68,12 @@ cluster:
   prometheus_host_port: 9090
   grafana_host_port: 3000
   monitoring_chart_version: "91.9.0"   # kube-prometheus-stack Helm chart (pinned)
+  # EMULATION, off by default. Each new replica first runs an init container
+  # that sleeps this long while already holding its CPUs, the way a GPU replica
+  # holds its GPU while loading weights for ~50 s or more. Laptop startup is
+  # ~2 s, so without this, scale-up lateness barely exists here. Results with
+  # a non-zero value must be labelled as emulated.
+  emulated_startup_delay_s: 0
 
 trace:                          # (Stage 4)
   name: burstgpt
@@ -74,6 +88,23 @@ trace:                          # (Stage 4)
 slo:
   ttft_ms: 2000                 # laptop CPU numbers; re-set per hardware profile
   tpot_ms: 200
+
+profiling:                      # `pas profile startup|capacity` (Stage 3)
+  profiles_dir: profiles        # machine-readable results: profiles/<hardware>/<model>.yaml (committed)
+  startup:
+    runs: 10                    # replicas started per condition; report median and spread, never one run
+    drop_page_cache: false      # true: evict the model file from RAM before each start (cold disk read)
+    probe_output_tokens: 16     # output length of the first/second request sent to each new replica
+  capacity:
+    # (input tokens, output tokens) request shapes to profile.
+    mixes: [[128, 128], [512, 128], [1024, 64], [128, 512]]
+    concurrency: [1, 2, 3, 4, 6, 8]   # closed loop: N clients, each sending back to back
+    step_duration_s: 30
+    # Open loop: Poisson arrivals at these fractions of the best closed-loop
+    # request rate, to find where p95 TTFT/TPOT cross the SLO.
+    rate_fractions: [0.25, 0.5, 0.75, 0.9, 1.0, 1.2]
+    rate_step_duration_s: 45
+    settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
 
 autoscaler:                     # (Stage 5-6)
   policy: static                # static | hpa | keda | ewma_ucb | oracle

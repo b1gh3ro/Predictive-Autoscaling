@@ -37,6 +37,13 @@ class LlamaCppParams(BackendParams):
 class LlamaCppBackend(ModelServerBackend):
     name = "llamacpp"
     Params = LlamaCppParams
+    # Verified against the b11382 log (NOTES.md, Stage 3).
+    startup_log_markers = [
+        ("runtime_init", "load_model: loading model"),     # process start -> starts reading the model
+        ("weights_load", "load_model: initializing"),      # read/mmap weights, parse vocabulary
+        ("context_init", "llama_server: model loaded"),    # threads, KV cache, warmup pass
+        ("http_start", "llama_server: listening on"),      # HTTP server up
+    ]
     metric_map = {
         Metric.RUNNING: "llamacpp:requests_processing",
         Metric.WAITING: "llamacpp:requests_deferred",
@@ -47,6 +54,12 @@ class LlamaCppBackend(ModelServerBackend):
     @property
     def max_concurrency(self) -> int:
         return self.params.parallel
+
+    def tokenize_request(self, text: str) -> tuple[str, dict]:
+        return "/tokenize", {"content": text}
+
+    def token_count(self, response: dict) -> int:
+        return len(response["tokens"])
 
     def container_spec(self) -> ContainerSpec:
         p = self.params
