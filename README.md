@@ -24,8 +24,12 @@ src/pas/
     manifests.py         kind cluster config, Deployment, Service, PodMonitor
     monitoring.py        kube-prometheus-stack Helm values, Grafana dashboard
     cluster.py           `pas cluster up|down|status|render`
+  util.py                PasError, run() for shell commands, wait_until() polling
+  prom.py                Prometheus HTTP API client
   cli.py                 `pas` command
-tests/                   unit tests (no Docker needed)
+tests/                   unit tests (no Docker needed), incl. docs coverage check
+scripts/stage2/          experiment scripts behind the Stage 2 findings
+docs/walkthrough/        line-by-line code walkthrough
 data/                    models, traces (gitignored, on the WSL ext4 disk)
 results/                 one timestamped folder per experiment, never overwritten (gitignored)
 NOTES.md                 lab notebook: environment, what was run, what was learned
@@ -68,6 +72,15 @@ Grafana: http://localhost:3000/d/pas-llm-serving · Prometheus: http://localhost
 Scale-down behavior is set by `request_action.policy`: `drain` (default) waits in a preStop hook until
 the replica is idle; `abort` is the Kubernetes default, which cuts off running requests. Reproduce the
 difference with `scripts/stage2/scaledown_inflight.py` (see NOTES.md, Stage 2).
+
+## Documentation
+
+Start with [docs/GUIDE.md](docs/GUIDE.md): what the project is for, the plan and
+progress, the architecture, how to run everything, and what has been learned.
+
+`docs/walkthrough/` explains every line of code, file by file, starting at
+[docs/walkthrough/00-index.md](docs/walkthrough/00-index.md). A test keeps it
+in sync with the code.
 
 ## Design rules
 

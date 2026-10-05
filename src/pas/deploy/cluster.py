@@ -194,6 +194,10 @@ def up(cfg: Config) -> None:
         raise PasError(f"missing tools: {', '.join(missing)}")
     cfg.model.require_local_path()
     c = cfg.cluster
+    # Generate every object up front: a config error (e.g. a typo in
+    # request_action.params) then fails here, before anything is created.
+    manifests = llm_manifests(cfg)
+    dashboard = monitoring.dashboard_configmap(cfg)
 
     print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
     if cluster_exists(cfg):
@@ -228,10 +232,10 @@ def up(cfg: Config) -> None:
              "-f", values, "--wait", "--timeout", "10m"])
 
     print("[4/7] Grafana dashboard")
-    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(monitoring.dashboard_configmap(cfg)))
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(dashboard))
 
     print("[5/7] model server: Namespace, Deployment, Service, PodMonitor")
-    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*llm_manifests(cfg)))
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*manifests))
 
     print("[6/7] wait until the replicas are ready")
     wait_rollout(cfg)

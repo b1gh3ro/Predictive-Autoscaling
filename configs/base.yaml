@@ -89,7 +89,8 @@ routing:                        # which replica gets a request (Stage 4+)
 
 request_action:                 # what happens to in-flight requests on a removed replica
   # drain: wait until the replica is idle, then stop it (keeps paying for it meanwhile)
-  # abort: Kubernetes default; llama.cpp exits on SIGTERM and cuts off running requests
+  # abort: Kubernetes default; llama.cpp stops generating on SIGTERM and hangs until
+  #        SIGKILL 30 s later, so running requests are lost (see NOTES.md, Stage 2)
   # replay / migrate: hooks for months 5+
   policy: drain
   params:

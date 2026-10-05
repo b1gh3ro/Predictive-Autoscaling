@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import subprocess
 import sys
 import time
 
@@ -190,6 +191,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except pydantic.ValidationError as e:
         print(f"invalid config:\n{e}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as e:
+        # A command run through util.run failed. Show what failed, and its
+        # error output when it was captured.
+        print(f"error: command failed (exit {e.returncode}): {' '.join(e.cmd)}", file=sys.stderr)
+        if e.stderr:
+            print(e.stderr.strip()[-2000:], file=sys.stderr)
         return 1
     return 0
 

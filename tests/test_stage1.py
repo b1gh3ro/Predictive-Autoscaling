@@ -11,6 +11,7 @@ from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.config import deep_merge, load_config, parse_set
 from pas.metrics import parse_prometheus_text
+from pas.util import PasError
 
 
 def test_base_config_loads():
@@ -48,7 +49,7 @@ def test_deep_merge_does_not_mutate_inputs():
 
 
 def test_parse_set_requires_equals():
-    with pytest.raises(ValueError):
+    with pytest.raises(PasError):   # a user error: clean message, no traceback
         parse_set("a.b")
 
 

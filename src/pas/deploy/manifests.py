@@ -20,6 +20,8 @@ The model-server container comes from the same ContainerSpec that
 
 from __future__ import annotations
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from pas.backends import get_backend
 from pas.config import REPO_ROOT, Config
 
@@ -61,6 +63,13 @@ def kind_config(cfg: Config) -> dict:
     return {"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "name": c.name, "nodes": [node]}
 
 
+class DrainParams(BaseModel):
+    """`request_action.params` when policy is drain. Unknown keys (typos) are errors."""
+
+    model_config = ConfigDict(extra="forbid")
+    drain_timeout_s: int = Field(ge=1)
+
+
 def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
     """(terminationGracePeriodSeconds, lifecycle) for the configured request action.
 
@@ -78,7 +87,7 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
     if action == "abort":
         return K8S_DEFAULT_GRACE_S, None
     if action == "drain":
-        timeout = int(cfg.request_action.params["drain_timeout_s"])
+        timeout = DrainParams.model_validate(cfg.request_action.params).drain_timeout_s
         script = get_backend(cfg).drain_script()
         return timeout, {"preStop": {"exec": {"command": ["sh", "-c", script]}}}
     raise NotImplementedError(f"request_action.policy={action!r} is not implemented yet (only drain, abort)")

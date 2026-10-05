@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pas.util import PasError
 
@@ -91,6 +91,14 @@ class ClusterCfg(_Strict):
     grafana_host_port: int
     monitoring_chart_version: str
 
+    @model_validator(mode="after")
+    def _replica_bounds(self) -> ClusterCfg:
+        """min <= initial <= max, checked after all fields are parsed."""
+        if not self.min_replicas <= self.initial_replicas <= self.max_replicas:
+            raise ValueError(f"need min_replicas <= initial_replicas <= max_replicas, got "
+                             f"{self.min_replicas} / {self.initial_replicas} / {self.max_replicas}")
+        return self
+
     @property
     def context(self) -> str:
         """kubectl context name. Always passed explicitly, so pas never touches another cluster."""
@@ -148,7 +156,7 @@ def deep_merge(base: dict, override: dict) -> dict:
 def parse_set(expr: str) -> dict:
     """Turn 'a.b.c=3' into {'a': {'b': {'c': 3}}}. The value is parsed as YAML, so 3 -> int, true -> bool."""
     if "=" not in expr:
-        raise ValueError(f"--set expects key.path=value, got {expr!r}")
+        raise PasError(f"--set expects key.path=value, got {expr!r}")
     path, raw = expr.split("=", 1)
     value: Any = yaml.safe_load(raw)
     for key in reversed(path.strip().split(".")):

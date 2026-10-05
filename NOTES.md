@@ -235,3 +235,31 @@ waiting 2 scrape intervals before the "before" snapshot. **Any controller that r
 this delay**: the EWMA-UCB controller (Stage 6) should read pods' /metrics directly or account for it.
 Also seen: the first request after `cluster up` reconfigured things had TTFT 798 ms (normally 63–127 ms).
 A single outlier; warm-up is measured properly in Stage 3.
+
+### 2026-10-05: DRY refactor, documentation layer, bugs found while documenting
+**Refactor (no behavior change for experiments):** default values now live only in `configs/base.yaml`;
+backend params have a typed schema validated at config load; dashboard, drain hook and scripts read metric
+names from `backend.metric_map`; one Prometheus client (`pas/prom.py`); shared `run()`, `wait_until()`,
+`PasError` (`pas/util.py`); scripts take ports/namespace from the config. Re-verified live: cluster up
+(idempotent), smoke via Service and locally, drain 6/6, load spread.
+
+**Documentation:** `docs/GUIDE.md` (project overview) and `docs/walkthrough/` (every line of all 23 code
+files explained, about 5,000 lines). `tests/test_docs_walkthrough.py` fails if any line is missing, out of
+order, or under a wrong `Lines A–B` heading; `scripts/docs_sync.py` renumbers headings and lists the chunks
+to update after a code change.
+
+**Bugs found by writing the walkthrough** (all fixed, with tests):
+1. A malformed `--set` printed a Python traceback; it is now a clean `error:` line.
+2. A failing shell command (`CalledProcessError`) printed a traceback; it is now one line with the
+   command, exit code and stderr.
+3. A typo in `request_action.params` (e.g. `drain_timout_s`) was silently ignored; now `DrainParams` rejects
+   it, and `cluster up` builds all manifests first so it fails before creating anything.
+4. Nothing enforced `min_replicas <= initial_replicas <= max_replicas`; now a config error.
+5. The `base.yaml` comment still said llama.cpp "exits on SIGTERM" (disproved earlier); corrected.
+
+Lesson from the process: five parallel writers sharing one scratch folder overwrote each other's
+template (same filename), which silently replaced one page's content. It was caught by the coverage
+test ("documented twice"). Parallel workers need private working directories.
+
+Still open: `autoscaler`, `victim_selection` and `routing` params have no schemas yet. Each policy gets
+one when it is implemented (Stages 5–6), following the `DrainParams` pattern.
