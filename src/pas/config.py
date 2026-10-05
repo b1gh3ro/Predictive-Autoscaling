@@ -67,8 +67,21 @@ class ClusterCfg(_Strict):
     provider: str = "kind"
     name: str = "pas"
     namespace: str = "llm"
+    initial_replicas: int = 1
     min_replicas: int = 1
     max_replicas: int = 4
+    node_image: str | None = None
+    # Whole seconds: Prometheus durations like "0.5s" are invalid.
+    scrape_interval_s: int = Field(5, ge=1)
+    llm_host_port: int = 8000
+    prometheus_host_port: int = 9090
+    grafana_host_port: int = 3000
+    monitoring_chart_version: str
+
+    @property
+    def context(self) -> str:
+        """kubectl context name. Always passed explicitly, so pas never touches another cluster."""
+        return f"kind-{self.name}"
 
 
 class TraceCfg(_Strict):

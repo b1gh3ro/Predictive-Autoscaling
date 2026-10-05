@@ -28,6 +28,9 @@ is a 9p network filesystem: venvs, git and Docker bind mounts there are much
 slower, and model-load time (part of cold start) would partly measure 9p
 instead of the model server.
 
+**2026-10-05:** created `C:\Users\saadm\.wslconfig` (memory=12GB, swap=8GB) and restarted WSL.
+WSL now sees 11 GiB RAM + 8 GiB swap; Docker reports 11.7 GiB / 20 CPUs. Laptop on AC power.
+
 ### Plan adjustments from the environment
 
 1. **RAM is just under the 8 GB threshold (7.6 GiB visible).** The host has
@@ -132,3 +135,94 @@ That is 3x worse TTFT and 1.5x worse TPOT than the earlier run (59 ms / 16.4 ms)
 (Win32_Battery status 1 = discharging, 64%), and the system was otherwise idle (load avg 1.0).
 Hypothesis: battery power throttles the CPU. Earlier run's power state is unknown. To confirm: rerun on AC with "Best performance".
 Consequence: power state must be recorded per experiment, and the runner should refuse or warn on battery (Stage 5).
+
+## Stage 2 — kind + Deployment + Service + Prometheus + Grafana (2026-10-05)
+
+**Built:** `pas cluster up|down|status|render`. All Kubernetes YAML is generated from the config and the
+backend's ContainerSpec (`src/pas/deploy/`). Components: single-node kind cluster (kindest/node:v1.37.0,
+containerd 2.3.4), kube-prometheus-stack chart 91.9.0 (Prometheus, operator, kube-state-metrics, Grafana;
+alertmanager/node-exporter/control-plane scraping disabled), Deployment `llm-server` (Guaranteed QoS,
+4 CPU / 1 GiB, readiness on /health every 1 s), NodePort Service on localhost:8000, PodMonitor (5 s scrape),
+Grafana dashboard "LLM serving (pas)" at localhost:3000/d/pas-llm-serving. Laptop on AC for all of this.
+
+**Problems hit and fixed**
+- `kind load docker-image` fails with Docker 29 (containerd image store): `docker save` lists every
+  architecture in the image index, only amd64 is present, and kind imports `--all-platforms` →
+  "content digest ... not found". Fix: `docker save --platform linux/amd64 | ctr -n k8s.io images import`.
+- A new PodMonitor takes **~3 min** to become a live scrape target (operator → Secret → kubelet sync
+  into the Prometheus pod → config reload). Traffic in that window is served but never recorded.
+  `cluster up` now waits until every ready pod is a healthy target (step 7/7). New *pods* under an
+  existing PodMonitor are discovered within seconds.
+
+**Measurements** (single runs unless noted)
+- Request through the Service, AC power: TTFT 68 ms, TPOT 17.6 ms. Matches the first Stage 1 run
+  (59 / 16.4 ms) and not the battery runs (≈190 / 25 ms). This supports the battery-throttling hypothesis.
+- Scale 1 → 3: new pods ready ≈3 s after `kubectl scale`. Kubernetes condition timestamps have only
+  **1 s resolution**, too coarse for 2–3 s laptop startups. Stage 3 needs finer sources (server logs,
+  our own watch timestamps).
+- One pod, 64-token outputs, short prompts, N concurrent requests:
+  | N | TPOT | total decode throughput |
+  |---|---|---|
+  | 1 | 16.6 ms | 60 tok/s |
+  | 2 | 23.2 ms | 86 tok/s |
+  | 4 | 33.5 ms | 119 tok/s |
+  **CPU batching gives ~2x throughput at batch 4. GPU decode is memory-bound, so batch 4 there is almost
+  free (~4x).** The laptop's per-replica capacity curve therefore has a different shape from a GPU's, and
+  laptop conclusions about "how many replicas are needed" do not transfer directly. Stage 3 sweeps this properly.
+- 12 concurrent requests via the Service across 3 pods split **3 / 3 / 6**. kube-proxy picks a pod at
+  random per connection, so one pod got 6 requests for 4 slots, and 2 queued → max TTFT 4.6 s vs
+  p50 0.5 s. That is placement imbalance (a Phase 4 waste category) already visible at 3 pods. TPOT
+  p50 was 64 ms, worse than the single-pod numbers because the 3 pods (12 threads) share P/E cores.
+
+**Key finding: Kubernetes scale-down aborts in-flight requests by default.**
+- Test: 6 requests (400 tokens each) across 3 pods; at t = 4 s scale 3 → 1.
+- Without a hook: **4/6 requests cut off** mid-stream (60–165 of 400 tokens received,
+  "peer closed connection"), and the removed pods ended in `Error`.
+  **Correction (rerun with abort mode, after fixing the client to record elapsed time on errors):**
+  llama-server does *not* exit at once on SIGTERM. Tokens stopped right after the scale-down (≈100/400
+  received at t ≈ 4 s), but the connections stayed open until **t = 34.3 s = 4 s + the 30 s grace period**,
+  which is consistent with a SIGKILL at the grace limit. So clients see a ~30 s freeze, then an error. The
+  replayer therefore needs a stall timeout to classify these, and "abort" costs 30 s of pinned replica time,
+  not 0.
+- With the new `drain` preStop hook (wait until running = queued = 0, then SIGTERM;
+  terminationGracePeriodSeconds = drain_timeout_s): **6/6 completed**. The 2 removed pods stayed
+  Terminating ≈13 s to finish, then exited cleanly. Those 2 × ≈13 s are the "pinned replica-seconds"
+  the Phase 4 study will measure.
+- Implications: (1) `request_action: drain` is now real, and `abort` reproduces the Kubernetes default;
+  baselines must state which they use. (2) The drain hook is built from canonical metric names, so vLLM
+  reuses it. Whether vLLM itself drains on SIGTERM must be checked in Phase 2; don't assume.
+  (3) A client holding a keep-alive connection to a draining pod could still send it new requests; the
+  replayer should use fresh connections.
+
+**Other changes:** the client now records elapsed time and partial tokens for failed requests, and only
+counts a request as OK if the server sent a finish_reason. `pas smoke` uses a single connection so all
+three of its calls hit the same pod.
+
+**Open questions**
+- Exact replica capacity curve (prompt length × concurrency) → Stage 3.
+- Does the drain settle period (3 s) fully cover kube-proxy propagation under load? Measure in Stage 5.
+
+### 2026-10-05: independent code review of Stage 2 (subagent) and fixes
+Seven findings; all fixed and tested (29 unit tests):
+1. **Drain could end early, silently:** any curl failure was treated as "server gone". Now only exit 7
+   (connection refused) ends it; timeouts and HTTP errors are retried (`curl -m 5`).
+2. **Drain failed open:** a missing or labelled metric read as 0 = idle. Now labelled series are summed
+   (vLLM style), and a missing metric counts as busy (the grace-period kill makes it visible).
+   `tests/test_drain_script.py` runs the real script under `sh` with a fake curl replaying sequences.
+   Also checked inside the image: it uses **mawk** (laptop: gawk) and parses correctly.
+3. **Cost panel hid draining pods:** `kube_deployment_status_replicas` stops counting a pod once it
+   terminates. Confirmed live: during a drain, Deployment status said 1 while 3 pods held CPUs.
+   The panel now counts scheduled pods (`kube_pod_status_scheduled`), plus a "draining" series.
+4. `scrape_interval_s` is now an integer >= 1 (Prometheus rejects "0.5s").
+5. The CPU panel's rate window now covers >= 4 cAdvisor scrapes (10 s interval).
+6. `cluster up` now refuses to continue if the existing cluster's ports, mounts or node image differ
+   from the config (kind can't change them; previously silently ignored).
+7. Exact image-tag match in the node; transient kubectl errors no longer crash the scrape wait; docker
+   save errors are reported; terminating pods are excluded from "ready".
+
+**End-to-end verification after the fixes** (cluster deleted and rebuilt from scratch: 354 s):
+`pas cluster up` (fresh, then idempotent rerun), smoke test through the Service (TTFT 127 ms,
+TPOT 15.5 ms, checks OK), all 15 dashboard queries return data, scale 1 → 3 → 1 with drain: 6/6 requests
+completed, draining pods held 2 → 1 → 0 as their requests finished, no FailedPreStopHook events.
+Abort mode via `--set request_action.policy=abort`: 4/6 broken (see the correction above).
+Reproduction scripts: `scripts/stage2/load_spread.py`, `scripts/stage2/scaledown_inflight.py`.

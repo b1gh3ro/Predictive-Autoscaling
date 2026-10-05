@@ -43,12 +43,23 @@ hardware:
   cpus_per_replica: 4           # Kubernetes CPU request/limit per model-server pod (Stage 2)
   memory_per_replica: 1Gi       # (Stage 2)
 
-cluster:                        # (Stage 2)
+cluster:
   provider: kind
-  name: pas
-  namespace: llm
+  name: pas                     # kind cluster name -> kubectl context "kind-pas"
+  namespace: llm                # where model-server pods live
+  initial_replicas: 1           # replicas when the cluster is (re)deployed
   min_replicas: 1
-  max_replicas: 4
+  max_replicas: 4               # 4 x 4 CPUs = 16 of 20 laptop CPUs; the rest is for k8s, monitoring, replayer
+  node_image: null              # kindest/node image; null = kind's default (recorded in NOTES.md)
+  # How often Prometheus reads each model server's /metrics. This bounds how
+  # fresh the data any autoscaler or dashboard can see is: a 5 s scrape means
+  # a burst is visible at the earliest about 5 s after it starts.
+  scrape_interval_s: 5
+  # Ports on the laptop (localhost) for reaching services inside the cluster.
+  llm_host_port: 8000
+  prometheus_host_port: 9090
+  grafana_host_port: 3000
+  monitoring_chart_version: "91.9.0"   # kube-prometheus-stack Helm chart (pinned)
 
 trace:                          # (Stage 4)
   name: burstgpt
@@ -77,5 +88,9 @@ routing:                        # which replica gets a request (Stage 4+)
   params: {}
 
 request_action:                 # what happens to in-flight requests on a removed replica
-  policy: drain                 # drain now; replay / migrate are hooks for months 5+
-  params: {}
+  # drain: wait until the replica is idle, then stop it (keeps paying for it meanwhile)
+  # abort: Kubernetes default; llama.cpp exits on SIGTERM and cuts off running requests
+  # replay / migrate: hooks for months 5+
+  policy: drain
+  params:
+    drain_timeout_s: 600        # after this, the pod is killed even if requests are still running

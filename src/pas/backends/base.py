@@ -129,6 +129,53 @@ class ModelServerBackend(ABC):
             chunk.prompt_tokens = obj["usage"].get("prompt_tokens")
         return chunk
 
+    def drain_script(self, settle_s: float = 3, poll_s: float = 1) -> str:
+        """Shell script that blocks until this server has no running or queued requests.
+
+        Used as the Kubernetes preStop hook for the "drain" request action.
+        Kubernetes runs it before sending SIGTERM. Without it, llama.cpp exits
+        on SIGTERM immediately and aborts in-flight requests (measured
+        2026-10-05: 4 of 6 requests cut off on a 3 -> 1 scale-down).
+
+        `settle_s` first: a terminating pod is removed from the Service, but
+        kube-proxy needs a moment to stop sending it new connections. Without
+        the pause, a request could slip in right after we decided "idle".
+
+        Fail-safe rules. A drain that ends early silently turns into an abort
+        while the run is still labelled "drain", which would corrupt the study:
+          - Only "connection refused" (curl exit 7) means the server is gone.
+            Timeouts, HTTP errors and other failures are retried.
+          - A missing metric counts as BUSY, never idle. If a backend renames
+            its metrics, the drain waits until terminationGracePeriodSeconds
+            and Kubernetes records a kill. That is visible, unlike an instant
+            "idle".
+          - Labelled series (vLLM: name{model_name="..."} 3) are summed.
+        """
+        spec = self.container_spec()
+        running, waiting = self.metric_map[Metric.RUNNING], self.metric_map[Metric.WAITING]
+        # Sum every sample of metric `n`: the bare name or name{labels}. The
+        # value is the first field after the name/labels; a trailing optional
+        # timestamp is ignored. Prints nothing if the metric is absent.
+        awk_sum = (
+            "awk -v n=\"$1\" '"
+            "{ name = $0; sub(/[ {].*/, \"\", name) } "
+            "name == n { v = $0; sub(/^[^ {]*(\\{.*\\})? +/, \"\", v); split(v, a, \" \"); s += a[1]; f = 1 } "
+            "END { if (f) print int(s) }'"
+        )
+        return f"""\
+metric() {{ printf '%s\\n' "$m" | {awk_sum}; }}
+sleep {settle_s:g}
+while true; do
+  m=$(curl -sf -m 5 localhost:{spec.port}{spec.metrics_path}); rc=$?
+  [ "$rc" -eq 7 ] && exit 0              # connection refused: server already gone
+  if [ "$rc" -eq 0 ]; then
+    r=$(metric {running}); q=$(metric {waiting})
+    if [ -n "$r" ] && [ -n "$q" ] && [ "$r" -eq 0 ] && [ "$q" -eq 0 ]; then exit 0; fi
+  fi
+  sleep {poll_s:g}
+done
+"""
+
     def canonical_metrics(self, samples: dict[str, float]) -> dict[Metric, float]:
         """Translate parsed Prometheus samples ({name: value}) into canonical names."""
         return {m: samples[n] for m, n in self.metric_map.items() if n in samples}

@@ -55,6 +55,7 @@ async def stream_completion(
         async with client.stream("POST", base_url + path, json=body) as r:
             if r.status_code != 200:
                 res.error = f"HTTP {r.status_code}: {(await r.aread())[:200]!r}"
+                res.e2e_s = time.perf_counter() - t0
                 return res
             async for line in r.aiter_lines():
                 chunk = backend.parse_sse_line(line)
@@ -72,9 +73,19 @@ async def stream_completion(
                 if chunk.done:
                     break
     except httpx.HTTPError as e:
+        # Keep the partial timing: when a request broke, and how many tokens
+        # it had received, is data (e.g. work lost to an aborted scale-down).
         res.error = f"{type(e).__name__}: {e}"
+        res.e2e_s = time.perf_counter() - t0
+        if res.chunk_times_s:
+            res.ttft_s = res.chunk_times_s[0]
         return res
     res.e2e_s = time.perf_counter() - t0
+    if res.finish_reason is None:
+        # Stream closed cleanly but the server never said it was finished.
+        res.error = "stream ended without finish_reason"
+        res.ttft_s = res.chunk_times_s[0] if res.chunk_times_s else None
+        return res
     if res.chunk_times_s:
         res.ttft_s = res.chunk_times_s[0]
         n = res.completion_tokens or len(res.chunk_times_s)

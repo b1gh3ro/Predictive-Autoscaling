@@ -7,6 +7,12 @@ Stage 1 commands:
   pas smoke         send one request, print latency and the server's metrics
   pas stop          remove the local replica
 
+Stage 2 commands (local Kubernetes):
+  pas cluster up      create the kind cluster, monitoring, and model-server Deployment
+  pas cluster status  show nodes, pods and services
+  pas cluster render  print all generated Kubernetes YAML (read this to learn)
+  pas cluster down    delete the whole cluster
+
 Every command takes `-c FILE` (repeatable override files) and
 `--set key.path=value` (repeatable), so it uses the same config system as
 experiments.
@@ -107,7 +113,13 @@ async def _smoke(cfg: Config, args) -> int:
     backend = get_backend(cfg)
     spec = backend.container_spec()
     base = _base_url(args)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5)) as client:
+    # One TCP connection, reused for all three calls. A Kubernetes Service
+    # (kube-proxy) picks a backend pod per *connection*, not per request, so
+    # this keeps metrics-before, the request and metrics-after on the same pod.
+    # The trace replayer must do the opposite (Stage 4): reused connections
+    # would pin traffic to a few pods and skew load balancing.
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5), limits=limits) as client:
         before = parse_prometheus_text((await client.get(base + spec.metrics_path)).text)
         res = await stream_completion(client, base, backend, args.prompt, args.max_tokens)
         after = parse_prometheus_text((await client.get(base + spec.metrics_path)).text)
@@ -152,6 +164,15 @@ def cmd_smoke(cfg: Config, args) -> int:
     return asyncio.run(_smoke(cfg, args))
 
 
+def cmd_cluster(cfg: Config, args) -> int:
+    from pas.deploy import cluster
+
+    if args.action == "render":
+        print(cluster.render(cfg))
+        return 0
+    return {"up": cluster.up, "down": cluster.down, "status": cluster.status}[args.action](cfg)
+
+
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-c", "--config", action="append", default=[], help="override YAML file (repeatable)")
@@ -170,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
     sm.add_argument("--prompt", default="Explain in one paragraph why the sky is blue.")
     sm.add_argument("--max-tokens", type=int, default=64)
     sm.set_defaults(fn=cmd_smoke)
+
+    cl = sub.add_parser("cluster", parents=[common])
+    cl.add_argument("action", choices=["up", "down", "status", "render"])
+    cl.set_defaults(fn=cmd_cluster)
 
     args = p.parse_args(argv)
     cfg = load_config(args.config, args.set)

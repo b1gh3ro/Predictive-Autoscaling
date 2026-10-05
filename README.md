@@ -20,6 +20,10 @@ src/pas/
                          Router, RequestAction (drain / replay / migrate)
   client.py              one streaming request with client-side TTFT/TPOT timing
   metrics.py             Prometheus text-format parser
+  deploy/                local Kubernetes (Stage 2), all YAML generated from the config
+    manifests.py         kind cluster config, Deployment, Service, PodMonitor
+    monitoring.py        kube-prometheus-stack Helm values, Grafana dashboard
+    cluster.py           `pas cluster up|down|status|render`
   cli.py                 `pas` command
 tests/                   unit tests (no Docker needed)
 data/                    models, traces (gitignored, on the WSL ext4 disk)
@@ -47,6 +51,23 @@ Override anything without editing files:
 uv run pas serve --set backend.params.threads=2 --set hardware.cpus_per_replica=2
 uv run pas smoke -c configs/my-override.yaml --max-tokens 256
 ```
+
+## Stage 2: local Kubernetes
+
+```bash
+uv run pas cluster render        # read the generated YAML
+uv run pas cluster up            # kind + Prometheus + Grafana + model server (first run takes a few minutes)
+uv run pas cluster status
+uv run pas smoke --host-port 8000                           # request through the Kubernetes Service
+kubectl --context kind-pas -n llm scale deployment/llm-server --replicas=3
+uv run pas cluster down          # delete everything
+```
+
+Grafana: http://localhost:3000/d/pas-llm-serving · Prometheus: http://localhost:9090
+
+Scale-down behavior is set by `request_action.policy`: `drain` (default) waits in a preStop hook until
+the replica is idle; `abort` is the Kubernetes default, which cuts off running requests. Reproduce the
+difference with `scripts/stage2/scaledown_inflight.py` (see NOTES.md, Stage 2).
 
 ## Design rules
 
