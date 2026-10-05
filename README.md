@@ -1,0 +1,62 @@
+# pas — elastic LLM serving testbed
+
+Measurement infrastructure for a year-long project on elastic LLM serving.
+Months 1–4 answer one question: **in real LLM serving under realistic traffic,
+where do GPU-hours get wasted and where do SLO violations come from, by cause?**
+
+Every number comes from a real model server (llama.cpp on a laptop CPU now,
+vLLM on GPUs from Phase 2). There are no mock servers.
+
+## Layout
+
+```
+configs/base.yaml        every tunable in one place (model, backend, hardware, trace, SLOs, policies, seeds)
+src/pas/
+  config.py              layered YAML config + strict validation (typos are errors)
+  backends/              model-server backends behind one interface
+    base.py              ModelServerBackend, ContainerSpec, canonical Metric names
+    llamacpp.py          llama.cpp llama-server
+  interfaces.py          pluggable control plane: AutoscalingPolicy, VictimSelector,
+                         Router, RequestAction (drain / replay / migrate)
+  client.py              one streaming request with client-side TTFT/TPOT timing
+  metrics.py             Prometheus text-format parser
+  cli.py                 `pas` command
+tests/                   unit tests (no Docker needed)
+data/                    models, traces (gitignored, on the WSL ext4 disk)
+results/                 one timestamped folder per experiment, never overwritten (gitignored)
+NOTES.md                 lab notebook: environment, what was run, what was learned
+```
+
+## Quickstart (Stage 1)
+
+```bash
+cd ~/predictive-autoscaling
+uv sync                    # create .venv and install dependencies
+uv run pytest -q           # unit tests
+uv run pas config          # show the fully resolved config
+uv run pas fetch-model     # download Qwen2.5-0.5B-Instruct Q4_K_M GGUF (~490 MB)
+uv run pas serve           # start llama-server in Docker on :18080, report startup time
+uv run pas smoke           # one request: TTFT, TPOT, and metrics before/after
+curl -s localhost:18080/metrics
+uv run pas stop
+```
+
+Override anything without editing files:
+
+```bash
+uv run pas serve --set backend.params.threads=2 --set hardware.cpus_per_replica=2
+uv run pas smoke -c configs/my-override.yaml --max-tokens 256
+```
+
+## Design rules
+
+1. **Backends are swappable.** Code outside `backends/` only uses canonical
+   metric names and `ContainerSpec`. Moving to vLLM means writing one new module.
+2. **Policies are pure functions of an `Observation`.** The real cluster and
+   the simulator both build Observations, so the same policy code runs in both.
+3. **Scale-down is decomposed into three choices:** how many replicas
+   (`AutoscalingPolicy`), which ones (`VictimSelector`), and what happens to
+   their in-flight requests (`RequestAction`). Only `drain` exists now. The
+   later architectural change plugs into the last two.
+4. **Reproducible.** The resolved config, image tag, model checksum and seed
+   are saved with every result.

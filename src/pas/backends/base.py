@@ -1,0 +1,134 @@
+"""The model-server backend interface.
+
+A "backend" is one LLM server implementation (llama.cpp, vLLM, SGLang).
+They do the same job but differ in three ways the rest of the system must
+not care about:
+
+  1. How to launch them: image, command-line flags, health endpoint.
+  2. How to talk to them. All three speak the OpenAI-compatible HTTP API, but
+     the details differ: how to force an exact output length, and how many
+     tokens arrive in each streamed chunk.
+  3. What their Prometheus metrics are called. llama.cpp has
+     `llamacpp:requests_deferred`, vLLM has `vllm:num_requests_waiting`, and
+     both mean "queue depth".
+
+Point 3 matters most for the research. Controllers, dashboards and analysis
+only use the CANONICAL metric names defined below. Porting to vLLM in Phase 2
+then means writing one new backend module, with no changes to the autoscaler.
+"""
+
+from __future__ import annotations
+
+import json
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from pas.config import Config
+
+
+class Metric(StrEnum):
+    """Backend-independent metric names.
+
+    Not every backend exposes every metric. CPU llama.cpp has no real
+    "KV-cache usage" or "preemptions", for example. A backend leaves those out
+    of its map, and consumers must handle a missing value instead of assuming 0.
+    """
+
+    RUNNING = "running_requests"            # requests currently being decoded (in the batch)
+    WAITING = "waiting_requests"            # queue depth: accepted but not yet scheduled
+    PROMPT_TOKENS_TOTAL = "prompt_tokens_total"          # counter: input tokens processed (prefill)
+    GENERATION_TOKENS_TOTAL = "generation_tokens_total"  # counter: output tokens generated (decode)
+    KV_USAGE = "kv_cache_usage_ratio"       # 0..1 fraction of KV-cache memory in use
+    PREEMPTIONS_TOTAL = "preemptions_total"  # counter: requests evicted from KV cache (vLLM)
+
+
+@dataclass
+class ContainerSpec:
+    """Everything needed to run one replica, as `docker run` or as a Kubernetes pod.
+
+    The local `docker run` path and the Kubernetes manifests are both generated
+    from this one spec, so the two cannot drift apart.
+    """
+
+    image: str
+    args: list[str]
+    port: int
+    health_path: str                 # returns 200 only once the model is loaded and ready
+    metrics_path: str = "/metrics"
+    model_mount: str = "/models"     # directory inside the container holding the weights
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class StreamChunk:
+    """One parsed server-sent-event chunk from a streaming completion.
+
+    A chunk is not always a token. llama.cpp usually sends one token per
+    chunk, while vLLM may batch several. TPOT is therefore computed from the
+    final token count and the first/last chunk times, not by counting chunks.
+    """
+
+    text: str = ""
+    done: bool = False
+    finish_reason: str | None = None
+    completion_tokens: int | None = None   # only present on the final usage chunk
+    prompt_tokens: int | None = None
+    is_token: bool = False                 # chunk carries newly generated token(s)
+
+
+class ModelServerBackend(ABC):
+    name: str = "abstract"
+    # Canonical metric -> backend-specific Prometheus metric name.
+    metric_map: dict[Metric, str] = {}
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    @abstractmethod
+    def container_spec(self) -> ContainerSpec: ...
+
+    def completion_request(self, prompt: str, max_tokens: int, ignore_eos: bool = True) -> tuple[str, dict]:
+        """(path, JSON body) for a streaming completion of exactly `max_tokens` tokens.
+
+        ignore_eos=True makes the model keep generating past its natural stop.
+        This is how a trace's recorded output length is reproduced, whatever
+        text the model would have produced.
+        """
+        body = {
+            "model": self.cfg.model.name,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": True,
+            "stream_options": {"include_usage": True},   # final chunk reports exact token counts
+            "ignore_eos": ignore_eos,
+        }
+        return "/v1/completions", body
+
+    def parse_sse_line(self, line: str) -> StreamChunk | None:
+        """Parse one line of an OpenAI-style SSE stream ('data: {...}')."""
+        if not line.startswith("data:"):
+            return None
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            return StreamChunk(done=True)
+        obj = json.loads(payload)
+        chunk = StreamChunk()
+        if obj.get("choices"):
+            c = obj["choices"][0]
+            chunk.text = c.get("text", "")
+            chunk.finish_reason = c.get("finish_reason")
+            # The text can be "" for a real token (part of a multi-byte UTF-8
+            # character), so "has a choice and is not the closing chunk" is
+            # what defines a token chunk. Some servers (vLLM) put the last token
+            # in the same chunk as finish_reason, so non-empty text counts too.
+            chunk.is_token = chunk.finish_reason is None or bool(chunk.text)
+        if obj.get("usage"):
+            chunk.completion_tokens = obj["usage"].get("completion_tokens")
+            chunk.prompt_tokens = obj["usage"].get("prompt_tokens")
+        return chunk
+
+    def canonical_metrics(self, samples: dict[str, float]) -> dict[Metric, float]:
+        """Translate parsed Prometheus samples ({name: value}) into canonical names."""
+        return {m: samples[n] for m, n in self.metric_map.items() if n in samples}

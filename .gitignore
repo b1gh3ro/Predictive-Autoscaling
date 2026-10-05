@@ -1,0 +1,7 @@
+# Large or machine-specific artifacts live on disk, not in git.
+data/
+results/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

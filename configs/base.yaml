@@ -1,0 +1,81 @@
+# Base configuration. Every experiment = this file + one or more override files
+# + optional command-line `--set key.path=value` overrides. The fully resolved
+# config is saved next to every result, so any run can be reproduced from it.
+#
+# Fields marked "(Stage N)" exist now so the schema stays stable, but are not
+# consumed until that stage.
+
+experiment:
+  name: default
+  seed: 0
+  results_dir: results          # each run writes results/<timestamp>_<name>/ (never overwritten)
+
+model:
+  name: qwen2.5-0.5b-instruct
+  # Where to fetch weights from and what file to load.
+  hf_repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF
+  file: qwen2.5-0.5b-instruct-q4_k_m.gguf
+  local_dir: data/models        # on the WSL ext4 disk (fast), gitignored
+
+backend:
+  # Which model server implementation to use. Only the backend module knows
+  # backend-specific flags, endpoints and metric names; everything else in the
+  # repo talks to it through pas.backends.base.ModelServerBackend.
+  kind: llamacpp
+  # Pinned build (b11382). The plain `:server` tag is rebuilt daily, which would
+  # silently change performance between experiments.
+  image: ghcr.io/ggml-org/llama.cpp:server-b11382
+  port: 8080
+  # Backend-specific knobs. For llama.cpp:
+  #   threads   - CPU threads used for generation (one replica's "compute")
+  #   parallel  - number of slots = max concurrently decoding requests (batch size cap)
+  #   ctx_size  - TOTAL KV-cache tokens, shared/split across slots
+  params:
+    threads: 4
+    parallel: 4
+    ctx_size: 8192
+    #   cache_prompt - reuse KV of previous prompts (prefix caching). OFF for now:
+    #                  synthetic trace prompts would get artificial cache hits.
+    cache_prompt: false
+
+hardware:
+  profile: laptop-cpu           # later: a100-80g, h100-80g, ... (selects capacity/startup profiles)
+  cpus_per_replica: 4           # Kubernetes CPU request/limit per model-server pod (Stage 2)
+  memory_per_replica: 1Gi       # (Stage 2)
+
+cluster:                        # (Stage 2)
+  provider: kind
+  name: pas
+  namespace: llm
+  min_replicas: 1
+  max_replicas: 4
+
+trace:                          # (Stage 4)
+  name: burstgpt
+  path: data/traces/BurstGPT_1.csv
+  window_start_s: 0
+  window_duration_s: 600
+  time_compression: 1.0         # >1 replays faster than real time
+  rate_scale: 1.0               # multiplies arrival rate (thins/duplicates requests)
+  max_input_tokens: 2048
+  max_output_tokens: 512
+
+slo:
+  ttft_ms: 2000                 # laptop CPU numbers; re-set per hardware profile
+  tpot_ms: 200
+
+autoscaler:                     # (Stage 5-6)
+  policy: static                # static | hpa | keda | ewma_ucb | oracle
+  params: {}
+
+victim_selection:               # which replica to remove on scale-down (Stage 5+)
+  policy: kubernetes_default
+  params: {}
+
+routing:                        # which replica gets a request (Stage 4+)
+  policy: kube_service          # plain Service load balancing
+  params: {}
+
+request_action:                 # what happens to in-flight requests on a removed replica
+  policy: drain                 # drain now; replay / migrate are hooks for months 5+
+  params: {}
