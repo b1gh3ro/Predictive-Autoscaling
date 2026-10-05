@@ -226,3 +226,12 @@ TPOT 15.5 ms, checks OK), all 15 dashboard queries return data, scale 1 → 3 �
 completed, draining pods held 2 → 1 → 0 as their requests finished, no FailedPreStopHook events.
 Abort mode via `--set request_action.policy=abort`: 4/6 broken (see the correction above).
 Reproduction scripts: `scripts/stage2/load_spread.py`, `scripts/stage2/scaledown_inflight.py`.
+
+### 2026-10-05: Prometheus lag (found while re-running scripts after the DRY refactor)
+Prometheus answers from its last scrape, so its data is up to one scrape interval (5 s) old. Seen twice:
+the drain test showed `draining=0` 3 s after the scale-down, and `load_spread.py`, run right after another
+test, counted 800 tokens from the previous test as its own (+1056 tokens instead of +256). Fixed by
+waiting 2 scrape intervals before the "before" snapshot. **Any controller that reads Prometheus inherits
+this delay**: the EWMA-UCB controller (Stage 6) should read pods' /metrics directly or account for it.
+Also seen: the first request after `cluster up` reconfigured things had TTFT 798 ms (normally 63–127 ms).
+A single outlier; warm-up is measured properly in Stage 3.

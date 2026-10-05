@@ -20,6 +20,8 @@ import httpx
 
 from pas.backends.base import ModelServerBackend
 
+REQUEST_TIMEOUT_S = 300   # one request may legitimately take minutes (long outputs on CPU)
+
 
 @dataclass
 class RequestResult:
@@ -93,3 +95,15 @@ async def stream_completion(
             res.tpot_s = (res.chunk_times_s[-1] - res.chunk_times_s[0]) / (n - 1)
     res.ok = True
     return res
+
+
+async def complete_on_new_connection(base_url: str, backend: ModelServerBackend,
+                                     prompt: str, max_tokens: int) -> RequestResult:
+    """stream_completion over a brand-new TCP connection.
+
+    Behind a Kubernetes Service, kube-proxy chooses a pod per *connection*, so
+    a new connection per request lets the Service balance every request. (The
+    opposite of `pas smoke`, which deliberately reuses one connection.)
+    """
+    async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)) as client:
+        return await stream_completion(client, base_url, backend, prompt, max_tokens)

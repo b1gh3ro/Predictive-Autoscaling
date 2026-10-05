@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 
+from pas.backends import get_backend
+from pas.backends.base import Metric
 from pas.config import Config
 from pas.deploy.manifests import APP, NODE_PORT_GRAFANA, NODE_PORT_PROM
 
@@ -24,9 +26,11 @@ RELEASE = "kps"
 NAMESPACE = "monitoring"
 DATASOURCE = {"type": "prometheus", "uid": "prometheus"}   # uid of the chart's built-in datasource
 KUBELET_SCRAPE_S = 10   # cAdvisor (container CPU/memory) scrape interval
+DASHBOARD_UID = "pas-llm-serving"   # fixed id -> stable URL: /d/pas-llm-serving
 
 
 def helm_values(cfg: Config) -> dict:
+    """Settings for the kube-prometheus-stack chart (what `helm -f values.yaml` receives)."""
     fast = f"{cfg.cluster.scrape_interval_s:g}s"
     return {
         # Components we don't need, or that don't work inside kind. Each one costs RAM and adds noise.
@@ -83,10 +87,18 @@ def _ts(title: str, exprs: list[tuple[str, str]], unit: str, x: int, y: int, w: 
 
 
 def _row(title: str, y: int) -> dict:
+    """A full-width section header in the dashboard."""
     return {"type": "row", "title": title, "collapsed": False, "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}
 
 
 def dashboard(cfg: Config) -> dict:
+    """The "LLM serving (pas)" dashboard.
+
+    Model-server metric names come from the backend's metric_map (canonical
+    name -> server name), so a vLLM backend gets the same dashboard for free.
+    """
+    backend = get_backend(cfg)
+    m = backend.metric_map
     ns = cfg.cluster.namespace
     sel = f'namespace="{ns}"'
     # rate() window: needs >= 2 scrapes inside it; 6 scrapes smooths noise without hiding bursts.
@@ -94,30 +106,33 @@ def dashboard(cfg: Config) -> dict:
     # cAdvisor is scraped on its own (slower) interval; its rate() window must
     # hold several of *its* samples or the CPU panel goes blank.
     cpu_win = f"{max(cfg.cluster.scrape_interval_s * 6, KUBELET_SCRAPE_S * 4)}s"
-    slots = cfg.backend.params.get("parallel", 4)
+    slots = backend.max_concurrency
+    gen, prompt = m[Metric.GENERATION_TOKENS_TOTAL], m[Metric.PROMPT_TOKENS_TOTAL]
+    running, waiting = m[Metric.RUNNING], m[Metric.WAITING]
     panels = [
         _row("Demand and throughput", 0),
         _ts("Generated tokens/s (decode)", [
-            (f"sum(rate(llamacpp:tokens_predicted_total{{{sel}}}[{win}]))", "total"),
-            (f"sum by (pod) (rate(llamacpp:tokens_predicted_total{{{sel}}}[{win}]))", "{{pod}}"),
+            (f"sum(rate({gen}{{{sel}}}[{win}]))", "total"),
+            (f"sum by (pod) (rate({gen}{{{sel}}}[{win}]))", "{{pod}}"),
         ], "short", 0, 1, description="Output tokens produced per second. The work replicas actually do."),
         _ts("Prompt tokens/s (prefill)", [
-            (f"sum(rate(llamacpp:prompt_tokens_total{{{sel}}}[{win}]))", "total"),
-            (f"sum by (pod) (rate(llamacpp:prompt_tokens_total{{{sel}}}[{win}]))", "{{pod}}"),
+            (f"sum(rate({prompt}{{{sel}}}[{win}]))", "total"),
+            (f"sum by (pod) (rate({prompt}{{{sel}}}[{win}]))", "{{pod}}"),
         ], "short", 12, 1, description="Input tokens processed per second. Spiky: a prompt is processed in one burst."),
 
         _row("Load per replica", 9),
         _ts("Running requests (in the batch)", [
-            (f"sum by (pod) (llamacpp:requests_processing{{{sel}}})", "{{pod}}"),
-        ], "short", 0, 10, w=8, stack=True, description=f"Requests being decoded. Max {slots} per replica (slots)."),
+            (f"sum by (pod) ({running}{{{sel}}})", "{{pod}}"),
+        ], "short", 0, 10, w=8, stack=True, description=f"Requests being decoded. Max {slots} per replica."),
         _ts("Queued requests (waiting for a slot)", [
-            (f"sum by (pod) (llamacpp:requests_deferred{{{sel}}})", "{{pod}}"),
+            (f"sum by (pod) ({waiting}{{{sel}}})", "{{pod}}"),
         ], "short", 8, 10, w=8, stack=True,
             description="Queue depth. Any value > 0 means TTFT is growing: requests wait before prefill starts."),
-        _ts("Slot occupancy", [
-            (f"sum by (pod) (llamacpp:requests_processing{{{sel}}}) / {slots}", "{{pod}}"),
+        _ts("Batch occupancy", [
+            (f"sum by (pod) ({running}{{{sel}}}) / {slots}", "{{pod}}"),
         ], "percentunit", 16, 10, w=8,
-            description="Fraction of slots busy. A stand-in for KV/batch pressure: llama.cpp exposes no KV-usage metric."),
+            description=f"Running requests / max concurrency ({slots}). A stand-in for batch pressure when "
+                        "the backend exposes no KV-cache usage (llama.cpp)."),
 
         _row("Replicas and pod lifecycle", 18),
         _ts("Replicas: desired / holding resources / ready / draining", [
@@ -160,21 +175,22 @@ def dashboard(cfg: Config) -> dict:
         {
             "type": "text", "title": "Where latency comes from", "gridPos": {"x": 0, "y": 44, "w": 24, "h": 4},
             "options": {"mode": "markdown", "content": (
-                "llama.cpp exposes **no** request counter and **no** latency histograms, so request rate, "
-                "TTFT, TPOT and end-to-end latency are measured on the client side by the trace replayer "
-                "(Stage 4), which will publish its own metrics here. vLLM (Phase 2) exposes them server-side too.")},
+                "Request rate, TTFT, TPOT and end-to-end latency are measured on the client side by the "
+                "trace replayer (Stage 4), which will publish its own metrics here. llama.cpp exposes no "
+                "request counter or latency histograms; vLLM (Phase 2) also exposes them server-side.")},
         },
     ]
     return {
-        "uid": "pas-llm-serving", "title": "LLM serving (pas)", "schemaVersion": 39, "editable": True,
+        "uid": DASHBOARD_UID, "title": "LLM serving (pas)", "schemaVersion": 39, "editable": True,
         "time": {"from": "now-15m", "to": "now"}, "refresh": "5s",
         "panels": panels, "tags": ["pas"],
     }
 
 
 def dashboard_configmap(cfg: Config) -> dict:
+    """The dashboard wrapped in a ConfigMap; Grafana's sidecar loads it because of the label."""
     return {
         "apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "pas-dashboard", "namespace": NAMESPACE, "labels": {"grafana_dashboard": "1"}},
-        "data": {"pas-llm-serving.json": json.dumps(dashboard(cfg), indent=1)},
+        "data": {f"{DASHBOARD_UID}.json": json.dumps(dashboard(cfg), indent=1)},
     }

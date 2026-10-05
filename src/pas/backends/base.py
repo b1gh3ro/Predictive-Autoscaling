@@ -24,7 +24,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from pydantic import BaseModel, ConfigDict
+
 from pas.config import Config
+
+MODEL_MOUNT = "/models"   # directory inside the container where the weights are mounted
 
 
 class Metric(StrEnum):
@@ -56,7 +60,7 @@ class ContainerSpec:
     port: int
     health_path: str                 # returns 200 only once the model is loaded and ready
     metrics_path: str = "/metrics"
-    model_mount: str = "/models"     # directory inside the container holding the weights
+    model_mount: str = MODEL_MOUNT
     env: dict[str, str] = field(default_factory=dict)
 
 
@@ -77,16 +81,32 @@ class StreamChunk:
     is_token: bool = False                 # chunk carries newly generated token(s)
 
 
+class BackendParams(BaseModel):
+    """Base for each backend's `backend.params` schema. Unknown keys are errors, as in the main config."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class ModelServerBackend(ABC):
     name: str = "abstract"
     # Canonical metric -> backend-specific Prometheus metric name.
     metric_map: dict[Metric, str] = {}
+    # Each backend sets this to its own BackendParams subclass.
+    Params: type[BackendParams] = BackendParams
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        # Validate the free-form `backend.params` dict against this backend's schema.
+        self.params = self.Params.model_validate(cfg.backend.params)
 
     @abstractmethod
-    def container_spec(self) -> ContainerSpec: ...
+    def container_spec(self) -> ContainerSpec:
+        """How to launch one replica (used for both `docker run` and Kubernetes)."""
+
+    @property
+    @abstractmethod
+    def max_concurrency(self) -> int:
+        """Most requests one replica processes at once (its batch limit); more get queued."""
 
     def completion_request(self, prompt: str, max_tokens: int, ignore_eos: bool = True) -> tuple[str, dict]:
         """(path, JSON body) for a streaming completion of exactly `max_tokens` tokens.
@@ -133,9 +153,10 @@ class ModelServerBackend(ABC):
         """Shell script that blocks until this server has no running or queued requests.
 
         Used as the Kubernetes preStop hook for the "drain" request action.
-        Kubernetes runs it before sending SIGTERM. Without it, llama.cpp exits
-        on SIGTERM immediately and aborts in-flight requests (measured
-        2026-10-05: 4 of 6 requests cut off on a 3 -> 1 scale-down).
+        Kubernetes runs it before sending SIGTERM. Without it, llama.cpp stops
+        generating on SIGTERM and hangs until the SIGKILL at the end of the
+        grace period, so in-flight requests are lost (measured 2026-10-05: 4 of
+        6 requests cut off on a 3 -> 1 scale-down, after a 30 s freeze).
 
         `settle_s` first: a terminating pod is removed from the Service, but
         kube-proxy needs a moment to stop sending it new connections. Without

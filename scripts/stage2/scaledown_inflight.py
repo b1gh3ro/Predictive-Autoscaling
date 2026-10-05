@@ -5,48 +5,57 @@ prints what Prometheus reports during the drain (pods holding resources vs
 Deployment status), then which requests completed or broke.
 Reproduces the Stage 2 "scale-down aborts / drains" finding in NOTES.md.
 
-Usage (cluster up, deployment scaled to 3 and all pods scraped):
-  kubectl --context kind-pas -n llm scale deployment/llm-server --replicas=3
+Usage (cluster up):
   uv run python scripts/stage2/scaledown_inflight.py
 Compare with abort:  uv run pas cluster up --set request_action.policy=abort   (then rerun)
 """
-import asyncio, json, subprocess, sys, time, urllib.parse, urllib.request
-import httpx
-from pas.config import load_config
+
+import asyncio
+import time
+
 from pas.backends import get_backend
-from pas.client import stream_completion
+from pas.client import complete_on_new_connection
+from pas.config import load_config
+from pas.deploy.cluster import scale, wait_for_scrape_targets, wait_rollout
+from pas.prom import Prometheus
 
 N, TOKENS = 6, 400
-K = ["kubectl", "--context", "kind-pas", "-n", "llm"]
+START, END = 3, 1        # replicas before / after the scale-down
+SCALE_AT_S = 4           # seconds after the requests start
 
 
-async def one(b, i):
-    async with httpx.AsyncClient(timeout=300) as c:
-        return await stream_completion(c, "http://localhost:8000", b, f"Request {i}: a long story.", TOKENS)
+async def main() -> None:
+    cfg = load_config()
+    backend = get_backend(cfg)
+    prom = Prometheus(cfg)
+    sel = f'namespace="{cfg.cluster.namespace}"'
+    url = f"http://localhost:{cfg.cluster.llm_host_port}"
 
+    print(f"scaling to {START} replicas and waiting until all are ready and scraped")
+    scale(cfg, START)
+    wait_rollout(cfg)
+    wait_for_scrape_targets(cfg)
 
-async def main():
-    b = get_backend(load_config())
     t0 = time.perf_counter()
-    tasks = [asyncio.create_task(one(b, i)) for i in range(N)]
-    await asyncio.sleep(4)
-    print(f"t={time.perf_counter()-t0:.1f}s scaling 3 -> 1 with {N} requests in flight")
-    subprocess.run(K + ["scale", "deployment/llm-server", "--replicas=1"], check=True, capture_output=True)
-    def q(e):
-        r = json.load(urllib.request.urlopen("http://localhost:9090/api/v1/query?" + urllib.parse.urlencode({"query": e})))
-        return [x["value"][1] for x in r["data"]["result"]]
+    tasks = [asyncio.create_task(complete_on_new_connection(url, backend, f"Request {i}: a long story.", TOKENS))
+             for i in range(N)]
+    await asyncio.sleep(SCALE_AT_S)
+    print(f"t={time.perf_counter() - t0:.1f}s scaling {START} -> {END} with {N} requests in flight "
+          f"(request_action={cfg.request_action.policy})")
+    scale(cfg, END)
     for _ in range(3):
         await asyncio.sleep(3)
-        print(f"t={time.perf_counter()-t0:.0f}s  holding resources={q('sum(kube_pod_status_scheduled{namespace=\"llm\",condition=\"true\"})')} "
-              f"draining={q('count(kube_pod_deletion_timestamp{namespace=\"llm\"}) or vector(0)')} "
-              f"deployment status.replicas={q('kube_deployment_status_replicas{namespace=\"llm\"}')}")
-    res = await asyncio.gather(*tasks)
-    for i, r in enumerate(res):
-        got = len(r.chunk_times_s)
+        print(f"t={time.perf_counter() - t0:.0f}s"
+              f"  holding resources={prom.query_scalar(f'sum(kube_pod_status_scheduled{{{sel},condition=\"true\"}})')}"
+              f"  draining={prom.query_scalar(f'count(kube_pod_deletion_timestamp{{{sel}}}) or vector(0)')}"
+              f"  deployment status.replicas={prom.query_scalar(f'kube_deployment_status_replicas{{{sel}}}')}")
+
+    for i, r in enumerate(await asyncio.gather(*tasks)):
         if r.ok and r.completion_tokens == TOKENS:
             print(f"  req {i}: COMPLETED {TOKENS} tokens, e2e {r.e2e_s:.1f}s")
         else:
-            print(f"  req {i}: BROKEN after {got}/{TOKENS} tokens, e2e {r.e2e_s or 0:.1f}s, "
-                  f"ok={r.ok} finish={r.finish_reason} err={r.error}")
+            print(f"  req {i}: BROKEN after {len(r.chunk_times_s)}/{TOKENS} tokens, e2e {r.e2e_s or 0:.1f}s, "
+                  f"err={r.error}")
+
 
 asyncio.run(main())

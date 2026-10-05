@@ -7,42 +7,52 @@ concurrency when run against a single pod).
 
 Usage (cluster up):  uv run python scripts/stage2/load_spread.py [N]
 """
-import asyncio, json, sys, time, urllib.parse, urllib.request
-import httpx
-from pas.config import load_config
+
+import asyncio
+import statistics
+import sys
+import time
+
 from pas.backends import get_backend
-from pas.client import stream_completion
+from pas.backends.base import Metric
+from pas.client import complete_on_new_connection
+from pas.config import load_config
+from pas.prom import Prometheus
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
-PROM = "http://localhost:9090/api/v1/query?"
-Q = 'sum by (pod) (llamacpp:tokens_predicted_total{namespace="llm"})'
+TOKENS = 64
 
 
-def per_pod():
-    r = json.load(urllib.request.urlopen(PROM + urllib.parse.urlencode({"query": Q})))
-    return {x["metric"]["pod"]: float(x["value"][1]) for x in r["data"]["result"]}
-
-
-async def one(backend, i):
-    # A fresh client = a fresh TCP connection, so kube-proxy picks a pod each time.
-    async with httpx.AsyncClient(timeout=300) as c:
-        return await stream_completion(c, "http://localhost:8000", backend, f"Request {i}: tell me a story.", 64)
-
-
-async def main():
+async def main() -> None:
     cfg = load_config()
-    b = get_backend(cfg)
-    before = per_pod()
-    t = time.perf_counter()
-    res = await asyncio.gather(*(one(b, i) for i in range(N)))
-    wall = time.perf_counter() - t
+    backend = get_backend(cfg)
+    prom = Prometheus(cfg)
+    gen = backend.metric_map[Metric.GENERATION_TOKENS_TOTAL]
+    per_pod = f'sum by (pod) ({gen}{{namespace="{cfg.cluster.namespace}"}})'
+    url = f"http://localhost:{cfg.cluster.llm_host_port}"
+
+    # Prometheus only knows the counters as of its last scrape (up to one
+    # scrape interval old). Wait out any earlier activity first, or tokens
+    # from a previous test would be counted as this test's.
+    settle_s = cfg.cluster.scrape_interval_s * 2 + 2
+    await asyncio.sleep(settle_s)
+    before = prom.query_by(per_pod, "pod")
+    t0 = time.perf_counter()
+    res = await asyncio.gather(*(complete_on_new_connection(url, backend, f"Request {i}: tell me a story.", TOKENS)
+                                 for i in range(N)))
+    wall = time.perf_counter() - t0
     ok = [r for r in res if r.ok]
-    print(f"{len(ok)}/{N} ok in {wall:.1f}s; TTFT p50={sorted(r.ttft_s for r in ok)[len(ok)//2]*1000:.0f}ms "
-          f"max={max(r.ttft_s for r in ok)*1000:.0f}ms; TPOT p50={sorted(r.tpot_s for r in ok)[len(ok)//2]*1000:.1f}ms")
-    await asyncio.sleep(12)   # wait for >=2 scrapes
-    after = per_pod()
-    for p in sorted(after):
-        d = after[p] - before.get(p, 0)
-        print(f"  {p}: +{d:.0f} tokens = {d/64:.0f} requests")
+    if not ok:
+        sys.exit(f"all {N} requests failed: {res[0].error}")
+    print(f"{len(ok)}/{N} ok in {wall:.1f}s; "
+          f"TTFT p50={statistics.median(r.ttft_s for r in ok) * 1000:.0f}ms max={max(r.ttft_s for r in ok) * 1000:.0f}ms; "
+          f"TPOT p50={statistics.median(r.tpot_s for r in ok) * 1000:.1f}ms")
+
+    await asyncio.sleep(settle_s)   # let Prometheus scrape the final counters
+    after = prom.query_by(per_pod, "pod")
+    for pod in sorted(after):
+        d = after[pod] - before.get(pod, 0)
+        print(f"  {pod}: +{d:.0f} tokens = {d / TOKENS:.0f} requests")
+
 
 asyncio.run(main())

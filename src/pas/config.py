@@ -23,6 +23,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from pas.util import PasError
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASE_CONFIG = REPO_ROOT / "configs" / "base.yaml"
 
@@ -32,50 +34,61 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# The schema below declares types and constraints only. Default VALUES live in
+# exactly one place, configs/base.yaml, which is always loaded first. Defaults
+# repeated here could silently disagree with the YAML.
+
 class ExperimentCfg(_Strict):
     name: str
-    seed: int = 0
-    results_dir: str = "results"
+    seed: int
+    results_dir: str
 
 
 class ModelCfg(_Strict):
     name: str
     hf_repo: str
     file: str
-    local_dir: str = "data/models"
+    local_dir: str
 
     @property
     def local_path(self) -> Path:
         return REPO_ROOT / self.local_dir / self.file
 
+    def require_local_path(self) -> Path:
+        """The weights file, or a PasError telling the user how to get it."""
+        if not self.local_path.exists():
+            raise PasError(f"model file missing: {self.local_path}\nrun: uv run pas fetch-model")
+        return self.local_path
+
 
 class BackendCfg(_Strict):
     kind: str
     image: str
-    port: int = 8080
-    # Free-form: each backend validates its own params (they differ per server).
-    params: dict[str, Any] = Field(default_factory=dict)
+    port: int
+    # Backend-specific knobs. Each backend validates them with its own schema
+    # (see ModelServerBackend.Params), because they differ per server.
+    params: dict[str, Any]
 
 
 class HardwareCfg(_Strict):
     profile: str
-    cpus_per_replica: float = 4
-    memory_per_replica: str = "1Gi"
+    cpus_per_replica: float = Field(gt=0)
+    memory_per_replica: str
 
 
 class ClusterCfg(_Strict):
-    provider: str = "kind"
-    name: str = "pas"
-    namespace: str = "llm"
-    initial_replicas: int = 1
-    min_replicas: int = 1
-    max_replicas: int = 4
-    node_image: str | None = None
+    provider: str
+    name: str
+    namespace: str
+    initial_replicas: int = Field(ge=0)
+    min_replicas: int = Field(ge=0)
+    max_replicas: int = Field(ge=1)
+    node_image: str | None
     # Whole seconds: Prometheus durations like "0.5s" are invalid.
-    scrape_interval_s: int = Field(5, ge=1)
-    llm_host_port: int = 8000
-    prometheus_host_port: int = 9090
-    grafana_host_port: int = 3000
+    scrape_interval_s: int = Field(ge=1)
+    llm_host_port: int
+    prometheus_host_port: int
+    grafana_host_port: int
     monitoring_chart_version: str
 
     @property
@@ -87,12 +100,12 @@ class ClusterCfg(_Strict):
 class TraceCfg(_Strict):
     name: str
     path: str
-    window_start_s: float = 0
-    window_duration_s: float = 600
-    time_compression: float = 1.0
-    rate_scale: float = 1.0
-    max_input_tokens: int = 2048
-    max_output_tokens: int = 512
+    window_start_s: float
+    window_duration_s: float
+    time_compression: float
+    rate_scale: float
+    max_input_tokens: int
+    max_output_tokens: int
 
 
 class SloCfg(_Strict):
@@ -104,7 +117,7 @@ class PluginCfg(_Strict):
     """Selects one implementation of a pluggable interface, plus its knobs."""
 
     policy: str
-    params: dict[str, Any] = Field(default_factory=dict)
+    params: dict[str, Any]
 
 
 class Config(_Strict):
@@ -144,13 +157,21 @@ def parse_set(expr: str) -> dict:
 
 
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
+    """base.yaml, then each override file in order, then each --set; validated."""
     data = yaml.safe_load(BASE_CONFIG.read_text())
     for f in files:
         data = deep_merge(data, yaml.safe_load(Path(f).read_text()) or {})
     for s in sets:
         data = deep_merge(data, parse_set(s))
-    return Config.model_validate(data)
+    cfg = Config.model_validate(data)
+    # Also validate backend.params against the chosen backend's schema, so a
+    # typo there fails now, not halfway through an experiment. (Imported here
+    # because the backends module itself imports this one.)
+    from pas.backends import get_backend
+    get_backend(cfg)
+    return cfg
 
 
 def dump_config(cfg: Config) -> str:
+    """The resolved config as YAML: what gets saved next to every result."""
     return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False)

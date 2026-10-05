@@ -27,6 +27,7 @@ APP = "llm-server"   # label shared by Deployment, Service and PodMonitor
 # Inside the kind node, the repo's model folder is mounted here (see kind_config).
 NODE_MODEL_DIR = "/models"
 NODE_PORT_LLM, NODE_PORT_PROM, NODE_PORT_GRAFANA = 30080, 30090, 30300
+K8S_DEFAULT_GRACE_S = 30   # Kubernetes' default terminationGracePeriodSeconds
 
 
 def kind_config(cfg: Config) -> dict:
@@ -64,8 +65,9 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
     """(terminationGracePeriodSeconds, lifecycle) for the configured request action.
 
     What happens to in-flight requests when a pod is removed:
-      abort  Kubernetes' default: SIGTERM, and the server exits at once,
-             cutting off every running request.
+      abort  Kubernetes' default: SIGTERM right away. llama.cpp stops
+             generating and hangs until SIGKILL 30 s later, so every running
+             request is lost (after a 30 s freeze, as measured).
       drain  a preStop hook waits until the server is idle, then SIGTERM.
              The pod keeps holding its CPUs/GPU while draining: these are the
              "pinned replica-seconds" the Phase 4 study measures. If draining
@@ -74,12 +76,17 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
     """
     action = cfg.request_action.policy
     if action == "abort":
-        return 30, None
+        return K8S_DEFAULT_GRACE_S, None
     if action == "drain":
-        timeout = int(cfg.request_action.params.get("drain_timeout_s", 600))
+        timeout = int(cfg.request_action.params["drain_timeout_s"])
         script = get_backend(cfg).drain_script()
         return timeout, {"preStop": {"exec": {"command": ["sh", "-c", script]}}}
     raise NotImplementedError(f"request_action.policy={action!r} is not implemented yet (only drain, abort)")
+
+
+def scrape_pool_prefix(cfg: Config) -> str:
+    """How Prometheus names the scrape job our PodMonitor creates: podMonitor/<namespace>/<name>/<index>."""
+    return f"podMonitor/{cfg.cluster.namespace}/{APP}/"
 
 
 def llm_manifests(cfg: Config) -> list[dict]:
@@ -115,7 +122,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
                     "containers": [{
                         "name": "server",
                         "image": spec.image,
-                        # The image is pre-loaded into the node ("kind load"),
+                        # The image is pre-loaded into the node (cluster.load_image),
                         # so startup never includes a registry download. That
                         # matches the "image pre-pulled" cold-start condition.
                         "imagePullPolicy": "IfNotPresent",

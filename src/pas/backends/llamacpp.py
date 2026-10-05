@@ -22,11 +22,21 @@ Limitations compared with vLLM, verified on build b11382:
 
 from __future__ import annotations
 
-from pas.backends.base import ContainerSpec, Metric, ModelServerBackend
+from pydantic import Field
+
+from pas.backends.base import MODEL_MOUNT, BackendParams, ContainerSpec, Metric, ModelServerBackend
+
+
+class LlamaCppParams(BackendParams):
+    threads: int = Field(ge=1)      # CPU threads for decode and prefill: one replica's compute budget
+    parallel: int = Field(ge=1)     # slots = max requests decoded together (batch size cap)
+    ctx_size: int = Field(ge=1)     # total KV-cache tokens, shared by all slots
+    cache_prompt: bool              # reuse KV of earlier prompts (prefix caching)
 
 
 class LlamaCppBackend(ModelServerBackend):
     name = "llamacpp"
+    Params = LlamaCppParams
     metric_map = {
         Metric.RUNNING: "llamacpp:requests_processing",
         Metric.WAITING: "llamacpp:requests_deferred",
@@ -34,24 +44,28 @@ class LlamaCppBackend(ModelServerBackend):
         Metric.GENERATION_TOKENS_TOTAL: "llamacpp:tokens_predicted_total",
     }
 
+    @property
+    def max_concurrency(self) -> int:
+        return self.params.parallel
+
     def container_spec(self) -> ContainerSpec:
-        p = self.cfg.backend.params
+        p = self.params
         port = self.cfg.backend.port
         args = [
-            "-m", f"/models/{self.cfg.model.file}",
-            "--host", "0.0.0.0",
+            "-m", f"{MODEL_MOUNT}/{self.cfg.model.file}",
+            "--host", "0.0.0.0",                        # listen on all interfaces (needed inside a container)
             "--port", str(port),
             "-a", self.cfg.model.name,                  # model name clients put in requests
-            "-t", str(p.get("threads", 4)),             # decode threads
-            "-tb", str(p.get("threads", 4)),            # prefill threads (keep equal: one CPU budget per replica)
-            "-np", str(p.get("parallel", 4)),           # slots = max concurrent requests in the batch
-            "-c", str(p.get("ctx_size", 8192)),         # total KV-cache tokens
+            "-t", str(p.threads),                       # decode threads
+            "-tb", str(p.threads),                      # prefill threads (keep equal: one CPU budget per replica)
+            "-np", str(p.parallel),                     # slots = max concurrent requests in the batch
+            "-c", str(p.ctx_size),                      # total KV-cache tokens
             "--kv-unified",                             # one shared KV pool (see module docstring)
             "--metrics",                                # enable Prometheus /metrics
             "--no-webui",
             "--cache-ram", "0",                         # no host-RAM prompt cache (default 8 GiB would blow pod memory limits)
         ]
-        if not p.get("cache_prompt", False):
+        if not p.cache_prompt:
             args.append("--no-cache-prompt")
         return ContainerSpec(
             image=self.cfg.backend.image,

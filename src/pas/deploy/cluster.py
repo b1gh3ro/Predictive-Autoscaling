@@ -14,55 +14,66 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import sys
 import tempfile
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
-
 import yaml
 
 from pas.config import Config
 from pas.deploy import monitoring
-from pas.deploy.manifests import APP, kind_config, llm_manifests
+from pas.deploy.manifests import APP, kind_config, llm_manifests, scrape_pool_prefix
+from pas.prom import Prometheus
+from pas.util import PasError, run, wait_until
+
+HELM_REPO = ("prometheus-community", "https://prometheus-community.github.io/helm-charts")
 
 
-def _run(cmd: list[str], *, input: str | None = None, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
-    if not quiet:
-        print("  $ " + " ".join(cmd))
-    # Flush our own output first, or (when redirected to a file) it appears
-    # after the subprocess's output, which writes straight to the file.
-    sys.stdout.flush()
-    return subprocess.run(cmd, input=input, text=True, check=check,
-                          capture_output=quiet)
+# ------------------------------------------------------------------ helpers
 
-
-def _yaml_docs(objs: list[dict]) -> str:
+def to_yaml(*objs: dict) -> str:
+    """One or more objects as a multi-document YAML string (documents separated by ---)."""
     return yaml.safe_dump_all(objs, sort_keys=False)
 
 
-def _kubectl(cfg: Config, *args: str) -> list[str]:
+@contextmanager
+def _yaml_file(obj: dict) -> Iterator[str]:
+    """A temporary YAML file holding `obj`, for tools that only accept a file path (kind, helm)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+        f.write(to_yaml(obj))
+        f.flush()
+        yield f.name
+
+
+def kubectl(cfg: Config, *args: str) -> list[str]:
+    """A kubectl command pinned to this cluster's context."""
     return ["kubectl", "--context", cfg.cluster.context, *args]
 
 
-def cluster_exists(cfg: Config) -> bool:
-    out = _run(["kind", "get", "clusters"], quiet=True, check=False).stdout
-    return cfg.cluster.name in out.split()
-
-
-def _node(cfg: Config) -> str:
+def node_container(cfg: Config) -> str:
+    """Name of the Docker container that *is* the kind node."""
     return f"{cfg.cluster.name}-control-plane"
 
 
-def _image_in_node(cfg: Config, image: str) -> bool:
-    """Exact tag match: a substring test would treat ':server-b1138' as present when ':server-b11382' is."""
-    out = _run(["docker", "exec", _node(cfg), "crictl", "images", "-o", "json"], quiet=True, check=False).stdout
-    try:
-        images = json.loads(out)["images"]
-    except (ValueError, KeyError):
-        return False
-    return any(image in (img.get("repoTags") or []) for img in images)
+def cluster_exists(cfg: Config) -> bool:
+    out = run(["kind", "get", "clusters"], echo=False, capture=True, check=False).stdout
+    return cfg.cluster.name in out.split()
 
+
+def scale(cfg: Config, replicas: int) -> None:
+    """Set the Deployment's replica count. This one number is what every autoscaler changes."""
+    run(kubectl(cfg, "-n", cfg.cluster.namespace, "scale", f"deployment/{APP}", f"--replicas={replicas}"),
+        echo=False, capture=True)
+
+
+def wait_rollout(cfg: Config, timeout_s: int = 180) -> None:
+    """Block until the Deployment's desired replicas all exist and are ready."""
+    run(kubectl(cfg, "-n", cfg.cluster.namespace, "rollout", "status", f"deployment/{APP}",
+                "--timeout", f"{timeout_s}s"))
+
+
+# ------------------------------------------------------------ cluster state
 
 def cluster_drift(cfg: Config) -> list[str]:
     """Settings kind fixes at creation time that differ between the config and the live cluster.
@@ -71,7 +82,7 @@ def cluster_drift(cfg: Config) -> list[str]:
     cluster. Without this check, `cluster up` would silently keep the old
     values and, for example, print a port that isn't mapped.
     """
-    info = json.loads(_run(["docker", "inspect", _node(cfg)], quiet=True).stdout)[0]
+    info = json.loads(run(["docker", "inspect", node_container(cfg)], echo=False, capture=True).stdout)[0]
     want = kind_config(cfg)["nodes"][0]
     problems = []
     bound = {(b["HostIp"], int(b["HostPort"]), int(cport.split("/")[0]))
@@ -88,7 +99,18 @@ def cluster_drift(cfg: Config) -> list[str]:
     return problems
 
 
-def _load_image(cfg: Config, image: str) -> None:
+def image_in_node(cfg: Config, image: str) -> bool:
+    """Exact tag match: a substring test would treat ':server-b1138' as present when ':server-b11382' is."""
+    out = run(["docker", "exec", node_container(cfg), "crictl", "images", "-o", "json"],
+              echo=False, capture=True, check=False).stdout
+    try:
+        images = json.loads(out)["images"]
+    except (ValueError, KeyError):
+        return False
+    return any(image in (img.get("repoTags") or []) for img in images)
+
+
+def load_image(cfg: Config, image: str) -> None:
     """Copy a local Docker image into the kind node's container runtime (containerd).
 
     Equivalent to `kind load docker-image`, which fails with Docker 29's
@@ -97,41 +119,40 @@ def _load_image(cfg: Config, image: str) -> None:
     with --all-platforms, so it fails with "content digest ... not found".
     Exporting only linux/amd64 avoids that.
     """
-    print(f"  $ docker save --platform linux/amd64 {image} | docker exec -i {_node(cfg)} ctr -n k8s.io images import -")
+    node = node_container(cfg)
+    print(f"  $ docker save --platform linux/amd64 {image} | docker exec -i {node} ctr -n k8s.io images import -")
+    # Two processes connected by a pipe: docker save writes the image as a
+    # tar stream to stdout, and ctr inside the node reads it from stdin.
     with tempfile.TemporaryFile() as save_err:
         save = subprocess.Popen(["docker", "save", "--platform", "linux/amd64", image],
                                 stdout=subprocess.PIPE, stderr=save_err)
-        imp = subprocess.run(["docker", "exec", "-i", _node(cfg), "ctr", "--namespace=k8s.io", "images", "import",
+        imp = subprocess.run(["docker", "exec", "-i", node, "ctr", "--namespace=k8s.io", "images", "import",
                               "--digests", "--snapshotter=overlayfs", "-"],
                              stdin=save.stdout, capture_output=True, text=True)
         save.stdout.close()
         save_rc = save.wait()
         save_err.seek(0)
         if save_rc != 0:
-            raise RuntimeError(f"docker save failed: {save_err.read().decode(errors='replace').strip()[-500:]}")
+            raise PasError(f"docker save failed: {save_err.read().decode(errors='replace').strip()[-500:]}")
     if imp.returncode != 0:
-        raise RuntimeError(f"image import failed: {imp.stderr.strip()[-500:]}")
-    if not _image_in_node(cfg, image):
-        raise RuntimeError(f"import reported success but {image} is not in the node")
-
-
-def scrape_targets(cfg: Config) -> dict[str, str]:
-    """{pod name: health} for the model-server scrape targets Prometheus knows about."""
-    r = httpx.get(f"http://localhost:{cfg.cluster.prometheus_host_port}/api/v1/targets",
-                  params={"state": "active"}, timeout=5)
-    return {t["labels"].get("pod", "?"): t["health"]
-            for t in r.json()["data"]["activeTargets"]
-            if t["scrapePool"].startswith(f"podMonitor/{cfg.cluster.namespace}/{APP}/")}
+        raise PasError(f"image import failed: {imp.stderr.strip()[-500:]}")
+    if not image_in_node(cfg, image):
+        raise PasError(f"import reported success but {image} is not in the node")
 
 
 def ready_pods(cfg: Config) -> set[str]:
-    out = _run(_kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}", "-o", "json"),
-               quiet=True).stdout
-    pods = json.loads(out)["items"]
+    """Names of model-server pods that are Ready and not shutting down."""
+    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}", "-o", "json"),
+              echo=False, capture=True).stdout
     # A terminating (draining) pod can still report Ready=True; it's on its way out, so skip it.
-    return {p["metadata"]["name"] for p in pods
+    return {p["metadata"]["name"] for p in json.loads(out)["items"]
             if "deletionTimestamp" not in p["metadata"]
             and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))}
+
+
+def scrape_targets(cfg: Config) -> dict[str, str]:
+    """{pod: health} of the model-server targets Prometheus is scraping."""
+    return Prometheus(cfg).targets(scrape_pool_prefix(cfg))
 
 
 def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
@@ -143,37 +164,35 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
     a sidecar then tells Prometheus to reload. Traffic sent before that point
     is served but never recorded, so experiments must wait for this too.
     """
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            want, have = ready_pods(cfg), scrape_targets(cfg)
-            if want and all(have.get(p) == "up" for p in want):
-                print(f"  scraping {len(want)} pod(s): " + ", ".join(sorted(want)))
-                return True
-        except (httpx.HTTPError, KeyError, ValueError, subprocess.CalledProcessError):
-            pass   # Prometheus or the API server briefly unreachable / still starting: retry
-        time.sleep(3)
-    return False
+    def all_scraped() -> bool:
+        want, have = ready_pods(cfg), scrape_targets(cfg)
+        return bool(want) and all(have.get(p) == "up" for p in want)
 
+    # Prometheus or the API server can be briefly unreachable while starting: retry.
+    ok = wait_until(all_scraped, timeout_s, interval_s=3,
+                    retry_on=(httpx.HTTPError, KeyError, ValueError, subprocess.CalledProcessError))
+    if ok:
+        print("  scraping: " + ", ".join(sorted(ready_pods(cfg))))
+    return ok
+
+
+# ----------------------------------------------------------------- commands
 
 def render(cfg: Config) -> str:
     """All generated YAML, for reading and learning (`pas cluster render`)."""
-    parts = [
-        "# ---- kind cluster config ----", yaml.safe_dump(kind_config(cfg), sort_keys=False),
-        "# ---- Helm values for kube-prometheus-stack ----", yaml.safe_dump(monitoring.helm_values(cfg), sort_keys=False),
-        "# ---- model-server objects (kubectl apply) ----", _yaml_docs(llm_manifests(cfg)),
-    ]
-    return "\n".join(parts)
+    return "\n".join([
+        "# ---- kind cluster config ----", to_yaml(kind_config(cfg)),
+        "# ---- Helm values for kube-prometheus-stack ----", to_yaml(monitoring.helm_values(cfg)),
+        "# ---- model-server objects (kubectl apply) ----", to_yaml(*llm_manifests(cfg)),
+    ])
 
 
-def up(cfg: Config) -> int:
-    for tool in ("docker", "kind", "kubectl", "helm"):
-        if not shutil.which(tool):
-            print(f"missing tool: {tool}", file=sys.stderr)
-            return 1
-    if not cfg.model.local_path.exists():
-        print("model missing, run `pas fetch-model` first", file=sys.stderr)
-        return 1
+def up(cfg: Config) -> None:
+    """Create or update everything. Raises PasError on an expected problem."""
+    missing = [t for t in ("docker", "kind", "kubectl", "helm") if not shutil.which(t)]
+    if missing:
+        raise PasError(f"missing tools: {', '.join(missing)}")
+    cfg.model.require_local_path()
     c = cfg.cluster
 
     print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
@@ -181,81 +200,70 @@ def up(cfg: Config) -> int:
         print(f"  cluster '{c.name}' already exists, keeping it")
         drift = cluster_drift(cfg)
         if drift:
-            print("  the existing cluster doesn't match the config (kind can't change these after creation):",
-                  *[f"    - {d}" for d in drift],
-                  "  recreate it: uv run pas cluster down && uv run pas cluster up", sep="\n", file=sys.stderr)
-            return 1
+            raise PasError("the existing cluster doesn't match the config (kind can't change these after creation):\n"
+                           + "\n".join(f"  - {d}" for d in drift)
+                           + "\nrecreate it: uv run pas cluster down && uv run pas cluster up")
     else:
-        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
-            f.write(yaml.safe_dump(kind_config(cfg)))
-            f.flush()
-            _run(["kind", "create", "cluster", "--config", f.name, "--wait", "120s"])
-    node_image = _run(["docker", "inspect", _node(cfg), "--format", "{{.Config.Image}}"],
-                      quiet=True).stdout.strip()
+        with _yaml_file(kind_config(cfg)) as path:
+            run(["kind", "create", "cluster", "--config", path, "--wait", "120s"])
+    node_image = run(["docker", "inspect", node_container(cfg), "--format", "{{.Config.Image}}"],
+                     echo=False, capture=True).stdout.strip()
     print(f"  node image: {node_image}")
 
     print("[2/7] load the model-server image into the node (so pods never download it)")
     image = cfg.backend.image
-    if _image_in_node(cfg, image):
+    if image_in_node(cfg, image):
         print(f"  {image} already in node")
     else:
-        if _run(["docker", "image", "inspect", image], quiet=True, check=False).returncode != 0:
-            _run(["docker", "pull", image])
-        _load_image(cfg, image)
+        if run(["docker", "image", "inspect", image], echo=False, capture=True, check=False).returncode != 0:
+            run(["docker", "pull", image])
+        load_image(cfg, image)
 
     print("[3/7] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
-    _run(["helm", "repo", "add", "prometheus-community", "https://prometheus-community.github.io/helm-charts",
-          "--force-update"], quiet=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
-        f.write(yaml.safe_dump(monitoring.helm_values(cfg)))
-        f.flush()
-        _run(["helm", "upgrade", "--install", monitoring.RELEASE, "prometheus-community/kube-prometheus-stack",
-              "--version", c.monitoring_chart_version, "--kube-context", c.context,
-              "--namespace", monitoring.NAMESPACE, "--create-namespace",
-              "-f", f.name, "--wait", "--timeout", "10m"])
+    run(["helm", "repo", "add", *HELM_REPO, "--force-update"], echo=False, capture=True)
+    with _yaml_file(monitoring.helm_values(cfg)) as values:
+        run(["helm", "upgrade", "--install", monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack",
+             "--version", c.monitoring_chart_version, "--kube-context", c.context,
+             "--namespace", monitoring.NAMESPACE, "--create-namespace",
+             "-f", values, "--wait", "--timeout", "10m"])
 
     print("[4/7] Grafana dashboard")
-    _run(_kubectl(cfg, "apply", "-f", "-"), input=_yaml_docs([monitoring.dashboard_configmap(cfg)]))
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(monitoring.dashboard_configmap(cfg)))
 
     print("[5/7] model server: Namespace, Deployment, Service, PodMonitor")
-    _run(_kubectl(cfg, "apply", "-f", "-"), input=_yaml_docs(llm_manifests(cfg)))
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*llm_manifests(cfg)))
 
     print("[6/7] wait until the replicas are ready")
-    _run(_kubectl(cfg, "-n", c.namespace, "rollout", "status", f"deployment/{APP}", "--timeout", "180s"))
+    wait_rollout(cfg)
 
     print("[7/7] wait until Prometheus is actually scraping every model-server pod")
     if not wait_for_scrape_targets(cfg):
-        print("  Prometheus is not scraping all pods yet; dashboards will be empty for now", file=sys.stderr)
-        return 1
+        raise PasError("Prometheus is not scraping all model-server pods yet; dashboards would be empty")
 
     print(f"""
 ready.
   model server (via Service) : http://localhost:{c.llm_host_port}      try: uv run pas smoke --host-port {c.llm_host_port}
   Prometheus                 : http://localhost:{c.prometheus_host_port}
-  Grafana                    : http://localhost:{c.grafana_host_port}/d/pas-llm-serving   (no login)
-  scale by hand              : kubectl --context {c.context} -n {c.namespace} scale deployment/{APP} --replicas=3""")
-    return 0
+  Grafana                    : http://localhost:{c.grafana_host_port}/d/{monitoring.DASHBOARD_UID}   (no login)
+  scale by hand              : {" ".join(kubectl(cfg, "-n", c.namespace, "scale", f"deployment/{APP}", "--replicas=3"))}""")
 
 
-def status(cfg: Config) -> int:
+def status(cfg: Config) -> None:
     if not cluster_exists(cfg):
-        print(f"no kind cluster named '{cfg.cluster.name}'. Run `pas cluster up`.")
-        return 1
-    _run(_kubectl(cfg, "get", "nodes", "-o", "wide"))
-    _run(_kubectl(cfg, "-n", cfg.cluster.namespace, "get", "deployment,pods,service", "-o", "wide"))
-    _run(_kubectl(cfg, "-n", monitoring.NAMESPACE, "get", "pods"))
+        raise PasError(f"no kind cluster named '{cfg.cluster.name}'. Run: uv run pas cluster up")
+    run(kubectl(cfg, "get", "nodes", "-o", "wide"))
+    run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "deployment,pods,service", "-o", "wide"))
+    run(kubectl(cfg, "-n", monitoring.NAMESPACE, "get", "pods"))
     try:
         targets = scrape_targets(cfg)
         print("Prometheus scrape targets (model servers): "
               + (", ".join(f"{p}={h}" for p, h in sorted(targets.items())) or "none yet"))
     except httpx.HTTPError as e:
         print(f"Prometheus not reachable: {e}")
-    return 0
 
 
-def down(cfg: Config) -> int:
+def down(cfg: Config) -> None:
     if not cluster_exists(cfg):
         print(f"no kind cluster named '{cfg.cluster.name}'")
-        return 0
-    _run(["kind", "delete", "cluster", "--name", cfg.cluster.name])
-    return 0
+        return
+    run(["kind", "delete", "cluster", "--name", cfg.cluster.name])

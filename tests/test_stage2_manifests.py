@@ -106,7 +106,15 @@ def test_cluster_drift_detects_unmapped_port(monkeypatch):
         "Config": {"Image": "kindest/node:v1.37.0"},
     }]
     fake = subprocess.CompletedProcess([], 0, stdout=json.dumps(inspect), stderr="")
-    monkeypatch.setattr(cluster, "_run", lambda *a, **k: fake)
+    monkeypatch.setattr(cluster, "run", lambda *a, **k: fake)
     assert cluster.cluster_drift(cfg) == []
     drift = cluster.cluster_drift(load_config(sets=["cluster.grafana_host_port=3001"]))
     assert len(drift) == 1 and "3001" in drift[0]
+
+
+def test_dashboard_uses_backend_metric_names():
+    # The dashboard must not hardcode server-specific names: it reads metric_map.
+    cfg = load_config()
+    exprs = " ".join(t["expr"] for p in dashboard(cfg)["panels"] for t in p.get("targets", []))
+    for name in get_backend(cfg).metric_map.values():
+        assert name in exprs
