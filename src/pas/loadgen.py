@@ -27,11 +27,23 @@ from pas.client import RequestResult, complete_on_new_connection
 from pas.stats import summarize
 
 
-def record(res: RequestResult, sent_at: float, **tags) -> dict:
-    """One request's log line: our tags + timing. The generated text is dropped (only its length matters)."""
+MAX_LAG_S = 0.1   # open loop: if the p95 send delay exceeds this, the generator (not the server) was the bottleneck
+
+
+def record(res: RequestResult, sent: tuple[float, float], **tags) -> dict:
+    """One request's log line: our tags + timing. The generated text is dropped (only its length matters).
+
+    `sent` = (wall-clock time, monotonic time) at sending. Wall time lines up
+    with server logs and Prometheus; monotonic time is what durations are
+    computed from, because the wall clock can jump (NOTES.md, Stage 3).
+    """
     d = res.to_dict()
     d.pop("text")
-    return {**tags, "sent_at": sent_at, **d}
+    return {**tags, "sent_at": sent[0], "sent_mono": sent[1], **d}
+
+
+def _now() -> tuple[float, float]:
+    return time.time(), time.monotonic()
 
 
 async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
@@ -56,9 +68,9 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
         nonlocal started
         while keep_going():
             started += 1
-            sent_at = time.time()
+            sent = _now()
             res = await complete_on_new_connection(url, backend, next(prompt_iter), max_tokens)
-            records.append(record(res, sent_at, client=i, **tags))
+            records.append(record(res, sent, client=i, **tags))
 
     await asyncio.gather(*(client(i) for i in range(concurrency)))
     return records
@@ -81,17 +93,17 @@ async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], m
 
     `lag_s` records how late each request actually left compared with its
     schedule. Large lags mean the *load generator* couldn't keep up, which
-    would make the measurement wrong, so it is logged and checked.
+    would make the measurement wrong, so step_summary flags it (MAX_LAG_S).
     """
     prompt_iter = cycle(prompts)
     t0 = time.monotonic()
     records: list[dict] = []
 
     async def one(offset: float, prompt: str) -> None:
-        sent_at = time.time()
-        lag = time.monotonic() - t0 - offset
+        sent = _now()
+        lag = sent[1] - t0 - offset
         res = await complete_on_new_connection(url, backend, prompt, max_tokens)
-        records.append(record(res, sent_at, sched_offset_s=offset, lag_s=lag, **tags))
+        records.append(record(res, sent, sched_offset_s=offset, lag_s=lag, **tags))
 
     tasks = []
     for offset in arrivals:
@@ -106,9 +118,11 @@ def step_summary(records: list[dict]) -> dict:
     ok = [r for r in records if r["ok"]]
     if not ok:
         return {"requests": len(records), "ok": 0}
-    start = min(r["sent_at"] for r in records)
-    end = max(r["sent_at"] + r["e2e_s"] for r in ok)
+    # Monotonic times only: a wall-clock jump during the step must not distort its duration.
+    start = min(r["sent_mono"] for r in records)
+    end = max(r["sent_mono"] + r["e2e_s"] for r in ok)
     wall = end - start
+    lag = summarize(r.get("lag_s") for r in records)   # open loop only
     return {
         "requests": len(records),
         "ok": len(ok),
@@ -120,5 +134,6 @@ def step_summary(records: list[dict]) -> dict:
         "ttft_s": summarize(r["ttft_s"] for r in ok),
         "tpot_s": summarize(r["tpot_s"] for r in ok),
         "e2e_s": summarize(r["e2e_s"] for r in ok),
-        "lag_s": summarize(r.get("lag_s") for r in records),   # open loop only
+        "lag_s": lag,
+        "generator_lagging": lag.get("p95", 0) > MAX_LAG_S,
     }

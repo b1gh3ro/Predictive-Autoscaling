@@ -36,9 +36,9 @@ def test_poisson_arrivals_rate_and_reproducibility():
     assert sum(gaps) / len(gaps) == pytest.approx(0.1, rel=0.1)           # mean gap = 1 / rate
 
 
-def _rec(sent, e2e, tokens=10, ok=True, ttft=0.1, tpot=0.01):
-    return {"sent_at": sent, "e2e_s": e2e, "ok": ok, "completion_tokens": tokens, "prompt_tokens": 5,
-            "ttft_s": ttft, "tpot_s": tpot}
+def _rec(sent, e2e, tokens=10, ok=True, ttft=0.1, tpot=0.01, wall_offset=1000.0, lag=None):
+    return {"sent_at": sent + wall_offset, "sent_mono": sent, "e2e_s": e2e, "ok": ok, "completion_tokens": tokens,
+            "prompt_tokens": 5, "ttft_s": ttft, "tpot_s": tpot, "lag_s": lag}
 
 
 def test_step_summary_throughput_uses_wall_time():
@@ -47,6 +47,33 @@ def test_step_summary_throughput_uses_wall_time():
     assert s["wall_s"] == pytest.approx(2.0)          # first send at 0, last finish at 2
     assert s["output_tok_per_s"] == pytest.approx(10.0)
     assert step_summary([_rec(0, 1, ok=False)])["ok"] == 0
+
+
+def test_step_summary_ignores_wall_clock_jumps():
+    # The second request's wall time jumped back 0.8 s (WSL time sync); monotonic times are fine.
+    s = step_summary([_rec(0.0, 1.0), _rec(1.0, 1.0, wall_offset=999.2)])
+    assert s["wall_s"] == pytest.approx(2.0)
+
+
+def test_step_summary_flags_a_lagging_load_generator():
+    assert not step_summary([_rec(0, 1, lag=0.001), _rec(1, 1, lag=0.002)])["generator_lagging"]
+    assert step_summary([_rec(0, 1, lag=0.5), _rec(1, 1, lag=0.6)])["generator_lagging"]
+
+
+def test_slo_check_without_tpot():
+    from pas.profiling.capacity import _meets_slo
+
+    cfg = load_config()
+    step = {"ok": 3, "errors": 0, "ttft_s": {"p95": 0.1}, "tpot_s": {"n": 0}}   # 1-token outputs: no TPOT
+    assert _meets_slo(cfg, step)
+    assert not _meets_slo(cfg, {**step, "errors": 1})
+
+
+def test_fmt_summary_never_uses_scientific_notation_for_large_numbers():
+    from pas.stats import fmt_summary
+
+    out = fmt_summary(summarize([2.5, 2.6, 2.7]), scale=1000, unit="ms")
+    assert "e+" not in out and "2600ms" in out
 
 
 def test_server_url_targets():
@@ -106,6 +133,18 @@ def test_update_profile_replaces_only_its_section(tmp_path, monkeypatch):
     p = store.load_profile(cfg)
     assert p["startup"]["warm"]["x"] == 4 and p["startup"]["cold"]["x"] == 2 and p["capacity"]["y"] == 3
     assert p["startup"]["warm"]["source"] == "results/run1" and p["model"] == cfg.model.name
+    assert p["startup"]["warm"]["setup"]["params"] == cfg.backend.params   # each section records its own setup
+
+
+def test_empty_profile_file_is_treated_as_empty(tmp_path, monkeypatch):
+    from pas.profiling import store
+
+    monkeypatch.setattr(store, "REPO_ROOT", tmp_path)
+    cfg = load_config()
+    path = store.profile_path(cfg)
+    path.parent.mkdir(parents=True)
+    path.write_text("")
+    assert store.load_profile(cfg) == {}
 
 
 def test_startup_phases_are_consecutive_and_sum_to_total():
@@ -169,7 +208,9 @@ def test_closed_loop_runs_until_min_requests(monkeypatch):
 
     monkeypatch.setattr(loadgen, "complete_on_new_connection", fake)
     recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=2, min_s=0.0, max_s=5.0, min_requests=25))
-    assert 25 <= len(recs) <= 26          # stops right after reaching the count (2 clients may overshoot by 1)
+    # Exactly 25: the count is checked and incremented with no await in between, so the
+    # two clients can't both pass the check for request number 25.
+    assert len(recs) == 25
     recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=1, min_s=0.0, max_s=0.05, min_requests=10**6))
     assert len(recs) < 10                 # ...but never runs past max_s
 
@@ -178,8 +219,19 @@ def test_git_dirty_ignores_profiles(monkeypatch):
     from pas import results
 
     cfg = load_config()
+    # Keep the test free of Docker and of hashing the model file.
+    monkeypatch.setattr(results.shutil, "which", lambda name: None)
+    monkeypatch.setattr(results, "file_sha256", lambda path: "x")
     monkeypatch.setattr(results, "_git", lambda *a: "?? profiles/laptop-cpu/x.yaml" if a[0] == "status" else "abc")
     monkeypatch.setattr(results, "power_source", lambda: "ac")
     assert results.environment_snapshot(cfg)["git_dirty"] is False
     monkeypatch.setattr(results, "_git", lambda *a: " M src/pas/cli.py" if a[0] == "status" else "abc")
     assert results.environment_snapshot(cfg)["git_dirty"] is True
+
+
+def test_capacity_line_prints_without_tpot():
+    from pas.profiling.capacity import _line
+
+    step = {"ok": 2, "errors": 0, "req_per_s": 1.0, "output_tok_per_s": 1.0, "generator_lagging": False,
+            "ttft_s": {"p50": 0.1, "p95": 0.2}, "tpot_s": {"n": 0}}
+    assert "nan" in _line("x", step)

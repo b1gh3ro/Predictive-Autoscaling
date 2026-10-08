@@ -33,6 +33,7 @@ from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.util import PasError
 
+NAN = float("nan")      # shown for TPOT when a step has none (1-token outputs have no gaps between tokens)
 PROMPTS_PER_MIX = 120   # distinct prompts prepared per mix (reused in a cycle if a step needs more)
 
 
@@ -46,16 +47,24 @@ def _compact(step: dict, min_requests: int) -> dict:
         "req_per_s": round(step["req_per_s"], 3),
         "output_tok_per_s": round(step["output_tok_per_s"], 1),
         "ttft_p50_s": round(step["ttft_s"]["p50"], 4), "ttft_p95_s": round(step["ttft_s"]["p95"], 4),
-        "tpot_p50_s": round(step["tpot_s"]["p50"], 4), "tpot_p95_s": round(step["tpot_s"]["p95"], 4),
+        "tpot_p50_s": round(step["tpot_s"].get("p50", NAN), 4),
+        "tpot_p95_s": round(step["tpot_s"].get("p95", NAN), 4),
         "e2e_p50_s": round(step["e2e_s"]["p50"], 3),
+        "generator_lagging": step["generator_lagging"],
         "requests": step["requests"], "errors": step["errors"],
     }
 
 
 def _meets_slo(cfg: Config, step: dict) -> bool:
-    return (step.get("ok", 0) > 0 and step["errors"] == 0
-            and step["ttft_s"]["p95"] * 1000 <= cfg.slo.ttft_ms
-            and step["tpot_s"]["p95"] * 1000 <= cfg.slo.tpot_ms)
+    """p95 TTFT and p95 TPOT within the SLO, and no errors.
+
+    TPOT is undefined for 1-token outputs (no gaps between tokens); then only TTFT is checked.
+    """
+    if step.get("ok", 0) == 0 or step["errors"]:
+        return False
+    tpot_p95 = step["tpot_s"].get("p95")
+    return (step["ttft_s"]["p95"] * 1000 <= cfg.slo.ttft_ms
+            and (tpot_p95 is None or tpot_p95 * 1000 <= cfg.slo.tpot_ms))
 
 
 def _line(label: str, step: dict) -> str:
@@ -63,8 +72,9 @@ def _line(label: str, step: dict) -> str:
         return f"  {label:22s} all {step.get('requests', 0)} requests failed"
     return (f"  {label:22s} n={step['ok']:3d} {step['req_per_s']:6.2f} req/s {step['output_tok_per_s']:7.1f} tok/s | "
             f"TTFT p50 {step['ttft_s']['p50'] * 1000:6.0f} p95 {step['ttft_s']['p95'] * 1000:6.0f} ms | "
-            f"TPOT p50 {step['tpot_s']['p50'] * 1000:5.1f} p95 {step['tpot_s']['p95'] * 1000:5.1f} ms"
-            + (f" | {step['errors']} errors" if step["errors"] else ""))
+            f"TPOT p50 {step['tpot_s'].get('p50', NAN) * 1000:5.1f} p95 {step['tpot_s'].get('p95', NAN) * 1000:5.1f} ms"
+            + (f" | {step['errors']} errors" if step["errors"] else "")
+            + (" | LOAD GENERATOR LAGGING: rate not actually delivered" if step["generator_lagging"] else ""))
 
 
 def profile_capacity(cfg: Config, target: str) -> RunDir:
@@ -151,6 +161,6 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
     summary = {"target": target, "slo": cfg.slo.model_dump(), "mixes": results,
                "reference_drift": None if drift is None else round(drift, 4)}
     out.write_json("summary.json", summary)
-    path = update_profile(cfg, ["capacity"], {k: v for k, v in summary.items()}, out.path)
+    path = update_profile(cfg, ["capacity"], summary, out.path)
     print(f"profile updated: {path}")
     return out

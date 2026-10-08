@@ -18,6 +18,8 @@ the matching section here is updated (see "Keeping this in sync" at the bottom).
 | 3 | [03-cli-and-cluster.md](03-cli-and-cluster.md) | `src/pas/cli.py`, `src/pas/deploy/cluster.py` | What each `pas` command does, step by step, including building the Kubernetes cluster |
 | 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `src/pas/deploy/manifests.py`, `src/pas/deploy/monitoring.py` | The Kubernetes objects we generate, the drain hook, Prometheus/Grafana setup, every dashboard query |
 | 5 | [05-tests-and-scripts.md](05-tests-and-scripts.md) | `tests/*.py`, `scripts/stage2/*.py`, `scripts/docs_sync.py` | What each test proves and which bug it would catch; the two experiment scripts behind the Stage 2 findings; the docs sync tool |
+| 6 | [06-measurement-foundations.md](06-measurement-foundations.md) | `src/pas/stats.py`, `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py` | How measurements are summarized, saved and made reproducible; exact-length prompts; closed- and open-loop load; the profile file |
+| 7 | [07-profilers.md](07-profilers.md) | `src/pas/profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/measure_all.py`, `tests/test_stage3.py` | The Stage 3 measurements: cold-start phase breakdown and per-replica capacity |
 
 If you only have 20 minutes: read the "What this file is for" and "Design
 notes" parts of each section, and skip the line-by-line bullets.
@@ -37,6 +39,7 @@ down to the hardware:
      │
      ├─ serve / stop ──► docker run <ContainerSpec>           (one local replica)
      ├─ smoke ─────────► client.py ──HTTP──► model server      (one timed request + metrics check)
+     ├─ profile ───────► profiling/  (startup phases, capacity sweeps) ─► results/ + profiles/
      └─ cluster up ────► deploy/cluster.py
                             ├─ kind: a Kubernetes node inside a Docker container
                             ├─ deploy/monitoring.py ─► Helm: Prometheus, kube-state-metrics, Grafana (+ dashboard)

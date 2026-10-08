@@ -16,7 +16,6 @@ import json
 import os
 import platform
 import shutil
-import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -72,6 +71,8 @@ def power_source() -> str:
 def require_ac_power(cfg: Config) -> str:
     """Raise PasError on battery if the config requires AC power. Returns the power source."""
     source = power_source()
+    if source == "unknown":
+        print("warning: could not tell whether the machine is on battery; recorded as 'unknown'")
     if source == "battery" and cfg.experiment.require_ac_power:
         raise PasError("on battery power: the CPU is throttled and results would not be comparable.\n"
                        "plug in (and set Windows power mode to 'Best performance'), "
@@ -97,7 +98,7 @@ def file_sha256(path: Path) -> str:
 
 
 def _git(*args: str) -> str:
-    return subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True).stdout.strip()
+    return run(["git", "-C", str(REPO_ROOT), *args], echo=False, capture=True, check=False).stdout.strip()
 
 
 def environment_snapshot(cfg: Config) -> dict:
@@ -121,8 +122,9 @@ def environment_snapshot(cfg: Config) -> dict:
         "cpu_count": os.cpu_count(),
         "mem_total_gib": round(mem_kb / 2**20, 1),
         "load_avg_1m": os.getloadavg()[0],   # >0 before we start = something else is using the CPU
-        "docker_version": run(["docker", "version", "--format", "{{.Server.Version}}"],
-                              echo=False, capture=True, check=False).stdout.strip(),
+        "docker_version": (run(["docker", "version", "--format", "{{.Server.Version}}"],
+                               echo=False, capture=True, check=False).stdout.strip()
+                           if shutil.which("docker") else None),   # e.g. a GPU node without Docker
         "backend_image": cfg.backend.image,
         "model_file": str(model),
         "model_sha256": file_sha256(model) if model.exists() else None,

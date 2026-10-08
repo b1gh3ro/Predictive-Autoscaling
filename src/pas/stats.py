@@ -39,9 +39,14 @@ def summarize(values: Iterable[float]) -> dict[str, float]:
     return out
 
 
+def _num(x: float) -> str:
+    """3 significant digits, but never scientific notation for large values (2500, not 2.5e+03)."""
+    return f"{x:.0f}" if abs(x) >= 100 else f"{x:.3g}"
+
+
 def fmt_summary(s: dict[str, float], scale: float = 1.0, unit: str = "s") -> str:
-    """'p50 1.23s  [p10 1.10 .. p90 1.50]  n=10' for printing tables."""
+    """'p50 1.23s  [p10 1.1 .. p90 1.5]  n=10' for printing tables."""
     if not s.get("n"):
         return "n=0"
-    return (f"p50 {s['p50'] * scale:.3g}{unit}  [p10 {s['p10'] * scale:.3g} .. p90 {s['p90'] * scale:.3g}]"
+    return (f"p50 {_num(s['p50'] * scale)}{unit}  [p10 {_num(s['p10'] * scale)} .. p90 {_num(s['p90'] * scale)}]"
             f"  n={s['n']}")

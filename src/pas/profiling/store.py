@@ -25,7 +25,7 @@ def profile_path(cfg: Config) -> Path:
 
 def load_profile(cfg: Config) -> dict:
     path = profile_path(cfg)
-    return yaml.safe_load(path.read_text()) if path.exists() else {}
+    return (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}   # an empty file loads as None
 
 
 def update_profile(cfg: Config, section: list[str], data: dict, source: Path) -> Path:
@@ -34,18 +34,18 @@ def update_profile(cfg: Config, section: list[str], data: dict, source: Path) ->
     section=["startup", "warm_page_cache"] replaces profile["startup"]["warm_page_cache"].
     """
     profile = load_profile(cfg)
-    profile.update({
-        "hardware": cfg.hardware.profile,
-        "model": cfg.model.name,
-        "backend": {"kind": cfg.backend.kind, "image": cfg.backend.image, "params": cfg.backend.params},
-        "cpus_per_replica": cfg.hardware.cpus_per_replica,
-    })
+    profile.update({"hardware": cfg.hardware.profile, "model": cfg.model.name})
     parent = profile
     for key in section[:-1]:
         parent = parent.setdefault(key, {})
     parent[section[-1]] = {
         "measured_at": datetime.now().isoformat(timespec="seconds"),
         "source": str(source.relative_to(REPO_ROOT)),   # results folder holding the raw data
+        # The setup THIS section was measured with. Stored per section, because
+        # sections can be re-measured separately with different settings.
+        "setup": {"backend": cfg.backend.kind, "image": cfg.backend.image, "params": cfg.backend.params,
+                  "cpus_per_replica": cfg.hardware.cpus_per_replica,
+                  "emulated_startup_delay_s": cfg.cluster.emulated_startup_delay_s},
         **data,
     }
     path = profile_path(cfg)

@@ -263,3 +263,64 @@ test ("documented twice"). Parallel workers need private working directories.
 
 Still open: `autoscaler`, `victim_selection` and `routing` params have no schemas yet. Each policy gets
 one when it is implemented (Stages 5–6), following the `DrainParams` pattern.
+
+## Stage 3 — cold-start breakdown and per-replica capacity (2026-10-05 to 2026-10-08)
+
+**Built:** `pas profile startup` (phase-by-phase replica startup, repeated runs) and `pas profile capacity`
+(closed-loop concurrency sweep + open-loop Poisson rate sweep per request shape). Every run writes
+`results/<timestamp>_<kind>_<name>/` (resolved config, environment snapshot incl. git commit, power source,
+model sha256; per-request JSONL). Summaries go to `profiles/laptop-cpu/qwen2.5-0.5b-instruct.yaml`, the
+machine-readable profile later stages read. Measurements refuse to run on battery. Exact-length, unique
+prompts via the server's `/tokenize`. Batch: `scripts/stage3/measure_all.py`. Optional emulated GPU-like
+startup delay (`cluster.emulated_startup_delay_s`, init container; off) verified: a 10 s setting measured 10.1 s.
+
+### Method problems found and fixed during the stage (each would have produced wrong numbers)
+1. **The WSL wall clock jumps.** WSL re-syncs its clock with Windows; it stepped back ~0.5–0.8 s mid-run in
+   3 of 30 startup runs. One produced an impossible "0.88 s startup" (container running before the pod
+   existed). Fix: every timestamp is paired with the monotonic clock; a run whose wall−monotonic offset moves
+   by >20 ms is marked invalid and excluded (2 of 20 in the final run). Load-step durations now use the
+   monotonic clock only.
+2. **Tiny samples.** The first capacity run used fixed-length steps, so slow open-loop steps had 1–4 requests
+   and their "p95" meant nothing. Fix: each step runs until ≥30 requests (within 20–240 s); shorter steps are
+   flagged `low_count`. Capacity was re-measured.
+3. **My own probe overhead was counted as server time.** "first_token" first included our port-forward setup
+   (~0.3 s); now it is Ready + first-request TTFT, and our delay is reported separately (`probe_gap_s`).
+4. Profilers now deploy their own config before measuring (the deployed replicas must match the saved config),
+   and the load generator flags itself if it can't keep the open-loop schedule.
+
+### Findings about this machine
+- **WSL hides the CPU topology.** Inside WSL the i9-13900H appears as 10 identical 2-thread cores; which
+  physical core (P or E) runs a vCPU is decided by Windows at runtime. Replicas can't be pinned to P-cores from
+  WSL, so P/E noise can only be handled statistically (repeats, spread, drift checks). `hardware.cpuset` still
+  works on ordinary Linux (e.g. GPU nodes).
+- **"Cold page cache" isn't cold on WSL.** Dropping Linux's page cache changed nothing (weights_load 0.73 vs
+  0.70 s, 10 runs each): the virtual disk is a file on Windows, and Windows caches it. A real cold read can't be
+  produced from inside WSL, so the laptop batch no longer measures it. (On this small model, reading the file is
+  not the bottleneck anyway: weights_load is mostly CPU work.)
+- The first startup after the machine sat idle for 2 days took 6.8 s vs ~1.7 s afterwards (one observation).
+
+### Startup breakdown (final: results/20261008-102034_startup_stage3, 18 valid runs, 2 excluded for clock jumps)
+Warm page cache, image pre-loaded on the node, AC power. Milliseconds.
+
+| phase | p50 | p10–p90 | min–max | what it is |
+|---|---|---|---|---|
+| api | 263 | 238–290 | 212–366 | `kubectl scale` → pod object exists (includes starting kubectl) |
+| scheduling | 9 | 7–14 | 5–16 | pod assigned to the node |
+| container_start | 621 | 589–694 | 582–713 | containerd creates and starts the container |
+| runtime_init | 17 | 15–31 | 15–45 | llama-server starts, begins loading |
+| weights_load | 776 | 715–857 | 708–2341 | mmap weights + parse the 150k-token vocabulary (CPU-bound) |
+| context_init | 9 | 5–20 | 5–24 | threads, KV cache, warmup |
+| ready_detection | 607 | 348–726 | 198–835 | waiting for the next 1 s readiness probe + propagation |
+| first_token | 81 | 75–101 | 72–118 | TTFT of the first request (16-token prompt) |
+| **total to ready** | **2259** | 2075–2562 | 1909–4105 | |
+| **total to first token** | **2340** | 2154–2645 | 1982–4182 | |
+
+First-request TTFT 81 ms (p10–p90 75–101) vs second 78 ms (73–86): a small warm-up penalty this time. The
+755 ms first request seen in Stage 2 was not reproduced; it happened right after a Helm upgrade (CPU contention).
+
+**What this means for the research.** On the laptop a new replica serves after ~2.3 s, and ~27% of that is
+waiting for the readiness probe. On GPUs the published number is ~50 s for <10B models (Phase 2 will measure
+it). At ~2 s, scale-up lateness almost doesn't exist on this testbed: a reactive autoscaler only pays for its
+detection delay, not for startup. Studying scale-up lateness on the laptop therefore requires the emulated
+startup delay (decision pending; see the Stage 3 report). Also, ~0.6 s of every startup is the readiness-probe
+period, a knob worth remembering when startup matters (on GPUs it's a small fraction).

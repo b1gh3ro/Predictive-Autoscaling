@@ -174,9 +174,9 @@ def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[st
                          capture_output=True, text=True, check=True).stdout
     found: dict[str, float] = {}
     for line in out.splitlines():
-        stamp, _, message = line.partition(" ")
+        ts, _, message = line.partition(" ")
         # RFC 3339 with nanoseconds ("2026-10-05T20:17:12.128141163Z"); Python parses up to microseconds.
-        when = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", stamp)).timestamp()
+        when = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", ts)).timestamp()
         found.setdefault("process_start", when)
         for phase, marker in markers:
             if phase not in found and marker in message:

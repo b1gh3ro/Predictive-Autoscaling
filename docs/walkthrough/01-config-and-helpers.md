@@ -6,7 +6,7 @@ This page covers the four files everything else stands on, in this order: `confi
 
 **What this file is for.** This is the single place where every default value in the project lives: which model to serve, which server image, how many CPU threads, the cluster layout, ports, trace settings, SLOs and which control-plane policies to use. Every experiment starts from this file and changes only what it needs, through override files (`-c FILE`) or `--set key.path=value` on the command line.
 
-**Where it fits.** `src/pas/config.py` loads it first in `load_config()` (via the constant `BASE_CONFIG`), merges overrides on top, and validates the result against the pydantic schema. The validated values are then read by `src/pas/backends/llamacpp.py` (server flags), `src/pas/deploy/manifests.py` (Kubernetes YAML), `src/pas/deploy/monitoring.py` (Prometheus/Grafana settings), `src/pas/deploy/cluster.py` (cluster commands), `src/pas/prom.py` (Prometheus URL), `src/pas/cli.py`, and the scripts in `scripts/stage2/`. Some sections (trace, autoscaler, victim selection, routing) are declared now but not read by any code yet.
+**Where it fits.** `src/pas/config.py` loads it first in `load_config()` (via the constant `BASE_CONFIG`), merges overrides on top, and validates the result against the pydantic schema. The validated values are then read by `src/pas/backends/llamacpp.py` (server flags), `src/pas/deploy/manifests.py` (Kubernetes YAML), `src/pas/deploy/monitoring.py` (Prometheus/Grafana settings), `src/pas/deploy/cluster.py` (cluster commands), `src/pas/prom.py` (Prometheus URL), `src/pas/cli.py`, the profilers in `src/pas/profiling/` and `src/pas/results.py` (Stage 3), and the scripts in `scripts/stage2/`. Some sections (trace, autoscaler, victim selection, routing) are declared now but not read by any code yet.
 
 A few YAML basics used throughout: `key: value` is a mapping entry; indentation (spaces, never tabs) nests mappings; `#` starts a comment that runs to the end of the line; unquoted values are typed automatically (`0` is an int, `1.0` a float, `false` a bool, `null` is Python's `None`, anything else a string); `{}` is an empty mapping written inline. This file uses no anchors (`&name` / `*name`, YAML's way of reusing a block), so every value is written out where it applies.
 
@@ -20,24 +20,29 @@ A few YAML basics used throughout: `key: value` is a mapping entry; indentation 
 # Fields marked "(Stage N)" exist now so the schema stays stable, but are not
 # consumed until that stage.
 ```
-- Lines 1–3 describe the layering rule: base file, then override files, then `--set` overrides, with the fully resolved result meant to be saved next to every result so a run can be reproduced. (Being honest about the current state: `dump_config()` in `config.py` produces that resolved YAML, and `pas config` prints it, but no command writes result folders yet; that arrives with the experiment runner in later stages.)
+- Lines 1–3 describe the layering rule: base file, then override files, then `--set` overrides, with the fully resolved result meant to be saved next to every result so a run can be reproduced. (Since Stage 3 this holds for the profilers: `RunDir` in `src/pas/results.py` writes the output of `dump_config()` as `config.yaml` into every results folder. `pas config` prints the same YAML.)
 - Line 4 is an empty comment line used as a paragraph break.
 - Lines 5–6 explain the "(Stage N)" markers you will see below: those fields exist already so that the schema (the list of allowed keys) does not change shape later, even though no code reads them yet.
 
-### Lines 8–11: experiment: run identity
+### Lines 8–14: experiment: run identity
 
 ```yaml
 experiment:
   name: default
   seed: 0
-  results_dir: results          # each run writes results/<timestamp>_<name>/ (never overwritten)
+  results_dir: results          # each run writes results/<timestamp>_<kind>_<name>/ (never overwritten)
+  # Refuse to measure on battery: Windows throttles the CPU, which changed
+  # TTFT by 3x and TPOT by 1.5x in our tests (NOTES.md, 2026-10-04).
+  require_ac_power: true
 ```
 - `experiment:` opens a mapping (a nested group of keys). Everything indented under it belongs to it, so in Python this becomes `cfg.experiment.name` and so on.
 - `name: default` is a human label for the run; the comment on line 11 says it becomes part of the results folder name.
-- `seed: 0` is the random seed. Fixing it makes random choices (for example, which requests to sample from a trace) repeatable between runs. Nothing reads it yet.
-- `results_dir: results` is the folder (relative to the repo) where each run will write its own timestamped subfolder. The comment states the rule "never overwritten": every run gets a fresh folder, so old results cannot be clobbered.
+- `seed: 0` is the random seed. Fixing it makes random choices repeatable between runs. Since Stage 3 the profilers pass it to `PromptFactory` (`src/pas/prompts.py`), so the synthetic prompts are the same in every run; later it will also fix which requests are sampled from a trace.
+- `results_dir: results` is the folder (relative to the repo) where each run writes its own subfolder. `RunDir` in `src/pas/results.py` names it `<timestamp>_<kind>_<name>`, where `kind` says what was measured (for example `startup` or `capacity`), so `ls results/` shows at a glance which folder holds what. The comment states the rule "never overwritten": every run gets a fresh folder (two runs in the same second get a numeric suffix), so old results cannot be clobbered.
+- Lines 12–13 give the reason for the next key. On battery, Windows throttles the CPU (runs it slower to save power). The smoke test run on battery (NOTES.md, 2026-10-04) showed 3× worse TTFT and 1.5× worse TPOT than a run on AC power, which is a bigger effect than most things we want to measure.
+- `require_ac_power: true` makes every measurement command (`pas profile startup|capacity`) refuse to start on battery: `require_ac_power()` in `src/pas/results.py` asks Windows for the battery status and raises a `PasError` that tells you to plug in. Setting it to `false` (for a quick test) lets the run go ahead; the power source is still recorded in `environment.json` next to the results, so a battery run can always be recognised later.
 
-### Lines 13–18: model: which weights to serve
+### Lines 16–21: model: which weights to serve
 
 ```yaml
 model:
@@ -49,11 +54,11 @@ model:
 ```
 - `model:` groups everything about the language model.
 - `name: qwen2.5-0.5b-instruct` is the model name the server announces; `llamacpp.py` passes it as `-a` (alias), and it is also used as a Kubernetes label.
-- The comment on line 15 introduces the next two keys.
+- The comment on line 18 introduces the next two keys.
 - `hf_repo` is the Hugging Face repository to download from, and `file` is the exact weights file inside it. GGUF is llama.cpp's file format; `q4_k_m` means the weights are quantized to roughly 4 bits each, which is why a 0.5-billion-parameter model is only ~490 MB. `pas fetch-model` (in `cli.py`) builds the download URL from these two values.
 - `local_dir: data/models` is where the file is stored, relative to the repo. The comment explains why: it is on the WSL ext4 disk (fast, see the Environment section of NOTES.md about `/mnt/d` being slow), and it is in `.gitignore` so large weights never enter git.
 
-### Lines 20–28: backend: which model server and which image
+### Lines 23–32: backend: which model server and which image
 
 ```yaml
 backend:
@@ -61,19 +66,21 @@ backend:
   # backend-specific flags, endpoints and metric names; everything else in the
   # repo talks to it through pas.backends.base.ModelServerBackend.
   kind: llamacpp
+  local_host_port: 18080        # localhost port of the single `pas serve` replica (--target local)
   # Pinned build (b11382). The plain `:server` tag is rebuilt daily, which would
   # silently change performance between experiments.
   image: ghcr.io/ggml-org/llama.cpp:server-b11382
   port: 8080
 ```
 - `backend:` groups the model-server settings.
-- Lines 21–23 state a design rule from README.md ("Backends are swappable"): only the backend module knows server-specific flags and metric names; the rest of the code goes through the abstract class `ModelServerBackend` in `src/pas/backends/base.py`.
+- Lines 24–26 state a design rule from README.md ("Backends are swappable"): only the backend module knows server-specific flags and metric names; the rest of the code goes through the abstract class `ModelServerBackend` in `src/pas/backends/base.py`.
 - `kind: llamacpp` selects the implementation. `get_backend()` in `src/pas/backends/__init__.py` maps this string to `LlamaCppBackend`; an unknown value raises a `PasError`.
-- Lines 25–26 explain why the image is pinned: the plain `:server` tag is rebuilt every day, so two experiments a week apart could silently run different server code and get different speeds.
+- `local_host_port: 18080` is the port on your laptop (`localhost`) where the single Docker container started by `pas serve` can be reached. `docker run -p 18080:8080` forwards it to the server's port inside the container. Commands that talk to a server take `--target local` (this port) or `--target cluster` (`cluster.llm_host_port`, the Kubernetes Service); `server_url()` in `config.py` turns the target into a URL. The port lives here, not as a command-line option, so every command that talks to the local replica agrees on it.
+- Lines 29–30 explain why the image is pinned: the plain `:server` tag is rebuilt every day, so two experiments a week apart could silently run different server code and get different speeds.
 - `image: ghcr.io/ggml-org/llama.cpp:server-b11382` is the container image, pinned to build b11382 (the digest is recorded in NOTES.md, Stage 1).
-- `port: 8080` is the port the server listens on *inside* its container. Ports on your laptop are configured separately (see `cluster` below and `--host-port` in `cli.py`).
+- `port: 8080` is the port the server listens on *inside* its container. Ports on your laptop are configured separately: `local_host_port` above for `pas serve`, and the `*_host_port` keys under `cluster` below.
 
-### Lines 29–39: backend.params: llama.cpp knobs
+### Lines 33–43: backend.params: llama.cpp knobs
 
 ```yaml
   # Backend-specific knobs. For llama.cpp:
@@ -88,26 +95,33 @@ backend:
     #                  synthetic trace prompts would get artificial cache hits.
     cache_prompt: false
 ```
-- Lines 29–32 are documentation for the knobs that follow. `threads` is the CPU threads one replica uses (its share of compute). `parallel` is the number of "slots", meaning how many requests the server decodes together at once (the batch-size cap). `ctx_size` is the total number of tokens the KV cache can hold (the KV cache stores attention keys/values for every token of every active request), shared across all slots.
+- Lines 33–36 are documentation for the knobs that follow. `threads` is the CPU threads one replica uses (its share of compute). `parallel` is the number of "slots", meaning how many requests the server decodes together at once (the batch-size cap). `ctx_size` is the total number of tokens the KV cache can hold (the KV cache stores attention keys/values for every token of every active request), shared across all slots.
 - `params:` opens a mapping that the main schema deliberately does not type (see `BackendCfg` in `config.py`). Instead the backend validates it with its own schema, `LlamaCppParams` in `src/pas/backends/llamacpp.py`, because each server has different knobs.
 - `threads: 4`, `parallel: 4`, `ctx_size: 8192`: 4 threads, 4 slots, 8192 KV tokens. `llamacpp.py` turns these into the flags `-t 4 -tb 4 -np 4 -c 8192`.
-- Lines 37–38 explain `cache_prompt` (reusing the KV entries of an earlier prompt that shares a prefix, often called prefix caching) and why it is off: the synthetic prompts used later would share text artificially and get cache hits that real traffic would not.
+- Lines 41–42 explain `cache_prompt` (reusing the KV entries of an earlier prompt that shares a prefix, often called prefix caching) and why it is off: the synthetic prompts used later would share text artificially and get cache hits that real traffic would not.
 - `cache_prompt: false` is a YAML boolean; when false, `llamacpp.py` adds `--no-cache-prompt`.
 
-### Lines 41–44: hardware: per-replica resources
+### Lines 45–52: hardware: per-replica resources
 
 ```yaml
 hardware:
   profile: laptop-cpu           # later: a100-80g, h100-80g, ... (selects capacity/startup profiles)
   cpus_per_replica: 4           # Kubernetes CPU request/limit per model-server pod (Stage 2)
-  memory_per_replica: 1Gi       # (Stage 2)
+  memory_per_replica: 1Gi
+  # Pin the local `pas serve` replica to specific CPUs (docker --cpuset-cpus),
+  # e.g. "0-3" or "12-15". null = no pinning. Used to compare performance
+  # cores with efficiency cores. Not applied in Kubernetes.
+  cpuset: null
 ```
 - `hardware:` groups what each replica gets.
-- `profile: laptop-cpu` names the hardware. The comment says later profiles (A100, H100) will select capacity and startup-time profiles; nothing reads it yet.
+- `profile: laptop-cpu` names the hardware. Since Stage 3 it selects the folder the profilers write their summaries to (`profiles/laptop-cpu/...`, see `profiling:` below); later profiles (A100, H100) will each get their own capacity and startup numbers, as the comment says.
 - `cpus_per_replica: 4` is the Kubernetes CPU request and limit for each model-server pod (`manifests.py`), and also `docker run --cpus=4` for `pas serve` (`cli.py`). It matches `threads: 4` so one thread has one CPU.
 - `memory_per_replica: 1Gi` is the pod's memory request and limit. `1Gi` is Kubernetes notation for 1 gibibyte (2^30 bytes). YAML reads it as the string `"1Gi"`, which is passed through unchanged. NOTES.md measured ~220 MiB per replica, so 1 GiB leaves headroom.
+- Lines 49–51 explain `cpuset`. This laptop's CPU (i9-13900H) has two kinds of cores: fast "performance" cores (P-cores) and slower "efficiency" cores (E-cores). A replica that happens to run on E-cores is slower, which adds noise to every measurement (NOTES.md, Plan adjustments, item 2). A *cpuset* is the list of CPU numbers a process may run on; `docker run --cpuset-cpus=0-3` restricts the container to CPUs 0, 1, 2 and 3. That is different from `--cpus=4`, which only limits *how much* CPU time the container gets, not *which* CPUs.
+- `cpuset: null` means no pinning (Linux may move the threads anywhere). A string such as `"0-3"` is passed to `docker run --cpuset-cpus` by `pas serve` in `cli.py`. It is a string, not a number, because cpuset syntax allows ranges and lists (`"0-3,8"`). The comment says it is not applied in Kubernetes: pods are placed by the kubelet, and pinning them would need Kubernetes' CPU manager, which this testbed does not configure.
+- Honest caveat (Stage 3): under WSL2 the Linux side does not see which CPU numbers are P-cores and which are E-cores (Windows hides the topology from the virtual machine, and Windows itself schedules the VM's virtual CPUs onto physical cores). So pinning to `"0-3"` here does not guarantee P-cores; a P-core vs E-core comparison with this key is not reliable on this laptop.
 
-### Lines 46–53: cluster: identity and replica counts
+### Lines 54–61: cluster: identity and replica counts
 
 ```yaml
 cluster:
@@ -127,7 +141,7 @@ cluster:
 - `min_replicas: 1` and `max_replicas: 4` are bounds for future autoscalers; nothing reads them yet. The comment shows the arithmetic: 4 replicas × 4 CPUs = 16 of the laptop's 20 logical CPUs, leaving 4 for Kubernetes, monitoring and the load generator.
 - `node_image: null` is the kindest/node image (the Kubernetes version kind runs). `null` becomes Python `None`, meaning "use kind's default". If set, `cluster.py` checks that an existing cluster uses this image.
 
-### Lines 54–62: cluster: scrape interval, ports, chart version
+### Lines 62–76: cluster: scrape interval, ports, chart version, emulated startup delay
 
 ```yaml
   # How often Prometheus reads each model server's /metrics. This bounds how
@@ -139,14 +153,22 @@ cluster:
   prometheus_host_port: 9090
   grafana_host_port: 3000
   monitoring_chart_version: "91.9.0"   # kube-prometheus-stack Helm chart (pinned)
+  # EMULATION, off by default. Each new replica first runs an init container
+  # that sleeps this long while already holding its CPUs, the way a GPU replica
+  # holds its GPU while loading weights for ~50 s or more. Laptop startup is
+  # ~2 s, so without this, scale-up lateness barely exists here. Results with
+  # a non-zero value must be labelled as emulated.
+  emulated_startup_delay_s: 0
 ```
-- Lines 54–56 explain why the scrape interval matters: Prometheus pulls ("scrapes") each server's `/metrics` endpoint every N seconds, so no dashboard or autoscaler can react to a burst sooner than about one interval after it starts.
+- Lines 62–64 explain why the scrape interval matters: Prometheus pulls ("scrapes") each server's `/metrics` endpoint every N seconds, so no dashboard or autoscaler can react to a burst sooner than about one interval after it starts.
 - `scrape_interval_s: 5` is that interval in seconds. `manifests.py` writes it into the PodMonitor (`"5s"`), and `monitoring.py` uses it to size PromQL rate windows.
-- Line 58 introduces the three port numbers: these are ports on your laptop (`localhost`) that kind forwards into the cluster (`extraPortMappings` in `manifests.py`).
-- `llm_host_port: 8000` reaches the model-server Service (try `pas smoke --host-port 8000`), `prometheus_host_port: 9090` reaches Prometheus (used by `prom.py`), and `grafana_host_port: 3000` reaches Grafana.
+- Line 66 introduces the three port numbers: these are ports on your laptop (`localhost`) that kind forwards into the cluster (`extraPortMappings` in `manifests.py`).
+- `llm_host_port: 8000` reaches the model-server Service (try `pas smoke --target cluster`), `prometheus_host_port: 9090` reaches Prometheus (used by `prom.py`), and `grafana_host_port: 3000` reaches Grafana.
 - `monitoring_chart_version: "91.9.0"` pins the kube-prometheus-stack Helm chart (a Helm chart is a packaged set of Kubernetes YAML). It is quoted to make sure YAML treats it as a string; `91.9.0` unquoted would also be a string because it is not a valid number, but something like `91.9` would become a float, so quoting version strings is a safe habit. `cluster.py` passes it to `helm upgrade --install --version`.
+- Lines 71–75 explain an *emulation*, a deliberate, labelled deviation from reality. On GPUs, a new replica of a 7B model needs ~50 s or more to start (mostly loading weights onto the GPU), and the GPU is already reserved, and paid for, during that time. On this laptop a replica starts in ~2 s, so "the new replica arrived too late for the burst" (scale-up lateness, one of the effects this project studies) would almost never happen. NOTES.md (Plan adjustments, item 3) proposed this option, and Stage 3 adopted it.
+- `emulated_startup_delay_s: 0` is that delay in seconds; 0 means off. When it is non-zero, `manifests.py` adds an *init container* to each model-server pod: a container Kubernetes runs to completion before the real containers start. It just sleeps. Because the pod's CPUs are already reserved while it sleeps, the replica costs CPU-time without serving, like a GPU replica loading weights. The startup profiler and `environment.json` record the value, and the comment's rule applies: any result with a non-zero value must be labelled as emulated, because it no longer shows the laptop as it is.
 
-### Lines 64–72: trace: workload replay settings (Stage 4)
+### Lines 78–86: trace: workload replay settings (Stage 4)
 
 ```yaml
 trace:                          # (Stage 4)
@@ -166,7 +188,7 @@ trace:                          # (Stage 4)
 - `rate_scale: 1.0` multiplies the arrival rate by thinning (dropping) or duplicating requests, to make the load lighter or heavier while keeping its shape.
 - `max_input_tokens: 2048` and `max_output_tokens: 512` cap request sizes. NOTES.md ("Plan adjustments", item 4) explains why: CPU prefill is slow (~275 prompt tokens/s), so uncapped BurstGPT prompts would give multi-second TTFT even on an idle replica.
 
-### Lines 74–76: slo: latency targets
+### Lines 88–90: slo: latency targets
 
 ```yaml
 slo:
@@ -175,9 +197,47 @@ slo:
 ```
 - `slo:` groups the service-level objectives, meaning the latency targets a request must meet to count as "good".
 - `ttft_ms: 2000` is the time-to-first-token target (from sending the request to receiving the first generated token), in milliseconds. The comment warns these are laptop CPU numbers, to be re-set per hardware profile.
-- `tpot_ms: 200` is the time-per-output-token target (average gap between generated tokens after the first). Nothing reads either value yet.
+- `tpot_ms: 200` is the time-per-output-token target (average gap between generated tokens after the first). The capacity profiler (`src/pas/profiling/capacity.py`) compares its measured p95 TTFT and TPOT against these two values to find the highest load one replica can take while meeting the SLO.
 
-### Lines 78–88: pluggable policies: autoscaler, victim selection, routing
+### Lines 92–111: profiling: settings for `pas profile startup|capacity` (Stage 3)
+
+```yaml
+profiling:                      # `pas profile startup|capacity` (Stage 3)
+  profiles_dir: profiles        # machine-readable results: profiles/<hardware>/<model>.yaml (committed)
+  startup:
+    runs: 10                    # replicas started per condition; report median and spread, never one run
+    drop_page_cache: false      # true: evict the model file from RAM before each start (cold disk read)
+    probe_output_tokens: 16     # output length of the first/second request sent to each new replica
+  capacity:
+    # (input tokens, output tokens) request shapes to profile.
+    mixes: [[128, 128], [512, 128], [1024, 64], [128, 512]]
+    concurrency: [1, 2, 4, 8]   # closed loop: N clients, each sending back to back
+    # Open loop: Poisson arrivals at these fractions of the best closed-loop
+    # request rate, to find where p95 TTFT/TPOT cross the SLO.
+    rate_fractions: [0.5, 0.75, 0.9, 1.0, 1.2]
+    # Each step lasts long enough to collect min_requests_per_step requests
+    # (a p95 of 4 requests means nothing), but at least min_step_s and at most
+    # max_step_s. Steps cut off by max_step_s are flagged as low-count.
+    min_requests_per_step: 30
+    min_step_s: 20
+    max_step_s: 240
+    settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
+```
+- `profiling:` groups the settings of the two Stage 3 measurement tools. A *profile* here means a measured description of one replica on one kind of hardware: how long it takes to start (startup profile) and how much load it can serve within the SLO (capacity profile). Autoscalers and the simulator in later stages read these numbers instead of guessing them.
+- `profiles_dir: profiles` is where the short, machine-readable summaries go: `profiles/<hardware.profile>/<model.name>.yaml` (built by `src/pas/profiling/store.py`). Unlike `results/` (raw data, gitignored), this folder is committed, so the numbers travel with the code. Raw measurements still go to `results_dir`.
+- `startup:` configures `pas profile startup`, which starts replicas in the cluster one at a time and times each phase.
+  - `runs: 10` is how many replicas are started per condition. Startup time is noisy (1.15 to 3.77 s in four Stage 2 runs), so one run means little; the profiler reports the median and the spread.
+  - `drop_page_cache: false`. The *page cache* is the part of RAM where Linux keeps recently read file data, so reading the same file again comes from memory instead of disk. A replica started right after another one finds the model file already in RAM ("warm"). `true` asks the kernel to empty this cache before every start (`drop_page_cache()` in `cluster.py`), to measure a "cold" start that reads the weights from disk. Caveat found in Stage 3: on WSL2 this is not a real cold read, because the Linux disk is a virtual-disk file on Windows and Windows keeps its own cache of that file, which Linux cannot drop.
+  - `probe_output_tokens: 16` is the length of the two requests sent to each new replica as soon as it is ready. The first request shows the extra cost of the very first request (warm-up); the second shows normal speed. The schema requires at least 2, because TPOT (time between tokens) needs at least two tokens.
+- `capacity:` configures `pas profile capacity`, which loads one running replica with more and more requests and records latency and throughput.
+  - `mixes` is a list of request shapes, each written as a two-element list `[input tokens, output tokens]`. Short prompts with long answers stress decode; long prompts stress prefill (reading the prompt), which is slow on CPU. YAML's `[a, b]` is an inline list, so this is a list of lists.
+  - `concurrency: [1, 2, 4, 8]`: the *closed-loop* part. With concurrency N, N clients each send a request, wait for its answer and immediately send the next, so exactly N requests are in flight. This finds the best throughput (requests per second) of a replica. 8 is above the 4 slots (`parallel: 4`), to show what queueing does.
+  - Lines 102–103 introduce the *open-loop* part. Real users do not wait for each other: requests arrive at random times whether or not the server keeps up. A *Poisson* arrival process (random, independent arrivals at a given average rate) models that. The open-loop test is needed because a closed loop can never overload the server (clients slow down with it), so it cannot show where latency blows up.
+  - `rate_fractions` are those arrival rates, as fractions of the best closed-loop rate: 50 % up to 120 %. The point where p95 TTFT or TPOT crosses the `slo:` values above is the replica's usable capacity.
+  - Lines 105–107 explain how long each load step lasts. A p95 (the value 95 % of requests stay below) computed from 4 requests is meaningless, so each step runs until `min_requests_per_step: 30` requests are done, but never shorter than `min_step_s: 20` seconds and never longer than `max_step_s: 240` seconds. A step stopped by the 240 s cap is flagged as low-count in the results instead of being trusted silently.
+  - `settle_s: 3` is a pause with no load between steps, so requests still queued from one step cannot slow down the start of the next one.
+
+### Lines 113–123: pluggable policies: autoscaler, victim selection, routing
 
 ```yaml
 autoscaler:                     # (Stage 5-6)
@@ -198,7 +258,7 @@ routing:                        # which replica gets a request (Stage 4+)
 - `routing:` decides which replica gets each request. `kube_service` means the plain Kubernetes Service, which picks a pod at random per connection (NOTES.md Stage 2 shows this produced a 3/3/6 imbalance across 3 pods).
 - None of these three is read by code yet; they reserve the schema shape (README design rule 3).
 
-### Lines 90–97: request_action: what happens to in-flight requests on scale-down
+### Lines 125–132: request_action: what happens to in-flight requests on scale-down
 
 ```yaml
 request_action:                 # what happens to in-flight requests on a removed replica
@@ -218,10 +278,10 @@ request_action:                 # what happens to in-flight requests on a remove
 ### Design notes
 
 - **One home for defaults.** Every default value lives here and only here. The pydantic schema in `config.py` holds types and constraints but no values, so the two cannot drift apart (for example, schema says 4 threads, YAML says 8, and nobody notices which one won).
-- **Everything that changes results is a config value.** Image tag, model file, threads, slots, KV size, scrape interval, chart version: all here, so the resolved config fully describes a run. CLAUDE.md asks for pinned images and models for the same reason; NOTES.md Stage 1 records the image digest and model checksum.
+- **Everything that changes results is a config value.** Image tag, model file, threads, slots, KV size, scrape interval, chart version, CPU pinning, emulated startup delay, profiler step lengths: all here, so the resolved config fully describes a run. CLAUDE.md asks for pinned images and models for the same reason; NOTES.md Stage 1 records the image digest and model checksum.
 - **Backend knobs are an untyped bag at this level** (`backend.params`) and get typed by the backend itself. Moving to vLLM in Phase 2 then means a new params schema in a new backend module, not changes to the main schema.
 - **Same shape for all policies** (`policy` + `params`) means one schema class covers four sections and new policies need no schema change.
-- **Pitfall: reserved fields look live.** Fields marked "(Stage N)" and several others (`seed`, `profile`, `min_replicas`, `max_replicas`, `slo.*`, `trace.*`, the three policy sections) are validated but not yet read. Changing them today has no effect on what runs.
+- **Pitfall: reserved fields look live.** Fields marked "(Stage N)" and several others (`min_replicas`, `max_replicas`, `trace.*`, the three policy sections) are validated but not yet read. Changing them today has no effect on what runs.
 - **Cross-field check.** Besides the per-field checks (`min_replicas >= 0`, `max_replicas >= 1`), `ClusterCfg._replica_bounds` in `config.py` rejects any config where `min_replicas <= initial_replicas <= max_replicas` does not hold, so an inconsistent override fails at load time.
 - **Pitfall: YAML typing.** Unquoted values are typed by YAML before pydantic sees them. Quote anything that must stay a string but could look like a number or bool (versions, `"on"`, `"no"`).
 
@@ -333,7 +393,7 @@ so a run can be reproduced from that single file.
 - The triple-quoted string at the top of a module is its docstring (shown by `help()` and editors). This one is the design summary of the file.
 - Lines 3–7 list the four steps that `load_config()` performs, in order: load base, deep-merge override files (later wins), apply `--set` values, validate.
 - Lines 9–11 explain why validation is strict: a typo like `slo.ttft_m` should be an error, because a silently ignored key means an expensive experiment runs with the default instead of what you asked for.
-- Lines 13–14 state the reproducibility goal: the merged config is what gets saved with each result (via `dump_config()`, once result writing exists).
+- Lines 13–14 state the reproducibility goal: the merged config is what gets saved with each result (via `dump_config()`; `RunDir` in `src/pas/results.py` writes it as `config.yaml`).
 
 ### Lines 17–26: imports
 
@@ -377,7 +437,7 @@ class _Strict(BaseModel):
 - The comment points back to the docstring's reasoning.
 - `model_config = ConfigDict(extra="forbid")` is pydantic's way of setting model options. `extra="forbid"` means any key in the input that is not a declared field raises a validation error (the pydantic default is `"ignore"`, which would silently drop it). Every config class below inherits from `_Strict`, so this one line makes the whole tree strict. Verified: `load_config(sets=["slo.ttft_m=1"])` fails with `slo.ttft_m  Extra inputs are not permitted`.
 
-### Lines 37–44: the "no defaults in the schema" rule, and ExperimentCfg
+### Lines 37–45: the "no defaults in the schema" rule, and ExperimentCfg
 
 ```python
 # The schema below declares types and constraints only. Default VALUES live in
@@ -388,12 +448,14 @@ class ExperimentCfg(_Strict):
     name: str
     seed: int
     results_dir: str
+    require_ac_power: bool
 ```
 - Lines 37–39 state the DRY rule for this file (DRY = "don't repeat yourself"): the schema has types and constraints only; values live only in `base.yaml`. Because `base.yaml` is always loaded first, every field is always present, so the schema can make every field required.
 - `class ExperimentCfg(_Strict):` is the schema for the `experiment:` section.
 - `name: str`, `seed: int`, `results_dir: str`: in a pydantic model, a class attribute with a type hint and no `=` value declares a *required* field of that type. If a key is missing or has the wrong type, validation fails.
+- `require_ac_power: bool` (Stage 3) is the battery guard from `base.yaml`. Pydantic accepts YAML's `true`/`false`, and also strings such as `"false"` from `--set experiment.require_ac_power=false`, though `parse_set` already turns that into a real bool.
 
-### Lines 47–51: ModelCfg fields
+### Lines 48–52: ModelCfg fields
 
 ```python
 class ModelCfg(_Strict):
@@ -402,10 +464,10 @@ class ModelCfg(_Strict):
     file: str
     local_dir: str
 ```
-- `class ModelCfg(_Strict):` is the schema for the `model:` section, with four required string fields matching `base.yaml` lines 14–18.
+- `class ModelCfg(_Strict):` is the schema for the `model:` section, with four required string fields matching `base.yaml` lines 17–21.
 - `local_dir` is kept as a `str` (not `Path`) so the dumped YAML shows it exactly as written; it is turned into a path by the property below.
 
-### Lines 53–61: ModelCfg: where the weights file is
+### Lines 54–62: ModelCfg: where the weights file is
 
 ```python
     @property
@@ -427,11 +489,12 @@ class ModelCfg(_Strict):
 - `raise PasError(f"...")`: an f-string (`f"..."`) inserts the value of each `{expression}` into the text. The message names the missing path, then `\n` (a newline), then the exact command to fix it. Because it is a `PasError`, `cli.main()` prints it as `error: ...` and exits with status 1 instead of showing a traceback.
 - `return self.local_path` hands back the path when it exists.
 
-### Lines 64–70: BackendCfg: server kind, image, port, free-form params
+### Lines 65–72: BackendCfg: server kind, image, port, free-form params
 
 ```python
 class BackendCfg(_Strict):
     kind: str
+    local_host_port: int
     image: str
     port: int
     # Backend-specific knobs. Each backend validates them with its own schema
@@ -440,22 +503,25 @@ class BackendCfg(_Strict):
 ```
 - `class BackendCfg(_Strict):` is the schema for `backend:`.
 - `kind: str`, `image: str`, `port: int` are required fields.
-- Lines 68–69 explain why `params` is not typed in detail here: the knobs differ per server, so each backend has its own params schema (`ModelServerBackend.Params`; for llama.cpp that is `LlamaCppParams` with `threads`, `parallel`, `ctx_size`, `cache_prompt`).
-- `params: dict[str, Any]` accepts any mapping with string keys. Strictness is not lost: `load_config()` (lines 175–180) validates it against the backend's own schema, which also forbids extra keys.
+- `local_host_port: int` (Stage 3) is the laptop-side port of the `pas serve` container; `server_url()` below reads it for `--target local`.
+- Lines 70–71 explain why `params` is not typed in detail here: the knobs differ per server, so each backend has its own params schema (`ModelServerBackend.Params`; for llama.cpp that is `LlamaCppParams` with `threads`, `parallel`, `ctx_size`, `cache_prompt`).
+- `params: dict[str, Any]` accepts any mapping with string keys. Strictness is not lost: `load_config()` (lines 212–217) validates it against the backend's own schema, which also forbids extra keys.
 
-### Lines 73–76: HardwareCfg: per-replica resources
+### Lines 75–79: HardwareCfg: per-replica resources
 
 ```python
 class HardwareCfg(_Strict):
     profile: str
     cpus_per_replica: float = Field(gt=0)
     memory_per_replica: str
+    cpuset: str | None
 ```
 - `class HardwareCfg(_Strict):` is the schema for `hardware:`.
 - `profile: str` and `memory_per_replica: str` are plain strings (`"1Gi"` is passed to Kubernetes unchanged).
 - `cpus_per_replica: float = Field(gt=0)`: here the `=` is not a default value. `Field(...)` attaches constraints to the field, and since it has no `default=`, the field stays required. `gt=0` means "greater than 0". It is a `float` because Kubernetes accepts fractional CPUs such as `0.5`; `manifests.py` and `cli.py` format it with `:g`, which prints `4.0` as `4`.
+- `cpuset: str | None` (Stage 3) is a string such as `"0-3"`, or `None` for "no pinning". It is not checked further here; Docker rejects a malformed cpuset when `pas serve` starts the container.
 
-### Lines 79–92: ClusterCfg fields and constraints
+### Lines 82–96: ClusterCfg fields and constraints
 
 ```python
 class ClusterCfg(_Strict):
@@ -472,16 +538,18 @@ class ClusterCfg(_Strict):
     prometheus_host_port: int
     grafana_host_port: int
     monitoring_chart_version: str
+    emulated_startup_delay_s: float = Field(ge=0)
 ```
 - `class ClusterCfg(_Strict):` is the schema for `cluster:`.
 - `provider`, `name`, `namespace` are required strings.
 - `initial_replicas: int = Field(ge=0)` and `min_replicas: int = Field(ge=0)`: `ge` means "greater than or equal to", so 0 is allowed (a cluster scaled to zero). `max_replicas: int = Field(ge=1)` requires at least 1. Verified: `--set cluster.max_replicas=0` fails with "Input should be greater than or equal to 1".
 - `node_image: str | None`: the `|` makes a union type, "a string or None". It is still required (the key must be present), but `null` is an accepted value.
-- The comment on line 87 explains the next constraint: Prometheus durations must be whole units, and `"0.5s"` is rejected by Prometheus. This was a finding of the Stage 2 code review (NOTES.md, item 4).
+- The comment on line 90 explains the next constraint: Prometheus durations must be whole units, and `"0.5s"` is rejected by Prometheus. This was a finding of the Stage 2 code review (NOTES.md, item 4).
 - `scrape_interval_s: int = Field(ge=1)` enforces a whole number of seconds, at least 1.
 - The three `*_host_port: int` fields are the laptop-side ports, and `monitoring_chart_version: str` is the pinned Helm chart version.
+- `emulated_startup_delay_s: float = Field(ge=0)` (Stage 3) is the emulated startup delay in seconds. `ge=0` rejects a negative sleep; 0 turns the emulation off, and the type is `float` so a fraction like `0.5` is accepted; `manifests.py` writes the value into a `sleep` command in an init container.
 
-### Lines 94–100: ClusterCfg._replica_bounds: a check across several fields
+### Lines 98–104: ClusterCfg._replica_bounds: a check across several fields
 
 ```python
     @model_validator(mode="after")
@@ -499,7 +567,7 @@ class ClusterCfg(_Strict):
 - `raise ValueError(...)`: inside a validator, pydantic turns a `ValueError` into a normal validation error, so the CLI reports it as "invalid config" with the message. Example: `--set cluster.initial_replicas=9` fails with "need min_replicas <= initial_replicas <= max_replicas, got 1 / 9 / 4". This was found while writing this walkthrough: before, nothing stopped `initial_replicas` from exceeding `max_replicas`.
 - `return self`: an "after" validator must return the (possibly modified) model.
 
-### Lines 102–105: ClusterCfg.context: the kubectl context name
+### Lines 106–109: ClusterCfg.context: the kubectl context name
 
 ```python
     @property
@@ -511,7 +579,7 @@ class ClusterCfg(_Strict):
 - The docstring explains the safety rule: the context name is passed explicitly to every `kubectl` call (see `kubectl()` in `deploy/cluster.py`, which builds `["kubectl", "--context", cfg.cluster.context, ...]`) and to `helm --kube-context`. A kubectl "context" selects which cluster a command talks to. If `pas` relied on your current default context, it could act on some other cluster you happen to have selected.
 - `return f"kind-{self.name}"` follows kind's naming rule: cluster `pas` gets context `kind-pas`.
 
-### Lines 108–116: TraceCfg
+### Lines 112–120: TraceCfg
 
 ```python
 class TraceCfg(_Strict):
@@ -526,7 +594,7 @@ class TraceCfg(_Strict):
 ```
 - `class TraceCfg(_Strict):` is the schema for `trace:` (Stage 4). All eight fields are required, with types only: strings for name and path, floats for the time window and scaling factors (so `600` in YAML becomes `600.0`), ints for the token caps. No constraints yet; they can be added when the replayer starts reading these.
 
-### Lines 119–121: SloCfg
+### Lines 123–125: SloCfg
 
 ```python
 class SloCfg(_Strict):
@@ -535,7 +603,49 @@ class SloCfg(_Strict):
 ```
 - `class SloCfg(_Strict):` is the schema for `slo:`: two required floats, the TTFT and TPOT targets in milliseconds.
 
-### Lines 124–128: PluginCfg: one schema for every pluggable choice
+### Lines 128–131: StartupProfilingCfg: settings of the startup profiler
+
+```python
+class StartupProfilingCfg(_Strict):
+    runs: int = Field(ge=1)
+    drop_page_cache: bool
+    probe_output_tokens: int = Field(ge=2)   # >= 2 so TPOT is defined
+```
+- `class StartupProfilingCfg(_Strict):` is the schema for `profiling.startup:` (Stage 3).
+- `runs: int = Field(ge=1)`: at least one replica start per condition.
+- `drop_page_cache: bool`: whether to empty Linux's file cache before each start (see `base.yaml`).
+- `probe_output_tokens: int = Field(ge=2)`: the comment explains the lower bound. TPOT is the time *between* output tokens, so a request with one output token has no TPOT at all; requiring at least 2 turns a would-be confusing empty result into a load-time error.
+
+### Lines 134–141: CapacityProfilingCfg: settings of the capacity profiler
+
+```python
+class CapacityProfilingCfg(_Strict):
+    mixes: list[tuple[int, int]] = Field(min_length=1)   # (input tokens, output tokens)
+    concurrency: list[int] = Field(min_length=1)
+    rate_fractions: list[float] = Field(min_length=1)
+    min_requests_per_step: int = Field(ge=1)
+    min_step_s: float = Field(gt=0)
+    max_step_s: float = Field(gt=0)
+    settle_s: float = Field(ge=0)
+```
+- `class CapacityProfilingCfg(_Strict):` is the schema for `profiling.capacity:` (Stage 3).
+- `mixes: list[tuple[int, int]] = Field(min_length=1)`: a list of pairs. `tuple[int, int]` means exactly two ints, so YAML's `[128, 128]` is accepted and converted to the tuple `(128, 128)`, while `[128]` or `[128, 128, 1]` is rejected. `min_length=1` on a list means "not empty": an empty sweep would measure nothing. The comment says what the two numbers are.
+- `concurrency: list[int]` and `rate_fractions: list[float]`, also non-empty: the closed-loop client counts and the open-loop arrival-rate fractions.
+- `min_requests_per_step: int = Field(ge=1)`: the number of requests a step should collect before its percentiles are trusted.
+- `min_step_s` and `max_step_s` (`gt=0`, strictly positive) bound a step's length in seconds; `settle_s` (`ge=0`) may be 0 to skip the pause between steps. Nothing here checks that `min_step_s <= max_step_s`; with the opposite order, the profiler's `min(max(...), max_step_s)` simply uses `max_step_s`.
+
+### Lines 144–147: ProfilingCfg: the `profiling:` section
+
+```python
+class ProfilingCfg(_Strict):
+    profiles_dir: str
+    startup: StartupProfilingCfg
+    capacity: CapacityProfilingCfg
+```
+- `class ProfilingCfg(_Strict):` is the schema for the whole `profiling:` section. It nests the two classes above, just as `Config` nests the section classes, so `cfg.profiling.capacity.mixes` is fully typed.
+- `profiles_dir: str` is the folder for the committed profile summaries.
+
+### Lines 150–154: PluginCfg: one schema for every pluggable choice
 
 ```python
 class PluginCfg(_Strict):
@@ -548,7 +658,7 @@ class PluginCfg(_Strict):
 - The docstring says what it is: which implementation to use, plus its settings.
 - `policy: str` names the implementation; `params: dict[str, Any]` is a free-form bag of knobs. Unlike `backend.params`, these are not checked by `load_config()`. The one that is used today, `request_action.params` with `policy: drain`, is validated later by `DrainParams` in `manifests.py` (unknown keys forbidden) when the Kubernetes objects are generated (`pas cluster up` / `pas cluster render`), so a typo such as `drain_timeot_s` fails there, not in `pas config` (see Design notes). The other three sections' params are not validated at all yet.
 
-### Lines 131–142: Config: the root of the tree
+### Lines 157–169: Config: the root of the tree
 
 ```python
 class Config(_Strict):
@@ -559,6 +669,7 @@ class Config(_Strict):
     cluster: ClusterCfg
     trace: TraceCfg
     slo: SloCfg
+    profiling: ProfilingCfg
     autoscaler: PluginCfg
     victim_selection: PluginCfg
     routing: PluginCfg
@@ -567,9 +678,27 @@ class Config(_Strict):
 - `class Config(_Strict):` is the top-level schema. Each field's type is one of the section classes above, so pydantic validates the whole nested structure in one call, and the result is nested objects you access with dots: `cfg.backend.params`, `cfg.cluster.context`.
 - Field names match the top-level keys in `base.yaml` exactly. Because `Config` is also `_Strict`, a misspelled top-level section (`slos:`) is an error too.
 - The same `PluginCfg` type is reused for the last four fields.
-- Field order here is also the order in which `dump_config()` prints sections, and it matches `base.yaml`.
+- Field order here is also the order in which `dump_config()` prints sections, and it matches `base.yaml` (`profiling` sits between `slo` and `autoscaler` in both).
 
-### Lines 145–153: deep_merge: layering one dict onto another
+### Lines 172–179: server_url: which server a command talks to
+
+```python
+def server_url(cfg: Config, target: str) -> str:
+    """Base URL of the model server to talk to.
+
+    target "local"   = the single `pas serve` Docker container
+    target "cluster" = the Kubernetes Service, which spreads requests over all replicas
+    """
+    port = {"local": cfg.backend.local_host_port, "cluster": cfg.cluster.llm_host_port}[target]
+    return f"http://localhost:{port}"
+```
+- `def server_url(cfg: Config, target: str) -> str:` (Stage 3) maps a *target* name to the URL of a model server. There are two places a server can run in this testbed, and both are reached through a port on `localhost`.
+- The docstring names them. `"local"` is the one Docker container started by `pas serve` (Stage 1). `"cluster"` is the Kubernetes Service in kind (Stage 2), which forwards each connection to one of the replicas.
+- `port = {...}[target]` builds a small dict from target name to port and looks the target up in it. An unknown target raises `KeyError`; in practice `argparse` in `cli.py` only allows the two valid names (`choices=["local", "cluster"]`), so that cannot happen from the command line.
+- `return f"http://localhost:{port}"` returns the base URL, e.g. `http://localhost:18080`; callers append paths like `/health`.
+- Why a function in `config.py`: `pas smoke`, `pas serve`, `pas profile capacity` and the startup profiler all need this URL. Before Stage 3, `cli.py` had a private `_base_url()` helper and a `--host-port` option where you typed the port number yourself; naming the target instead (`--target cluster`) and keeping the ports in the config means there is one source of truth for each port.
+
+### Lines 182–190: deep_merge: layering one dict onto another
 
 ```python
 def deep_merge(base: dict, override: dict) -> dict:
@@ -591,7 +720,7 @@ def deep_merge(base: dict, override: dict) -> dict:
 - `out[k] = copy.deepcopy(v)` replaces the value (copied, so later merges cannot modify the override's own data). Lists are replaced whole, not appended to: merging `{"l": [3]}` onto `{"l": [1, 2]}` gives `[3]`.
 - `return out` returns the merged copy.
 
-### Lines 156–164: parse_set: turning --set into a nested dict
+### Lines 193–201: parse_set: turning --set into a nested dict
 
 ```python
 def parse_set(expr: str) -> dict:
@@ -613,7 +742,7 @@ def parse_set(expr: str) -> dict:
 - `value = {key: value}` wraps the value one level each time: `3` → `{"c": 3}` → `{"b": {"c": 3}}` → `{"a": {"b": {"c": 3}}}`.
 - `return value` returns the nested dict, ready for `deep_merge`.
 
-### Lines 167–174: load_config: base, files, sets, validate
+### Lines 204–211: load_config: base, files, sets, validate
 
 ```python
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
@@ -633,7 +762,7 @@ def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
 - `for s in sets:` then applies each `--set`, after all files, so the command line wins over files.
 - `cfg = Config.model_validate(data)` validates the merged dict against the schema and builds the typed `Config` object. On any problem it raises `pydantic.ValidationError` listing all errors at once.
 
-### Lines 175–180: load_config: validate backend params early
+### Lines 212–217: load_config: validate backend params early
 
 ```python
     # Also validate backend.params against the chosen backend's schema, so a
@@ -648,7 +777,7 @@ def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
 - `get_backend(cfg)` creates the backend object and throws it away; it is called only for its checks. It raises `PasError` for an unknown `backend.kind`, and the backend's constructor (`ModelServerBackend.__init__` in `backends/base.py`) runs `self.Params.model_validate(cfg.backend.params)`, which raises `pydantic.ValidationError` for an unknown or mistyped knob (tested by `test_backend_params_typo_is_rejected_at_load`).
 - `return cfg` returns the fully validated config.
 
-### Lines 183–185: dump_config: the resolved config as YAML
+### Lines 220–222: dump_config: the resolved config as YAML
 
 ```python
 def dump_config(cfg: Config) -> str:
@@ -656,7 +785,7 @@ def dump_config(cfg: Config) -> str:
     return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False)
 ```
 - `def dump_config(cfg: Config) -> str:` converts the config back to YAML text.
-- The docstring says this is what gets saved next to every result. Today its only caller is `pas config` (`cmd_config` in `cli.py`).
+- The docstring says this is what gets saved next to every result. Its callers are `pas config` (`cmd_config` in `cli.py`), which prints it, and `RunDir` in `src/pas/results.py`, which saves it as `config.yaml` in every results folder.
 - `cfg.model_dump(mode="json")` converts the model tree to plain dicts. `mode="json"` makes every value JSON-compatible (for example, a `Path` would become a string), which keeps `safe_dump` from failing on Python-only types. Properties such as `local_path` and `context` are not fields, so they are not included.
 - `yaml.safe_dump(..., sort_keys=False)` writes YAML. By default PyYAML sorts keys alphabetically; `sort_keys=False` keeps the schema's field order, so the output reads in the same order as `base.yaml`.
 
@@ -669,7 +798,7 @@ def dump_config(cfg: Config) -> str:
 - **Pitfall: overrides cannot delete keys.** Because dicts merge, setting `params: {}` in an override file leaves the base's params in place, and a misspelled key inside a `PluginCfg.params` dict is added next to the real one. For `request_action.params` under `drain` that typo is caught by `DrainParams` in `manifests.py`, but only when manifests are generated (`pas cluster up`/`render`), not at load time; the other policy sections' params are not validated at all yet. Only `backend.params` is checked inside `load_config()`.
 - **Pitfall: lax type conversion.** Pydantic converts compatible values (`"500"` → `500.0` for a float). Usually helpful; just know that a quoted number in YAML will not be rejected.
 - **A malformed `--set` is a clean user error.** `parse_set()` raises `PasError`, so `uv run pas config --set a.b` prints `error: --set expects key.path=value, got 'a.b'` and exits with status 1, no traceback (checked by `test_cli_reports_user_errors_without_traceback`).
-- **Reproducibility is only half built.** `dump_config()` exists and `pas config` prints the resolved config, but no command saves it into a results folder yet. That is required by CLAUDE.md for every result and will come with the experiment runner.
+- **Reproducibility: the resolved config travels with each result.** Since Stage 3, every results folder created by `RunDir` (`src/pas/results.py`) contains `config.yaml` from `dump_config()`, as CLAUDE.md requires. Commands that do not write results (`pas smoke`, `pas serve`) do not save it.
 
 ## `src/pas/util.py`
 

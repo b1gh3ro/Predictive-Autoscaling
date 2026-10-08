@@ -4,11 +4,11 @@ This page covers the two files that turn the library into commands you type: `sr
 
 ## `src/pas/cli.py`
 
-**What this file is for.** This is the program that runs when you type `uv run pas ...`. It defines every subcommand (`config`, `fetch-model`, `serve`, `stop`, `smoke`, `cluster`), parses the command-line flags, loads the config once, and calls the matching `cmd_*` function. It also contains the whole Stage 1 workflow: download the model, run one llama.cpp replica in Docker and time its startup, and send one carefully checked request to it.
+**What this file is for.** This is the program that runs when you type `uv run pas ...`. It defines every subcommand (`config`, `fetch-model`, `serve`, `stop`, `smoke`, `cluster`, `profile`), parses the command-line flags, loads the config once, and calls the matching `cmd_*` function. It also contains the whole Stage 1 workflow: download the model, run one llama.cpp replica in Docker and time its startup, and send one carefully checked request to it.
 
-**Where it fits.** `pyproject.toml` registers it as the console script (`pas = "pas.cli:main"`), so `uv run pas` calls `main()`. It uses `pas/config.py` (`load_config`, `dump_config`, `Config`), `pas/util.py` (`PasError`, `run`, `wait_until`), `pas/backends/__init__.py` (`get_backend`) and `pas/backends/base.py` (`Metric`, plus the `ContainerSpec` returned by `container_spec()`), `pas/client.py` (`stream_completion`, `REQUEST_TIMEOUT_S`), `pas/metrics.py` (`parse_prometheus_text`), and, only for `pas cluster ...`, `pas/deploy/cluster.py`. Nothing imports `cli.py`; it is the top of the stack.
+**Where it fits.** `pyproject.toml` registers it as the console script (`pas = "pas.cli:main"`), so `uv run pas` calls `main()`. It uses `pas/config.py` (`load_config`, `dump_config`, `Config`), `pas/util.py` (`PasError`, `run`, `wait_until`), `pas/backends/__init__.py` (`get_backend`) and `pas/backends/base.py` (`Metric`, plus the `ContainerSpec` returned by `container_spec()`), `pas/client.py` (`stream_completion`, `REQUEST_TIMEOUT_S`), `pas/metrics.py` (`parse_prometheus_text`), and, only when needed (lazy imports), `pas/deploy/cluster.py` for `pas cluster ...` and `pas/profiling/startup.py` / `pas/profiling/capacity.py` for `pas profile ...`. It uses `server_url` from `pas/config.py` to find the server. Nothing imports `cli.py`; it is the top of the stack.
 
-### Lines 1–19: Module docstring (doubles as the help text)
+### Lines 1–26: Module docstring (doubles as the help text)
 
 ```python
 """`pas` command-line entry point.
@@ -26,16 +26,25 @@ Stage 2 commands (local Kubernetes):
   pas cluster render  print all generated Kubernetes YAML (read this to learn)
   pas cluster down    delete the whole cluster
 
+Stage 3 commands (measurements; results go to results/, summaries to profiles/):
+  pas profile startup   time each phase of a replica's startup, over many runs
+  pas profile capacity  load sweep on one replica: throughput and latency vs load
+
+`--target local` (default) talks to the `pas serve` container;
+`--target cluster` talks to the Kubernetes Service.
+
 Every command takes `-c FILE` (repeatable override files) and
 `--set key.path=value` (repeatable), so it uses the same config system as
 experiments.
 """
 ```
 
-- The triple-quoted string at the top of a module is its *docstring*. Here it lists every command. It is not just a comment: line 169 passes `__doc__` (this string) to argparse as the description, so `uv run pas --help` prints exactly this text. One source of truth for "what commands exist".
-- Lines 16–18 state the key design rule: every command accepts the same `-c` / `--set` override flags, so a quick manual command and a full experiment resolve their config the same way.
+- The triple-quoted string at the top of a module is its *docstring*. Here it lists every command. It is not just a comment: line 185 passes `__doc__` (this string) to argparse as the description, so `uv run pas --help` prints exactly this text. One source of truth for "what commands exist".
+- Lines 16–18 list the Stage 3 measurement commands. Both write raw data into a new folder under `results/` and a short summary under `profiles/` (see `profiling:` in `configs/base.yaml`). `profile startup` adds replicas to the cluster one at a time and times every startup phase; `profile capacity` loads one replica with increasing load to find how much it can serve within the SLO.
+- Lines 20–21 explain the `--target` option shared by all commands: which model server a command talks to. `local` is the single Docker container from `pas serve`, `cluster` is the Kubernetes Service in front of all replicas. `server_url()` in `config.py` turns the name into a URL.
+- Lines 23–25 state the key design rule: every command accepts the same `-c` / `--set` override flags, so a quick manual command and a full experiment resolve their config the same way.
 
-### Lines 21–37: Imports
+### Lines 28–44: Imports
 
 ```python
 from __future__ import annotations
@@ -52,7 +61,7 @@ import pydantic
 from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.client import REQUEST_TIMEOUT_S, stream_completion
-from pas.config import Config, dump_config, load_config
+from pas.config import Config, dump_config, load_config, server_url
 from pas.metrics import parse_prometheus_text
 from pas.util import PasError, run, wait_until
 ```
@@ -60,22 +69,18 @@ from pas.util import PasError, run, wait_until
 - `from __future__ import annotations` makes Python store type hints as strings instead of evaluating them at import time. It lets you write hints like `list[str] | None` freely and costs nothing at runtime.
 - `argparse` (standard library) parses command-line arguments. `asyncio` runs `async` code (used by `smoke`). `subprocess` is imported only for its `CalledProcessError` exception type, which `main()` catches. `sys` gives `sys.exit` and `sys.stderr`. `time` gives `perf_counter`, a high-resolution clock for measuring durations.
 - `httpx` is the HTTP client library (like `requests`, but it also supports `async` and streaming). `pydantic` is imported only so `main()` can catch `pydantic.ValidationError` (a bad config value).
-- The `pas.*` imports are this project's own modules: the backend registry, the backend-independent metric names, the streaming request client, the config loader, the `/metrics` text parser, and the shared helpers. `run` is a thin wrapper around `subprocess.run` that echoes the command (`  $ docker ...`) before running it; `wait_until` polls a condition until it is true or a timeout passes.
+- The `pas.*` imports are this project's own modules: the backend registry, the backend-independent metric names, the streaming request client, the config loader (plus `server_url`, which maps `--target` to a URL), the `/metrics` text parser, and the shared helpers. `run` is a thin wrapper around `subprocess.run` that echoes the command (`  $ docker ...`) before running it; `wait_until` polls a condition until it is true or a timeout passes.
 
-### Lines 39–43: The local container name and the base URL
+### Line 46: The local container name
 
 ```python
 CONTAINER = "pas-local"   # name of the single local `pas serve` container
-
-
-def _base_url(args) -> str:
-    return f"http://localhost:{args.host_port}"
 ```
 
 - `CONTAINER` is a module-level constant: the Docker container name for the one local replica. `serve` creates it and `stop` deletes it, so both must agree; a constant guarantees that.
-- `_base_url(args)` builds `http://localhost:<port>` from the `--host-port` flag (default 18080). The leading underscore is a Python convention meaning "private helper, not part of the module's public interface". The same helper serves `serve` (a local Docker container) and `smoke` (which can point at the cluster's Service instead, e.g. `--host-port 8000`).
+- Server URLs are not built here. Before Stage 3, a private helper `_base_url()` built them from a `--host-port` number you typed; now `server_url(cfg, target)` in `config.py` does it from the config's ports, so `cli.py` and the profilers share one definition.
 
-### Lines 46–47: `pas config`
+### Lines 49–50: `pas config`
 
 ```python
 def cmd_config(cfg: Config, args) -> None:
@@ -85,7 +90,7 @@ def cmd_config(cfg: Config, args) -> None:
 - Every `cmd_*` function has the same signature `(cfg, args)`: the validated `Config` and the parsed argparse namespace. That uniformity is what lets `main()` call any of them the same way (`args.fn(cfg, args)`).
 - `dump_config` returns the resolved config as YAML (base.yaml + override files + `--set`s). `end=""` stops `print` adding a second newline, because the YAML text already ends with one. This is the same text saved next to every result, so `pas config` shows you exactly what an experiment would record.
 
-### Lines 50–57: `pas fetch-model`: skip if present, build the URL
+### Lines 53–60: `pas fetch-model`: skip if present, build the URL
 
 ```python
 def cmd_fetch_model(cfg: Config, args) -> None:
@@ -103,7 +108,7 @@ def cmd_fetch_model(cfg: Config, args) -> None:
 - `path.parent.mkdir(parents=True, exist_ok=True)` creates the folder (and any missing parent folders) and does not complain if it already exists.
 - The URL follows Hugging Face's pattern `https://huggingface.co/<repo>/resolve/main/<file>`, where `main` is the branch. The repo and file name come from the config, so a different model is a config change, not a code change.
 
-### Lines 58–65: Streaming download with an atomic rename
+### Lines 61–68: Streaming download with an atomic rename
 
 ```python
     tmp = path.with_suffix(".part")
@@ -120,9 +125,9 @@ def cmd_fetch_model(cfg: Config, args) -> None:
 - `httpx.stream("GET", ...)` opens the request but does not read the body yet, so a multi-gigabyte file is never held in memory. `follow_redirects=True` is needed because Hugging Face answers `/resolve/...` with a redirect to its file CDN. `timeout=60` applies to each network step (connecting, waiting for the next bytes), not to the whole download.
 - `r.raise_for_status()` turns an HTTP error status (404, 401, ...) into an exception instead of silently saving an error page as "the model". It raises `httpx.HTTPStatusError`, which is not a `PasError`, so you would see a full traceback.
 - `open(tmp, "wb")` opens for **w**riting in **b**inary mode. `r.iter_bytes(1 << 20)` yields the body in chunks of `1 << 20` = 2^20 bytes = 1 MiB (`<<` is a bit shift). Each chunk is written and then dropped, so memory use stays at about 1 MiB however big the file is.
-- `tmp.rename(path)`: on the same filesystem a rename is *atomic*: other programs see either the old state (no `model.gguf`) or the new state (the complete file), never a half-written file under the final name. If the download is interrupted, only `model.part` is left, and the next `fetch-model` sees no `model.gguf` and starts over (opening with `"wb"` overwrites the stale `.part`). Without this trick, a crash mid-download would leave a truncated file that line 52 would happily accept as "already present".
+- `tmp.rename(path)`: on the same filesystem a rename is *atomic*: other programs see either the old state (no `model.gguf`) or the new state (the complete file), never a half-written file under the final name. If the download is interrupted, only `model.part` is left, and the next `fetch-model` sees no `model.gguf` and starts over (opening with `"wb"` overwrites the stale `.part`). Without this trick, a crash mid-download would leave a truncated file that line 55 would happily accept as "already present".
 
-### Lines 68–80: `pas serve`: build the `docker run` command
+### Lines 71–85: `pas serve`: build the `docker run` command
 
 ```python
 def cmd_serve(cfg: Config, args) -> None:
@@ -131,9 +136,11 @@ def cmd_serve(cfg: Config, args) -> None:
     run(["docker", "rm", "-f", CONTAINER], echo=False, capture=True, check=False)   # replace any previous one
     cmd = [
         "docker", "run", "-d", "--name", CONTAINER,
-        "-p", f"{args.host_port}:{spec.port}",
+        "-p", f"{cfg.backend.local_host_port}:{spec.port}",
         # Same CPU budget the Kubernetes pod gets, so local and cluster numbers are comparable.
         f"--cpus={cfg.hardware.cpus_per_replica:g}",
+        # Optionally pin to specific CPUs, e.g. to compare performance and efficiency cores.
+        *([f"--cpuset-cpus={cfg.hardware.cpuset}"] if cfg.hardware.cpuset else []),
         "-v", f"{model_path.parent}:{spec.model_mount}:ro",
         *[f"-e{k}={v}" for k, v in spec.env.items()],
         spec.image, *spec.args,
@@ -144,13 +151,14 @@ def cmd_serve(cfg: Config, args) -> None:
 - `cfg.model.require_local_path()` returns the weights path, or raises `PasError` ("model file missing ... run: uv run pas fetch-model") so you get a helpful message instead of a container that crashes on startup.
 - `docker rm -f pas-local` force-removes (stopping first if needed) any previous container with this name; Docker refuses to create two containers with the same name. `echo=False, capture=True` keeps it quiet, and `check=False` means "don't raise if it fails", which it does when there was no previous container.
 - `"docker", "run", "-d", "--name", CONTAINER`: create and start a container; `-d` (detached) runs it in the background and returns at once instead of attaching your terminal to it.
-- `-p host:container` publishes a port: connections to `localhost:<host_port>` on your machine are forwarded to `spec.port` inside the container.
+- `-p host:container` publishes a port: connections to `localhost:<backend.local_host_port>` (18080) on your machine are forwarded to `spec.port` inside the container. The host port comes from the config, the same value `server_url(cfg, "local")` uses, so `serve`, `smoke --target local` and the profilers always agree on it.
 - `--cpus=4` (from `hardware.cpus_per_replica`; `:g` formats `4.0` as `4` and `0.5` as `0.5`) caps the container's CPU *time* to 4 CPUs' worth, using the same Linux mechanism (CFS quota) as the Kubernetes CPU limit. The comment says why: same budget, comparable numbers.
+- The comment and the `*([...] if cfg.hardware.cpuset else [])` line add `--cpuset-cpus=<list>` only when `hardware.cpuset` is set. The pattern builds a one-element list or an empty list and unpacks it with `*`, so an unset cpuset adds nothing to the command. `--cpus` limits *how much* CPU time the container gets; `--cpuset-cpus` limits *which* CPUs it may run on. The goal was comparing the laptop's fast performance cores with its slower efficiency cores. Caveat (Stage 3): under WSL2 Linux cannot see which CPU numbers are which kind of core, and Windows decides where WSL's virtual CPUs actually run, so this pinning does not reliably select P-cores or E-cores here.
 - `-v <host dir>:<container dir>:ro` bind-mounts the model folder into the container read-only (`:ro`), so the server can read the weights without copying them into the image, and nothing in the container can modify them.
 - `*[f"-e{k}={v}" ...]`: a list comprehension builds one `-eKEY=VALUE` flag per environment variable (`-eX=1` is the same as `-e X=1`), and `*` unpacks that list into the surrounding list. llama.cpp's spec currently sets no environment variables, so this adds nothing today; it exists for backends that need them.
 - `spec.image, *spec.args`: the image to run, then the arguments passed to the server inside it (model path, port, thread count, slots, `--metrics`, ...). Everything after the image name goes to the container, not to Docker.
 
-### Lines 81–92: Time the startup, poll health until ready
+### Lines 86–98: Time the startup, poll health until ready
 
 ```python
     t0 = time.perf_counter()
@@ -158,25 +166,26 @@ def cmd_serve(cfg: Config, args) -> None:
     t_started = time.perf_counter() - t0
     # Poll the health endpoint. This is a crude version of the Stage 3
     # cold-start breakdown: "container started" vs "model ready to serve".
-    health = _base_url(args) + spec.health_path
+    url = server_url(cfg, "local")
+    health = url + spec.health_path
     # A connection error just means the server isn't listening yet.
     if not wait_until(lambda: httpx.get(health, timeout=1).status_code == 200,
                       timeout_s=args.timeout, interval_s=0.1, retry_on=(httpx.HTTPError,)):
         raise PasError(f"server did not become ready in {args.timeout:g}s; see: docker logs {CONTAINER}")
     print(f"container started in {t_started:.2f}s, ready (health 200) after {time.perf_counter() - t0:.2f}s")
-    print(f"serving at {_base_url(args)}  (metrics: {_base_url(args)}{spec.metrics_path})")
+    print(f"serving at {url}  (metrics: {url}{spec.metrics_path})")
 ```
 
 - `t0 = time.perf_counter()` starts a stopwatch. `perf_counter` is monotonic (never jumps backwards) and high-resolution, the right clock for durations.
 - `run(cmd, capture=True)`: echo the full `docker run ...` line (so you can copy it), but capture its output, which is just the new container's ID. `check` defaults to `True`, so if Docker fails it raises `subprocess.CalledProcessError`. `main()` catches that and prints `error: command failed (exit N): docker run ...` followed by Docker's captured error text, then exits with status 1 (no traceback).
 - `t_started` = how long `docker run` took to return, i.e. "container created and process started". The model is not loaded yet.
 - The comment explains the measurement: two timestamps split startup into "container started" and "ready to serve". Stage 3 refines this into a proper cold-start breakdown.
-- `health` is the URL of the backend's health endpoint (`/health` for llama.cpp, which returns 503 while the model loads and 200 once it can serve).
+- `url = server_url(cfg, "local")`: `serve` always starts the local container, so it uses the `local` target regardless of `--target`. `health` is that URL plus the backend's health endpoint (`/health` for llama.cpp, which returns 503 while the model loads and 200 once it can serve).
 - `wait_until(check, timeout_s, interval_s, retry_on)` calls the `lambda` (a small anonymous function) every 0.1 s. The lambda does one GET with a 1 s timeout and returns `True` on status 200. Before the server listens, the GET raises a connection error; `retry_on=(httpx.HTTPError,)` makes that count as "not yet" instead of crashing. It returns `True` when ready, or `False` after `--timeout` seconds (default 120).
 - On timeout we raise `PasError` with the next debugging step (`docker logs pas-local`). The container is left running so you *can* read its logs.
-- The final prints report both durations (`time.perf_counter() - t0` is total time to ready) and where to reach the server and its Prometheus-format metrics page.
+- The final prints report both durations (`time.perf_counter() - t0` is total time to ready) and where to reach the server (`url`) and its Prometheus-format metrics page.
 
-### Lines 95–97: `pas stop`
+### Lines 101–103: `pas stop`
 
 ```python
 def cmd_stop(cfg: Config, args) -> None:
@@ -186,13 +195,13 @@ def cmd_stop(cfg: Config, args) -> None:
 
 - The same quiet, non-failing `docker rm -f` as in `serve`. It prints "removed" even if there was nothing to remove: `stop` only promises "afterwards no container exists", which is idempotent.
 
-### Lines 100–112: `_smoke`: one connection, three calls
+### Lines 106–118: `_smoke`: one connection, three calls
 
 ```python
 async def _smoke(cfg: Config, args) -> None:
     backend = get_backend(cfg)
     spec = backend.container_spec()
-    base = _base_url(args)
+    base = server_url(cfg, args.target)
     # One TCP connection, reused for all three calls. A Kubernetes Service
     # (kube-proxy) picks a backend pod per *connection*, not per request, so
     # this keeps metrics-before, the request and metrics-after on the same pod.
@@ -205,7 +214,7 @@ async def _smoke(cfg: Config, args) -> None:
 ```
 
 - `async def` defines a *coroutine*: a function that can pause at each `await` (while waiting on the network) without blocking a thread. `stream_completion` in `client.py` is async, so the code that calls it must be too.
-- `backend`, `spec`, `base`: the backend object (needed to build the request and parse the streamed reply), its container spec (for the metrics path), and the server URL.
+- `backend`, `spec`, `base`: the backend object (needed to build the request and parse the streamed reply), its container spec (for the metrics path), and the server URL for the chosen `--target` (`local`: the `pas serve` container; `cluster`: the Kubernetes Service).
 - The comment explains a subtle point. A Kubernetes Service is implemented by *kube-proxy*, which programs the node's packet rules so that each new TCP *connection* to the Service address is sent to one ready pod chosen at random. All HTTP requests on that connection then go to the same pod. With 3 pods, three separate connections could hit three different pods, and "metrics before / after" would be read from a pod that never saw the request.
 - `httpx.Limits(max_connections=1, max_keepalive_connections=1)`: the client may open at most one connection and keep it open between requests (*keep-alive*: HTTP/1.1 reuses the TCP connection instead of closing it after each response). So all three calls share one connection and therefore one pod. Load tests want the opposite (fresh connections so the Service spreads load), hence `client.complete_on_new_connection`.
 - `async with httpx.AsyncClient(...) as client:` creates the client and guarantees its connections are closed when the block ends. `httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)`: up to 300 s for reading (long CPU generations are legitimate) but 5 s to connect (a missing server should fail fast).
@@ -213,7 +222,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `res = await stream_completion(...)`: send one streamed completion and record timings (time to first token, gaps between tokens, total) in a `RequestResult`.
 - `after`: read the metrics again, so the difference shows what the server itself counted for this request.
 
-### Lines 114–126: Report the client-side timings
+### Lines 120–132: Report the client-side timings
 
 ```python
     if not res.ok:
@@ -240,7 +249,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `TPOT` (time per output token) is the average gap between tokens after the first. It is `None` when fewer than 2 tokens arrived, hence the `if`. `1 / tpot` converts it to tokens per second for this single stream.
 - `end-to-end`: total time from sending the request to the last byte.
 
-### Lines 128–135: Server-side metrics, in canonical names
+### Lines 134–141: Server-side metrics, in canonical names
 
 ```python
     print("\n--- canonical metrics (server-side, after the request) ---")
@@ -259,7 +268,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `f"{m:26s}= ..."` pads the name to 26 characters so the values line up in a column; `:g` prints numbers compactly (`64.0` becomes `64`).
 - `missing` lists canonical metrics this backend does not expose at all (for CPU llama.cpp: KV-cache usage and preemptions). Printing them is a reminder that "missing" is not "zero".
 
-### Lines 137–147: Sanity checks that fail loudly
+### Lines 143–153: Sanity checks that fail loudly
 
 ```python
     # Sanity checks. These turn silent measurement bugs into loud failures.
@@ -281,7 +290,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `canon_after.get(gen, 0)` returns 0 if the metric is absent, so a missing metric also shows up as a mismatch rather than a crash.
 - `"; ".join(problems)` glues the messages into one line. If there are none, print `checks: OK`.
 
-### Lines 150–151: `cmd_smoke`: bridge from normal code to async
+### Lines 156–157: `cmd_smoke`: bridge from normal code to async
 
 ```python
 def cmd_smoke(cfg: Config, args) -> None:
@@ -290,7 +299,7 @@ def cmd_smoke(cfg: Config, args) -> None:
 
 - `main()` is ordinary (synchronous) code, but `_smoke` is a coroutine. `asyncio.run(...)` creates an event loop (the scheduler that runs coroutines and resumes them when their network data arrives), runs `_smoke` to completion, then closes the loop. That's the standard way to enter async code from a plain function.
 
-### Lines 154–160: `cmd_cluster`: lazy import and a dispatch dict
+### Lines 160–166: `cmd_cluster`: lazy import and a dispatch dict
 
 ```python
 def cmd_cluster(cfg: Config, args) -> None:
@@ -304,25 +313,44 @@ def cmd_cluster(cfg: Config, args) -> None:
 
 - `from pas.deploy import cluster` inside the function is a *lazy import*: the cluster module (and what it pulls in: YAML generation, Helm values, the Prometheus client) is only loaded when you actually run a `cluster` command. Stage 1 commands start a little faster and don't depend on it.
 - `render` is special because it returns a string to print; the other actions do their own printing.
-- `{"up": cluster.up, ...}[args.action](cfg)` is a *dispatch dict*: a dictionary from action name to function, indexed by the chosen action, and the resulting function is called with `cfg`. It's a compact replacement for an `if/elif` chain. argparse already restricts `action` to the four allowed values (line 182), so the lookup cannot fail.
+- `{"up": cluster.up, ...}[args.action](cfg)` is a *dispatch dict*: a dictionary from action name to function, indexed by the chosen action, and the resulting function is called with `cfg`. It's a compact replacement for an `if/elif` chain. argparse already restricts `action` to the four allowed values (line 198), so the lookup cannot fail.
 
-### Lines 163–167: `main()`: shared options in a parent parser
+### Lines 169–175: `cmd_profile`: the two Stage 3 profilers
+
+```python
+def cmd_profile(cfg: Config, args) -> None:
+    if args.what == "startup":
+        from pas.profiling.startup import profile_startup
+        profile_startup(cfg)
+    else:
+        from pas.profiling.capacity import profile_capacity
+        profile_capacity(cfg, args.target)
+```
+
+- `cmd_profile` runs one of the two measurement tools from `src/pas/profiling/`. `args.what` is the positional argument after `profile` (`startup` or `capacity`; argparse allows nothing else, so `else` means `capacity`).
+- The imports are lazy, as in `cmd_cluster`: the profilers pull in the cluster code, the load generator and the results writer, which other commands do not need.
+- `profile_startup(cfg)` takes no target: measuring a replica's startup means creating new replicas, which only the cluster can do (it scales the Deployment from 1 to 2 and back), so it always works on the cluster.
+- `profile_capacity(cfg, args.target)` passes the target on: capacity can be measured on the local container (`--target local`, the default) or on one replica in the cluster (`--target cluster`).
+- When they measure the cluster, both profilers first apply their own config to it: they re-apply the model-server Deployment from the loaded config (`apply_model_server` in `cluster.py`) and wait until exactly one replica is running. Why: the cluster might still be running with settings from an earlier `pas cluster up` (other threads, no emulated delay), and the results folder records the config *loaded by this command*. Applying it first makes the recorded config and the measured server the same thing. With `--target local` the capacity profiler cannot do that (it does not start containers); it only checks that `/health` answers, so start `pas serve` with the same `-c`/`--set` options first. Both profilers also refuse to run on battery (`experiment.require_ac_power`).
+
+### Lines 178–183: `main()`: shared options in a parent parser
 
 ```python
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-c", "--config", action="append", default=[], help="override YAML file (repeatable)")
     common.add_argument("--set", action="append", default=[], help="override one value: key.path=value (repeatable)")
-    common.add_argument("--host-port", type=int, default=18080, help="localhost port of the model server to use")
+    common.add_argument("--target", choices=["local", "cluster"], default="local",
+                        help="which model server to talk to: the `pas serve` container or the Kubernetes Service")
 ```
 
-- `main(argv=None) -> int`: `argv` lets tests pass arguments as a list; `None` means "use the real command line" (`sys.argv[1:]`). It *returns* an exit status instead of exiting, which makes it testable; line 206 (and the console-script wrapper that `uv run pas` uses) turns the return value into the process exit code. By Unix convention, 0 means success and anything else failure, which is what shell scripts and CI check.
+- `main(argv=None) -> int`: `argv` lets tests pass arguments as a list; `None` means "use the real command line" (`sys.argv[1:]`). It *returns* an exit status instead of exiting, which makes it testable; line 225 (and the console-script wrapper that `uv run pas` uses) turns the return value into the process exit code. By Unix convention, 0 means success and anything else failure, which is what shell scripts and CI check.
 - `common` is a parser that is never used on its own; it only holds the options every subcommand shares. `add_help=False` stops it from adding its own `-h/--help`, which would clash with each subcommand's.
 - `action="append", default=[]`: the flag can be repeated, and each use adds to a list (`-c a.yaml -c b.yaml` gives `["a.yaml", "b.yaml"]`). Later files override earlier ones in `load_config`.
 - `--set key.path=value` works the same way for single values, e.g. `--set cluster.scrape_interval_s=10`.
-- `--host-port` with `type=int` converts the text to an integer (and errors if it isn't one). argparse turns the dash into an underscore: it's read as `args.host_port`.
+- `--target` with `choices=["local", "cluster"]` accepts only those two words (argparse rejects anything else and lists the choices in `--help`), read as `args.target`. `default="local"` keeps Stage 1 behavior: without the flag, commands talk to the `pas serve` container. It replaced the earlier `--host-port` option (a raw port number): naming *which* server you mean, and keeping the port numbers in the config, means you cannot point a command at a wrong port by typo, and the ports have one source of truth.
 
-### Lines 169–176: Top-level parser and the simple subcommands
+### Lines 185–192: Top-level parser and the simple subcommands
 
 ```python
     p = argparse.ArgumentParser(prog="pas", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -337,11 +365,11 @@ def main(argv: list[str] | None = None) -> int:
 
 - `prog="pas"` sets the name shown in usage messages. `description=__doc__` reuses the module docstring as help text, and `RawDescriptionHelpFormatter` keeps its line breaks and indentation (the default formatter would re-wrap it into one paragraph).
 - `add_subparsers(dest="cmd", required=True)` enables git-style subcommands (`pas serve`, `pas smoke`). The chosen name is stored in `args.cmd`, and `required=True` makes plain `pas` an error instead of doing nothing.
-- `sub.add_parser("config", parents=[common])` creates the `config` subcommand and copies in all options of `common`. Because they live on each subcommand, you write them after the command name: `uv run pas serve --host-port 18081`, not `uv run pas --host-port 18081 serve`.
+- `sub.add_parser("config", parents=[common])` creates the `config` subcommand and copies in all options of `common`. Because they live on each subcommand, you write them after the command name: `uv run pas smoke --target cluster`, not `uv run pas --target cluster smoke`.
 - `.set_defaults(fn=cmd_config)` stores a value in the parsed result even though no flag sets it: after parsing `pas config`, `args.fn` is the function `cmd_config`. This is how `main()` knows which function to call without any `if args.cmd == ...` chain.
 - `serve` gets one extra option, `--timeout` (float seconds to wait for health), so its parser is kept in a variable `sp` to add it before `set_defaults`.
 
-### Lines 177–183: `smoke` and `cluster` subcommands
+### Lines 193–202: `smoke`, `cluster` and `profile` subcommands
 
 ```python
     sm = sub.add_parser("smoke", parents=[common])
@@ -351,12 +379,16 @@ def main(argv: list[str] | None = None) -> int:
     cl = sub.add_parser("cluster", parents=[common])
     cl.add_argument("action", choices=["up", "down", "status", "render"])
     cl.set_defaults(fn=cmd_cluster)
+    pr = sub.add_parser("profile", parents=[common])
+    pr.add_argument("what", choices=["startup", "capacity"])
+    pr.set_defaults(fn=cmd_profile)
 ```
 
 - `smoke` adds `--prompt` (text, with a default) and `--max-tokens` (integer, default 64; read as `args.max_tokens`).
 - `cluster` adds a *positional* argument `action` (no dashes, so it's required and identified by position: `pas cluster up`). `choices=[...]` makes argparse reject anything else with a clear error and lists the choices in `--help`.
+- `profile` (Stage 3) works the same way: a required positional argument `what` (`startup` or `capacity`), dispatched to `cmd_profile`. Like every subcommand it inherits `-c`, `--set` and `--target` from `common`, so `uv run pas profile capacity --target cluster --set profiling.capacity.max_step_s=60` works.
 
-### Lines 185–206: Parse, load config, run, map errors to exit codes
+### Lines 204–225: Parse, load config, run, map errors to exit codes
 
 ```python
     args = p.parse_args(argv)
@@ -399,13 +431,14 @@ if __name__ == "__main__":
 - **One container spec.** `serve` and the Kubernetes Deployment are both built from `backend.container_spec()`, including the CPU budget, so laptop-Docker numbers and cluster numbers are comparable.
 - **Expected vs unexpected errors.** `PasError`, `ValidationError` and `CalledProcessError` (a failed external command such as `docker run` or `kubectl`) become short messages with exit code 1; everything else keeps its traceback. A pitfall of this split: failures from `httpx` (e.g. a 404 in `fetch-model`, or `pas smoke` against a port where nothing listens) still show tracebacks, which is noisy but honest.
 - **Measurement hygiene in `smoke`.** One keep-alive connection (so all calls hit the same pod behind a Service; NOTES.md Stage 2 "Other changes"), forced output length, print-after-measure, and a client-vs-server token-count check. These turn silent measurement bugs into loud failures. Note: `smoke` reads `/metrics` directly from the server, not via Prometheus, so it is not affected by the Prometheus scrape lag described in NOTES.md.
-- **Crude cold-start timing.** `serve` reports only two timestamps (`docker run` returned; health 200), and a single run on a laptop is noisy. Stage 3 does the real breakdown.
+- **Crude cold-start timing.** `serve` reports only two timestamps (`docker run` returned; health 200), and a single run on a laptop is noisy. `pas profile startup` (Stage 3) does the real breakdown, over many runs, in the cluster.
+- **Targets, not ports.** `--target local|cluster` names a server; the port numbers live once in the config (`backend.local_host_port`, `cluster.llm_host_port`) and `server_url()` combines them. Pitfall: `serve` always uses the local port, and `profile startup` always uses the cluster, whatever `--target` says.
 
 ## `src/pas/deploy/cluster.py`
 
-**What this file is for.** It drives the external tools that build and manage the local Kubernetes testbed: `kind` (Kubernetes-in-Docker: a whole Kubernetes "node" running as one Docker container), `kubectl` (the Kubernetes command-line client), `helm` (a package manager that installs bundles of Kubernetes objects called *charts*) and `docker`. `up()` creates or updates everything in seven numbered steps; `status()`, `render()` and `down()` inspect, print and delete. It also holds small reusable helpers (`scale`, `wait_rollout`, `ready_pods`, `wait_for_scrape_targets`) that experiment scripts use.
+**What this file is for.** It drives the external tools that build and manage the local Kubernetes testbed: `kind` (Kubernetes-in-Docker: a whole Kubernetes "node" running as one Docker container), `kubectl` (the Kubernetes command-line client), `helm` (a package manager that installs bundles of Kubernetes objects called *charts*) and `docker`. `up()` creates or updates everything in six numbered steps; `status()`, `render()` and `down()` inspect, print and delete. It also holds small reusable helpers (`scale`, `wait_rollout`, `apply_model_server`, `pods`, `is_ready`, `ready_pods`, `wait_settled`, `drop_page_cache`, `wait_for_scrape_targets`) that experiment scripts and the Stage 3 profilers use.
 
-**Where it fits.** `cli.py`'s `cmd_cluster` calls `up`, `down`, `status` and `render`. `scripts/stage2/scaledown_inflight.py` imports `scale`, `wait_rollout` and `wait_for_scrape_targets`, and `tests/test_stage2_manifests.py` tests `cluster_drift` with a faked `run`. It does not write any Kubernetes YAML by hand: the objects come from `deploy/manifests.py` (`kind_config`, `llm_manifests`, `APP`, `scrape_pool_prefix`) and `deploy/monitoring.py` (Helm values, Grafana dashboard ConfigMap, release name and namespace). It reads Prometheus through `pas/prom.py` and runs commands through `pas/util.py` (`run`, `wait_until`, `PasError`).
+**Where it fits.** `cli.py`'s `cmd_cluster` calls `up`, `down`, `status` and `render`. `scripts/stage2/scaledown_inflight.py` imports `scale`, `wait_rollout` and `wait_for_scrape_targets`; the profilers in `src/pas/profiling/` import `apply_model_server`, `wait_settled`, `cluster_exists`, `pods`, `scale` and `drop_page_cache`; and `tests/test_stage2_manifests.py` tests `cluster_drift` with a faked `run`. It does not write any Kubernetes YAML by hand: the objects come from `deploy/manifests.py` (`kind_config`, `llm_manifests`, `APP`, `scrape_pool_prefix`) and `deploy/monitoring.py` (Helm values, Grafana dashboard ConfigMap, release name and namespace). It reads Prometheus through `pas/prom.py` and runs commands through `pas/util.py` (`run`, `wait_until`, `PasError`).
 
 ### Lines 1–10: Module docstring: idempotency and explicit contexts
 
@@ -453,7 +486,7 @@ HELM_REPO = ("prometheus-community", "https://prometheus-community.github.io/hel
 - `json` parses the JSON output of `docker inspect`, `crictl` and `kubectl -o json`. `shutil.which` checks whether a program is on your `PATH`. `subprocess` is needed directly (not only via `run`) for the two-process pipe in `load_image`. `tempfile` makes temporary files. `Iterator` is a type hint for the generator in `_yaml_file`; `contextmanager` turns a generator into a `with`-statement helper.
 - `httpx` is imported for its exception type (`httpx.HTTPError`), which Prometheus calls may raise. `yaml` (PyYAML) writes YAML.
 - From this project: `Config`; `monitoring` (Helm values and dashboard); `manifests` (`APP` = `"llm-server"`, the label shared by the Deployment, Service and PodMonitor; `kind_config`; `llm_manifests`; `scrape_pool_prefix`); the `Prometheus` API client; and the `util` helpers.
-- `HELM_REPO` is a tuple `(name, URL)` of the Helm chart repository that publishes `kube-prometheus-stack`. A Helm *repository* is a web server hosting packaged charts; adding it locally under a name lets you refer to `prometheus-community/kube-prometheus-stack`. Keeping both parts together means the name used in `helm repo add` and in the chart reference (line 229) can't disagree.
+- `HELM_REPO` is a tuple `(name, URL)` of the Helm chart repository that publishes `kube-prometheus-stack`. A Helm *repository* is a web server hosting packaged charts; adding it locally under a name lets you refer to `prometheus-community/kube-prometheus-stack`. Keeping both parts together means the name used in `helm repo add` and in the chart reference (line 272) can't disagree.
 
 ### Lines 33–37: `to_yaml`: objects to multi-document YAML
 
@@ -532,11 +565,30 @@ def wait_rollout(cfg: Config, timeout_s: int = 180) -> None:
 - `scale` runs `kubectl -n llm scale deployment/llm-server --replicas=N`. `-n` picks the namespace (a named partition of the cluster; ours is `llm`). The docstring's point is central to the whole project: whatever the policy (HPA, KEDA, our controller), autoscaling ultimately means changing this one number on the Deployment. It's quiet (`echo=False, capture=True`) because scripts call it in the middle of timed experiments.
 - `wait_rollout` runs `kubectl rollout status deployment/llm-server --timeout 180s`, which blocks until the Deployment has the desired number of updated, ready replicas (and prints progress lines). If the timeout passes, kubectl exits non-zero, and `run` (with `check=True` by default) raises.
 
-### Lines 76–87: `cluster_drift`: compare the live node with the config
+### Lines 76–85: `apply_model_server`: make the cluster match this config
 
 ```python
 # ------------------------------------------------------------ cluster state
 
+def apply_model_server(cfg: Config, manifests: list[dict] | None = None) -> None:
+    """Make the model-server objects match `cfg` (kubectl apply), then wait for the rollout.
+
+    Measurements call this first, so the replicas they measure were deployed
+    from exactly the config saved with their results.
+    """
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*(manifests or llm_manifests(cfg))))
+    wait_rollout(cfg)
+```
+
+- The comment line is a section divider: the functions below read or change the state of the running cluster.
+- `apply_model_server` (Stage 3) applies the model-server objects (Namespace, Deployment, Service, PodMonitor) for the given config and waits until the rollout is done. Before Stage 3 these two calls were steps 5 and 6 of `up`; they were moved here so that the profilers can use them too.
+- The docstring gives the reason. A results folder stores the config the measuring command loaded. If the cluster were still running from an older `pas cluster up` with different settings (say, `emulated_startup_delay_s: 0` when the profile asked for 45 s), the stored config would describe something that was not measured. Applying first makes them match. If nothing changed, `kubectl apply` changes nothing (idempotent) and the call returns quickly. If the pod template changed, Kubernetes replaces the pods, and `wait_rollout` waits for that.
+- `manifests: list[dict] | None = None` lets a caller pass objects it already built (`up` builds them early to validate the config, see below); `manifests or llm_manifests(cfg)` uses them if given, otherwise generates them from `cfg`. `*(...)` unpacks the list so each object becomes its own YAML document.
+- `kubectl apply -f -` reads the YAML from standard input, which `run(..., input=...)` provides.
+
+### Lines 88–97: `cluster_drift`: compare the live node with the config
+
+```python
 def cluster_drift(cfg: Config) -> list[str]:
     """Settings kind fixes at creation time that differ between the config and the live cluster.
 
@@ -549,12 +601,12 @@ def cluster_drift(cfg: Config) -> list[str]:
     problems = []
 ```
 
-- *Drift* = the running system no longer matches the configuration. kind fixes port mappings, mounts and the node image when it creates the node container; they can't be changed afterwards. Before this check existed, an edited port in the config was silently ignored on an existing cluster (NOTES.md, Stage 2 code review finding 6).
+- This function checks the opposite direction from `apply_model_server`: settings that *cannot* be applied to an existing cluster. *Drift* = the running system no longer matches the configuration. kind fixes port mappings, mounts and the node image when it creates the node container; they can't be changed afterwards. Before this check existed, an edited port in the config was silently ignored on an existing cluster (NOTES.md, Stage 2 code review finding 6).
 - `docker inspect <container>` prints a JSON *array* describing the container; `[0]` takes the only element. Key fields used below: `HostConfig.PortBindings` (published ports), `Mounts` (bind mounts) and `Config.Image` (the image it was created from).
 - `want` is the node definition we *would* create today, from the same `kind_config` used by `kind create cluster`. So the check compares against exactly what `up` would ask for.
 - `problems` collects human-readable differences.
 
-### Lines 88–92: Port mappings
+### Lines 98–102: Port mappings
 
 ```python
     bound = {(b["HostIp"], int(b["HostPort"]), int(cport.split("/")[0]))
@@ -568,7 +620,7 @@ def cluster_drift(cfg: Config) -> list[str]:
 - The *set comprehension* `{... for cport, binds in ... for b in binds or []}` flattens that into a set of `(host IP, host port, container port)` tuples. `int(b["HostPort"])` converts Docker's string to a number, and `cport.split("/")[0]` drops the `/tcp` suffix. `or {}` and `or []` guard against Docker reporting `null` for an empty value.
 - Then each wanted mapping (from `extraPortMappings`: listen address, host port, container port) must be in that set, or a problem is recorded. E.g. if the config says Grafana is on host port 3001 but the node was created with 3000, `up` would otherwise print a URL that doesn't work.
 
-### Lines 93–99: Mounts and node image
+### Lines 103–109: Mounts and node image
 
 ```python
     mounts = {(mt["Source"], mt["Destination"]) for mt in info["Mounts"]}
@@ -584,7 +636,7 @@ def cluster_drift(cfg: Config) -> list[str]:
 - The image check only runs when the config pins `node_image`; `null` means "kind's default", which has nothing to compare against.
 - Returns the list; empty means no drift. Note it only checks that wanted settings are present; extra ports or mounts on the node are not reported.
 
-### Lines 102–110: `image_in_node`: is the image already inside the node?
+### Lines 112–120: `image_in_node`: is the image already inside the node?
 
 ```python
 def image_in_node(cfg: Config, image: str) -> bool:
@@ -603,7 +655,7 @@ def image_in_node(cfg: Config, image: str) -> bool:
 - `check=False`: if the node isn't running, the output is empty, `json.loads` raises `ValueError` (its `JSONDecodeError` is a subclass), and we return `False`. `KeyError` covers JSON without an `images` key.
 - The docstring explains the exact match: each image has a list of `repoTags`, and we test full-string membership in that list. `or []` covers images with no tags (`null`). `any(...)` is true if at least one image matches.
 
-### Lines 113–121: `load_image` docstring: why not `kind load`
+### Lines 123–131: `load_image` docstring: why not `kind load`
 
 ```python
 def load_image(cfg: Config, image: str) -> None:
@@ -620,7 +672,7 @@ def load_image(cfg: Config, image: str) -> None:
 - Normally you copy an image into a kind node with `kind load docker-image`. With Docker 29's containerd image store that failed (NOTES.md, Stage 2 "Problems hit and fixed"): an image *index* lists variants for several CPU architectures, `docker save` included all of them in the export even though only the amd64 layers were downloaded, and kind imports with `--all-platforms`, so the import looked for layers that didn't exist ("content digest ... not found").
 - The fix: export only `linux/amd64` and import it with `ctr` ourselves.
 
-### Lines 122–131: Two processes connected by a pipe
+### Lines 132–141: Two processes connected by a pipe
 
 ```python
     node = node_container(cfg)
@@ -644,7 +696,7 @@ def load_image(cfg: Config, image: str) -> None:
   - `images import` reads an image tarball; `-` means "from stdin". `--digests` also records the image under its content digest, and `--snapshotter=overlayfs` unpacks the layers for the overlayfs snapshotter, the way containerd's Kubernetes integration stores them, so the image is ready to run. (These match the flags kind itself uses, minus `--all-platforms`.)
   - `capture_output=True, text=True` collects the importer's output as strings for error messages.
 
-### Lines 132–140: Close the pipe, collect exit codes, verify
+### Lines 142–150: Close the pipe, collect exit codes, verify
 
 ```python
         save.stdout.close()
@@ -665,25 +717,86 @@ def load_image(cfg: Config, image: str) -> None:
 - Then check the importer's exit code the same way.
 - Finally, trust but verify: even after both commands report success, confirm with `image_in_node` that the exact tag is now in the node.
 
-### Lines 143–150: `ready_pods`: Ready and not terminating
+### Lines 153–157: `pods`: every model-server pod as JSON
+
+```python
+def pods(cfg: Config) -> list[dict]:
+    """All model-server pods, as Kubernetes JSON objects (including ones starting or terminating)."""
+    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}", "-o", "json"),
+              echo=False, capture=True).stdout
+    return json.loads(out)["items"]
+```
+
+- `kubectl get pods -l app=llm-server -o json` lists the model-server pods (`-l` filters by label) as JSON. The answer is a "List" object whose `items` field holds one full pod object per pod (metadata, spec, status), returned as Python dicts.
+- Unlike `ready_pods`, it filters nothing: the docstring says it includes pods that are still starting or already terminating. The startup profiler needs exactly that (it records which pods exist before scaling up, so it can recognise the new one), and `wait_settled` needs it to see pods that have not gone away yet. Stage 3 split this out of the old `ready_pods` so the kubectl call lives in one place.
+
+### Lines 160–166: `is_ready`: Ready and not terminating
+
+```python
+def is_ready(pod: dict) -> bool:
+    """Ready condition is True and the pod is not shutting down.
+
+    A terminating (draining) pod can still report Ready=True; it's on its way out, so it doesn't count.
+    """
+    return ("deletionTimestamp" not in pod["metadata"]
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", [])))
+```
+
+- `is_ready` decides for one pod object whether it counts as a serving replica. It is a separate function so `ready_pods` and `wait_settled` apply the same rule. Two tests must both pass:
+  - `"deletionTimestamp" not in pod["metadata"]`: Kubernetes sets `deletionTimestamp` the moment a pod is asked to terminate. With the `drain` policy, a pod being scaled away keeps running its preStop hook (finishing in-flight requests) and can still report `Ready=True` for many seconds (NOTES.md Stage 2: removed pods stayed Terminating ≈13 s). It's on its way out, so counting it as "ready" would be wrong, e.g. waiting for Prometheus to scrape a pod that is about to vanish.
+  - `any(c["type"] == "Ready" and c["status"] == "True" ...)`: a pod's `status.conditions` is a list of `{type, status}` entries; the `Ready` condition is `"True"` (a string, not a boolean) once its readiness probe passes. `.get("conditions", [])` handles a brand-new pod that has no conditions yet.
+
+### Lines 169–171: `ready_pods`: names of the serving pods
 
 ```python
 def ready_pods(cfg: Config) -> set[str]:
     """Names of model-server pods that are Ready and not shutting down."""
-    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}", "-o", "json"),
-              echo=False, capture=True).stdout
-    # A terminating (draining) pod can still report Ready=True; it's on its way out, so skip it.
-    return {p["metadata"]["name"] for p in json.loads(out)["items"]
-            if "deletionTimestamp" not in p["metadata"]
-            and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))}
+    return {p["metadata"]["name"] for p in pods(cfg) if is_ready(p)}
 ```
 
-- `kubectl get pods -l app=llm-server -o json` lists the model-server pods (`-l` filters by label) as JSON.
-- The set comprehension keeps the name of each pod that passes two tests:
-  - `"deletionTimestamp" not in p["metadata"]`: Kubernetes sets `deletionTimestamp` the moment a pod is asked to terminate. With the `drain` policy, a pod being scaled away keeps running its preStop hook (finishing in-flight requests) and can still report `Ready=True` for many seconds (NOTES.md Stage 2: removed pods stayed Terminating ≈13 s). It's on its way out, so counting it as "ready" would be wrong, e.g. waiting for Prometheus to scrape a pod that is about to vanish.
-  - `any(c["type"] == "Ready" and c["status"] == "True" ...)`: a pod's `status.conditions` is a list of `{type, status}` entries; the `Ready` condition is `"True"` (a string, not a boolean) once its readiness probe passes. `.get("conditions", [])` handles a brand-new pod that has no conditions yet.
+- A set comprehension over `pods(cfg)` that keeps the name of each pod passing `is_ready`. Same result as before Stage 3, now built from the two helpers above. Used by `wait_for_scrape_targets` below.
 
-### Lines 153–155: `scrape_targets`
+### Lines 174–183: `wait_settled`: exactly N replicas, all ready
+
+```python
+def wait_settled(cfg: Config, replicas: int, timeout_s: float = 300) -> None:
+    """Scale to `replicas` and wait until exactly that many pods exist, all ready, none terminating."""
+    scale(cfg, replicas)
+
+    def settled() -> bool:
+        current = pods(cfg)
+        return len(current) == replicas and all(is_ready(p) for p in current)
+
+    if not wait_until(settled, timeout_s, interval_s=0.5, retry_on=(subprocess.CalledProcessError,)):
+        raise PasError(f"deployment did not settle at {replicas} ready replicas within {timeout_s:g}s")
+```
+
+- `wait_settled` (Stage 3) brings the Deployment to a known, quiet state before a measurement: exactly `replicas` pods, all ready, and none left over from before.
+- `scale(cfg, replicas)` sets the desired count first.
+- `settled()` is a nested function (closure) that lists all pods and checks two things: the count is exactly `replicas`, and every pod `is_ready`. Counting *all* pods matters. After scaling 2 → 1, a draining pod is still listed (it has a `deletionTimestamp` and is not "ready"), so `settled()` stays false until it is really gone. `wait_rollout` would not wait for that: it only checks that the desired replicas are ready. A leftover draining pod would still hold CPUs and could disturb the next run.
+- `wait_until(..., interval_s=0.5, retry_on=(subprocess.CalledProcessError,))` polls every 0.5 s; a failing kubectl call (API server briefly busy) counts as "not yet". On timeout (default 300 s, long enough for a drain), it raises a `PasError` naming the count.
+- Used by both profilers (`wait_settled(cfg, 1)` before every startup run and before a capacity sweep on the cluster).
+
+### Lines 186–193: `drop_page_cache`: force the next model read to come from disk
+
+```python
+def drop_page_cache(cfg: Config) -> None:
+    """Make Linux forget cached file contents (including the model file), so the next read hits the disk.
+
+    The kind node is a privileged container sharing the kernel with WSL, so
+    this clears the cache of the whole WSL VM. It's harmless, just slower afterwards.
+    """
+    run(["docker", "exec", node_container(cfg), "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"],
+        echo=False, capture=True)
+```
+
+- Background: the Linux *page cache* keeps the contents of recently read files in otherwise unused RAM, so the second read of a file comes from memory. After the first replica start, the ~490 MB model file is in the cache, and every later start reads it from RAM ("warm" start). A brand-new GPU node would read it from disk or network ("cold").
+- The docstring explains why it runs inside the kind node. A container normally cannot change kernel settings, but the kind node container is *privileged* (it has to be, to run Kubernetes inside). All containers share one Linux kernel with the WSL virtual machine, so emptying the cache from inside the node empties it for the whole WSL VM. Nothing breaks; files are just read from disk again afterwards.
+- `docker exec <node> sh -c "sync; echo 3 > /proc/sys/vm/drop_caches"`: `sync` first writes any modified data still in memory to disk (only clean, already-saved pages can be dropped). Writing `3` to the special file `/proc/sys/vm/drop_caches` tells the kernel to drop the page cache (1) plus cached directory and inode data (2); 3 means both. `sh -c` is needed because `;` and `>` are shell syntax.
+- Called by the startup profiler before each run when `profiling.startup.drop_page_cache` is true.
+- Caveat found in Stage 3: on WSL2 this is not a true cold read. The WSL disk is a virtual-disk file on Windows, and Windows keeps that file in *its own* cache, which Linux cannot drop. So the "cold" condition here still reads mostly from Windows' RAM, and laptop "cold" numbers understate a real cold read.
+
+### Lines 196–198: `scrape_targets`
 
 ```python
 def scrape_targets(cfg: Config) -> dict[str, str]:
@@ -693,7 +806,7 @@ def scrape_targets(cfg: Config) -> dict[str, str]:
 
 - Asks Prometheus's `/api/v1/targets` endpoint (via `prom.py`, at `localhost:9090`, the port kind forwards from the node) which targets it is scraping, keeps only those in our PodMonitor's scrape pools (names start with `podMonitor/llm/llm-server/`), and returns `{pod name: "up" | "down" | "unknown"}`. `up` means the last scrape succeeded.
 
-### Lines 158–166: `wait_for_scrape_targets` docstring: why minutes
+### Lines 201–209: `wait_for_scrape_targets` docstring: why minutes
 
 ```python
 def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
@@ -710,7 +823,7 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
 - A *PodMonitor* is an object defined by the Prometheus operator (a controller installed by the Helm chart) that says "scrape these pods". Prometheus itself knows nothing about PodMonitors; the docstring traces the chain from object to actual scraping: the operator regenerates Prometheus's config and stores it in a Secret; the kubelet updates the Secret's files inside the Prometheus pod on its own periodic sync (not instantly); a sidecar (helper container) notices the new file and tells Prometheus to reload.
 - NOTES.md Stage 2 measured ~3 minutes for a new PodMonitor. Pods added later under an *existing* PodMonitor are found within seconds. The dangerous part: requests sent before scraping starts are served normally but never recorded, so an experiment would quietly undercount.
 
-### Lines 167–176: Poll until every ready pod is scraped
+### Lines 210–219: Poll until every ready pod is scraped
 
 ```python
     def all_scraped() -> bool:
@@ -731,7 +844,7 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
 - `wait_until(..., interval_s=3, retry_on=...)`: check every 3 s, up to `timeout_s` (default 300). The listed exceptions count as "not yet": `httpx.HTTPError` (Prometheus restarting or not yet reachable), `KeyError`/`ValueError` (unexpected or incomplete JSON), `subprocess.CalledProcessError` (a kubectl call failing briefly, e.g. API server busy). Other exceptions still propagate as bugs.
 - On success, print which pods are being scraped. Return the boolean and let the caller decide whether "not yet" is fatal (`up` makes it fatal).
 
-### Lines 179–187: `render`: everything pas would create, as text
+### Lines 222–230: `render`: everything pas would create, as text
 
 ```python
 # ----------------------------------------------------------------- commands
@@ -748,7 +861,7 @@ def render(cfg: Config) -> str:
 - Concatenates three labelled YAML sections: the kind cluster config, the Helm values for kube-prometheus-stack, and the model-server objects (Namespace, Deployment, Service, PodMonitor). Lines starting with `#` are YAML comments, so the output is still valid YAML to read.
 - It calls the very same generator functions as `up`, so what you read with `uv run pas cluster render` is exactly what gets applied. It touches no cluster, so it's always safe to run.
 
-### Lines 190–200: `up` preflight checks
+### Lines 233–243: `up` preflight checks
 
 ```python
 def up(cfg: Config) -> None:
@@ -769,10 +882,10 @@ def up(cfg: Config) -> None:
 - `c = cfg.cluster` is just a shorter name used below.
 - `manifests = llm_manifests(cfg)` and `dashboard = monitoring.dashboard_configmap(cfg)` build every Kubernetes object now, although they are only applied in steps 4 and 5. Building them runs all remaining validation (for example `DrainParams` rejecting a typo in `request_action.params`). So a bad config fails here, in a second, instead of after the cluster and the monitoring stack were already created. Steps 4 and 5 then apply these same objects instead of building them again.
 
-### Lines 202–215: Step 1: the kind cluster
+### Lines 245–258: Step 1: the kind cluster
 
 ```python
-    print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
+    print("[1/6] kind cluster (a Kubernetes node running as a Docker container)")
     if cluster_exists(cfg):
         print(f"  cluster '{c.name}' already exists, keeping it")
         drift = cluster_drift(cfg)
@@ -792,10 +905,10 @@ def up(cfg: Config) -> None:
 - Otherwise, create it: write the kind config to a temp file and run `kind create cluster --config <file> --wait 120s`. kind starts the node container, boots Kubernetes inside it, applies our port mappings and the read-only model mount, adds the `kind-pas` context to your kubeconfig, and `--wait` blocks until the control plane reports ready (up to 120 s).
 - `docker inspect ... --format "{{.Config.Image}}"`: `--format` takes a Go template that extracts just one field instead of the full JSON. Printing the node image (e.g. `kindest/node:v1.37.0`) records the Kubernetes version in the output, in the spirit of "pin and record everything".
 
-### Lines 217–224: Step 2: get the server image into the node
+### Lines 260–267: Step 2: get the server image into the node
 
 ```python
-    print("[2/7] load the model-server image into the node (so pods never download it)")
+    print("[2/6] load the model-server image into the node (so pods never download it)")
     image = cfg.backend.image
     if image_in_node(cfg, image):
         print(f"  {image} already in node")
@@ -809,10 +922,10 @@ def up(cfg: Config) -> None:
 - If containerd in the node already has it, skip. Otherwise, make sure Docker on the laptop has it (`docker image inspect` exits non-zero if not, so `docker pull` it), then copy it into the node with `load_image`.
 - Why bother: the Deployment uses `imagePullPolicy: IfNotPresent`, so with the image preloaded, new pods never download it. That keeps scale-up time about starting the server, not about network speed, which matters when measuring cold starts.
 
-### Lines 226–232: Step 3: the monitoring stack via Helm
+### Lines 269–275: Step 3: the monitoring stack via Helm
 
 ```python
-    print("[3/7] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
+    print("[3/6] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
     run(["helm", "repo", "add", *HELM_REPO, "--force-update"], echo=False, capture=True)
     with _yaml_file(monitoring.helm_values(cfg)) as values:
         run(["helm", "upgrade", "--install", monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack",
@@ -828,43 +941,40 @@ def up(cfg: Config) -> None:
 - `-f values`: a *values* file customizes a chart (here: disable alertmanager, node-exporter and control-plane scraping; NodePorts for Prometheus and Grafana; Grafana's dashboard sidecar; and so on; see `deploy/monitoring.py`). It's written to a temp file by `_yaml_file`.
 - `--wait --timeout 10m`: don't return until the chart's pods are ready (first install downloads several images, hence the generous timeout and the "takes a few minutes" message).
 
-### Lines 234–245: Steps 4 to 7: dashboard, model server, waits
+### Lines 277–286: Steps 4 to 6: dashboard, model server, scrape wait
 
 ```python
-    print("[4/7] Grafana dashboard")
+    print("[4/6] Grafana dashboard")
     run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(dashboard))
 
-    print("[5/7] model server: Namespace, Deployment, Service, PodMonitor")
-    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(*manifests))
+    print("[5/6] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
+    apply_model_server(cfg, manifests)
 
-    print("[6/7] wait until the replicas are ready")
-    wait_rollout(cfg)
 
-    print("[7/7] wait until Prometheus is actually scraping every model-server pod")
+    print("[6/6] wait until Prometheus is actually scraping every model-server pod")
     if not wait_for_scrape_targets(cfg):
         raise PasError("Prometheus is not scraping all model-server pods yet; dashboards would be empty")
 ```
 
 - Step 4: `kubectl apply -f -` reads YAML from standard input (`-`); `input=` passes the generated YAML as that input, so no temp file is needed. The object (built at the top of `up`) is a ConfigMap holding the dashboard JSON; Grafana's sidecar loads any ConfigMap labelled `grafana_dashboard=1`.
-- Step 5: apply the model-server objects (Namespace, Deployment, Service, PodMonitor, also built at the top of `up`) the same way. `to_yaml(*manifests)` unpacks the list so each object becomes its own YAML document. `apply` creates or updates them, which is why re-running `up` after editing the config updates the Deployment.
-- Step 6: `wait_rollout` blocks until the replicas are Ready.
-- Step 7: wait until Prometheus actually scrapes every ready pod (see the PodMonitor delay above). "Pods ready" is not "monitoring ready", and dashboards would be empty otherwise, so `up` fails loudly if this doesn't happen within 5 minutes.
+- Step 5: `apply_model_server(cfg, manifests)` applies the model-server objects (Namespace, Deployment, Service, PodMonitor, built at the top of `up`) and then blocks until the replicas are Ready (`wait_rollout`). `apply` creates or updates them, which is why re-running `up` after editing the config updates the Deployment. Before Stage 3, applying and waiting were two separate steps (5 and 6 of seven); they are one function now because the profilers need the same pair.
+- Step 6: wait until Prometheus actually scrapes every ready pod (see the PodMonitor delay above). "Pods ready" is not "monitoring ready", and dashboards would be empty otherwise, so `up` fails loudly if this doesn't happen within 5 minutes.
 
-### Lines 247–252: The "ready" summary
+### Lines 288–293: The "ready" summary
 
 ```python
     print(f"""
 ready.
-  model server (via Service) : http://localhost:{c.llm_host_port}      try: uv run pas smoke --host-port {c.llm_host_port}
+  model server (via Service) : http://localhost:{c.llm_host_port}      try: uv run pas smoke --target cluster
   Prometheus                 : http://localhost:{c.prometheus_host_port}
   Grafana                    : http://localhost:{c.grafana_host_port}/d/{monitoring.DASHBOARD_UID}   (no login)
   scale by hand              : {" ".join(kubectl(cfg, "-n", c.namespace, "scale", f"deployment/{APP}", "--replicas=3"))}""")
 ```
 
-- A triple-quoted f-string prints a multi-line summary with the laptop URLs: the model server via the Service (NodePort forwarded to `llm_host_port`, default 8000, with a ready-to-paste smoke command), Prometheus, and Grafana's dashboard at its fixed UID (anonymous access, so no login).
+- A triple-quoted f-string prints a multi-line summary with the laptop URLs: the model server via the Service (NodePort forwarded to `llm_host_port`, default 8000, with a ready-to-paste smoke command; `--target cluster` makes `pas smoke` use that port), Prometheus, and Grafana's dashboard at its fixed UID (anonymous access, so no login).
 - The last line builds the manual scale command with the same `kubectl()` helper, so the printed command includes the right `--context`: `kubectl --context kind-pas -n llm scale deployment/llm-server --replicas=3`.
 
-### Lines 255–266: `status`
+### Lines 296–307: `status`
 
 ```python
 def status(cfg: Config) -> None:
@@ -885,7 +995,7 @@ def status(cfg: Config) -> None:
 - Three read-only kubectl calls, echoed so you learn the commands: nodes (`-o wide` adds IPs, OS, container runtime version), the model server's Deployment, pods and Service (several resource types at once, separated by commas), and the monitoring pods.
 - Then the Prometheus scrape targets, sorted and joined as `pod=health`; `or "none yet"` handles an empty result (an empty string is falsy). If Prometheus is unreachable (e.g. still starting), print that instead of crashing: `status` should work on a half-broken cluster, which is exactly when you need it.
 
-### Lines 269–273: `down`
+### Lines 310–314: `down`
 
 ```python
 def down(cfg: Config) -> None:
@@ -906,5 +1016,6 @@ def down(cfg: Config) -> None:
 - **Context pinned in one helper.** `kubectl()` and `--kube-context` mean pas can't touch another cluster, which will matter when a GPU cluster is in the same kubeconfig.
 - **Workaround, documented.** `load_image` replaces `kind load docker-image` because of the Docker 29 multi-architecture export bug (NOTES.md Stage 2). It verifies the result instead of trusting exit codes. If a future kind or Docker fixes this, the workaround can go, but it is harmless.
 - **Ready is not observed.** `wait_for_scrape_targets` exists because a new PodMonitor takes ~3 minutes to be scraped (NOTES.md Stage 2). Separately, once scraping works, Prometheus data is still up to one scrape interval (5 s) old (NOTES.md "Prometheus lag"); scripts that read Prometheus must allow for that, and this file does not hide it.
-- **Terminating pods are excluded.** `ready_pods` skips pods with a `deletionTimestamp` because draining pods can still report Ready (code review finding 7). Note the flip side for cost accounting: those pods still hold their CPUs while draining, which is why the dashboard counts scheduled pods (NOTES.md code review, finding 3).
+- **Settled means exactly N, none leaving.** `wait_settled` (Stage 3) waits until no terminating pod is left, which `wait_rollout` does not guarantee; measurements start from it so one run's draining replica cannot hold CPUs during the next run.
+- **Terminating pods are excluded.** `ready_pods` (via `is_ready`) skips pods with a `deletionTimestamp` because draining pods can still report Ready (code review finding 7). Note the flip side for cost accounting: those pods still hold their CPUs while draining, which is why the dashboard counts scheduled pods (NOTES.md code review, finding 3).
 - **Pitfalls.** `status` catches only `httpx.HTTPError` from Prometheus, so malformed JSON there would still raise. `wait_rollout` raises `CalledProcessError` (not a `PasError`) on timeout; from the CLI, `main()` turns that into a one-line `error: command failed ...` message, but a script calling it directly gets a traceback. `cluster_drift` reports missing settings but not extra ones.

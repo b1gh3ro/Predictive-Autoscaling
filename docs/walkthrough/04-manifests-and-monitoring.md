@@ -4,7 +4,7 @@ This page covers the two modules that turn the config into Kubernetes and monito
 
 ## `src/pas/deploy/manifests.py`
 
-**What this file is for.** It generates, from one `Config`, every Kubernetes object the model server needs, plus the configuration for the local kind cluster. "Generate" means it returns plain Python dicts shaped exactly like Kubernetes YAML. Nothing here runs a command. Because the dicts are built from the config and from the backend's `ContainerSpec`, changing one value in `configs/base.yaml` (CPUs per replica, scrape interval, drain timeout, image tag) changes every place it is used, and the saved config of a run fully describes what was deployed.
+**What this file is for.** It generates, from one `Config`, every Kubernetes object the model server needs, plus the configuration for the local kind cluster. "Generate" means it returns plain Python dicts shaped exactly like Kubernetes YAML. Nothing here runs a command. Because the dicts are built from the config and from the backend's `ContainerSpec`, changing one value in `configs/base.yaml` (CPUs per replica, scrape interval, drain timeout, image tag, emulated startup delay) changes every place it is used, and the saved config of a run fully describes what was deployed.
 
 **Where it fits.** It uses `pas.backends.get_backend` to get the backend (`src/pas/backends/llamacpp.py`), and from it the `ContainerSpec` (image, args, port, health and metrics paths, defined in `src/pas/backends/base.py`) and the drain script (`ModelServerBackend.drain_script` in `src/pas/backends/base.py`). It uses `REPO_ROOT` and `Config` from `src/pas/config.py`. It is used by `src/pas/deploy/cluster.py` (`kind_config` when creating the cluster and when checking drift, `llm_manifests` for `kubectl apply`, `scrape_pool_prefix` to find our scrape targets, `APP` for `kubectl scale`) and by `src/pas/deploy/monitoring.py` (`APP` and the NodePort numbers). `tests/test_stage2_manifests.py` checks the output: selectors match pod labels, the container matches the backend spec, requests equal limits, the Namespace comes first, ports bind only to localhost, and so on.
 
@@ -209,7 +209,50 @@ def scrape_pool_prefix(cfg: Config) -> str:
 - When the Prometheus operator turns our PodMonitor into Prometheus config, it names the scrape job `podMonitor/<namespace>/<PodMonitor name>/<endpoint index>`, e.g. `podMonitor/llm/llm-server/0`.
 - This returns the prefix up to the index. `cluster.scrape_targets` uses it to pick our model-server targets out of all Prometheus targets, so `pas cluster up` can wait until every ready pod is actually being scraped. It lives here, next to the PodMonitor, so the name is derived from the same `APP` and namespace.
 
-### Lines 101–115: `llm_manifests` setup, labels and resources
+### Line 101: `EMULATED_DELAY_CONTAINER`
+
+```python
+EMULATED_DELAY_CONTAINER = "emulated-startup-delay"
+```
+
+- The name of the optional init container defined next (Stage 3). It is a module constant so the generated manifest and the code that looks for the container agree on the spelling: `tests/test_stage3.py` imports it to check that a non-zero delay adds exactly this init container. In `kubectl get pods` the pod shows `Init:0/1` while it runs, and `kubectl logs <pod> -c emulated-startup-delay` would address it by this name.
+
+### Lines 104–123: `_init_containers`: the emulated startup delay
+
+```python
+def _init_containers(cfg: Config, image: str, resources: dict) -> list[dict]:
+    """Optional init container that emulates a slow (GPU-like) startup. Empty when the delay is 0.
+
+    Kubernetes runs init containers to completion, in order, before starting
+    the main container, and the pod already holds its reserved resources
+    meanwhile. A container that just sleeps N seconds is therefore a faithful
+    stand-in for "a replica that costs money but can't serve yet", which is
+    what a GPU replica is while loading ~50 s+ of weights. It reuses the
+    server image (already on the node) with `sh -c sleep`.
+    """
+    delay = cfg.cluster.emulated_startup_delay_s
+    if delay <= 0:
+        return []
+    return [{
+        "name": EMULATED_DELAY_CONTAINER,
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": ["sh", "-c", f"sleep {delay:g}"],   # override the image's entrypoint (llama-server)
+        "resources": {"requests": resources, "limits": resources},
+    }]
+```
+
+- `_init_containers(cfg, image, resources)` (Stage 3) returns the list for the pod's `initContainers` field: either empty, or one container that only sleeps. The leading underscore marks it as a helper of `llm_manifests`.
+- Why emulate at all: on GPUs a new replica takes ~50 s or more before it can serve (mostly loading weights), and the GPU is reserved, and paid for, the whole time. On this laptop a replica is ready in ~2 s, so an autoscaler that adds replicas "too late" would hardly ever be punished here, and that lateness is one of the effects this project studies (NOTES.md, Plan adjustments, item 3; `cluster.emulated_startup_delay_s` in `configs/base.yaml`).
+- The docstring explains why an *init container* is the right tool. An **init container** is a container in a pod that Kubernetes runs to completion *before* any of the normal containers start; if there are several, they run one after another. During that time the pod is already scheduled, so the CPUs it requested are already reserved for it on the node. A sleeping init container therefore reproduces both costs of a slow GPU start: the time until the replica can serve, and the resources held during that time.
+- `delay = cfg.cluster.emulated_startup_delay_s` and `if delay <= 0: return []`: with the default 0, the list is empty, so the pod spec is effectively the same as before Stage 3 (an empty `initContainers` list means "none").
+- `"name": EMULATED_DELAY_CONTAINER`: the shared name from above.
+- `"image": image` with `"imagePullPolicy": "IfNotPresent"`: the docstring's last point. The init container reuses the llama.cpp server image, which `pas cluster up` already loaded into the node, so it adds no download. Any image with a `sh` would do, but another image would first have to be loaded into the node.
+- `"command": ["sh", "-c", f"sleep {delay:g}"]`: in Kubernetes, `command` *replaces* the image's entrypoint (here `llama-server`), while `args` only adds to it, as the comment says. `sh -c "sleep 45"` runs the shell's `sleep`. `:g` formats `45.0` as `45` and keeps `0.5` as `0.5`. (Whole seconds are the safe choice: GNU and BusyBox `sleep` accept fractions, but a minimal POSIX `sleep` need not.)
+- `"resources": {"requests": resources, "limits": resources}`: the same CPU and memory as the server container. This matters for a Kubernetes rule: a pod's effective request is the *larger* of (the biggest init container's request) and (the sum of the normal containers' requests). With equal values the pod reserves exactly one replica's worth, and requests == limits on every container keeps the pod in the Guaranteed QoS class (see the next chunk).
+- Results measured with a non-zero delay are emulated, not laptop truth: the startup profiler puts `emulated_<N>s` into its condition name, and `environment.json` records the value.
+
+### Lines 126–140: `llm_manifests` setup, labels and resources
 
 ```python
 def llm_manifests(cfg: Config) -> list[dict]:
@@ -242,7 +285,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
   - `f"{cfg.hardware.cpus_per_replica:g}"`: `cpus_per_replica` is a float; the `:g` format drops a useless `.0` (4.0 → `"4"`, 0.5 → `"0.5"`), which Kubernetes accepts as a CPU quantity.
   - `"memory": cfg.hardware.memory_per_replica`: a Kubernetes quantity string like `1Gi` (gibibytes). Going over the memory limit gets the container killed (OOMKilled).
 
-### Lines 116–125: the Deployment, top half
+### Lines 141–150: the Deployment, top half
 
 ```python
     deployment = {
@@ -262,7 +305,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `"selector": {"matchLabels": {"app": APP}}`: which pods this Deployment owns. It must match the pod template's labels (Kubernetes rejects the Deployment otherwise). It is kept to just `app`. A Deployment's selector cannot be changed after creation, so a minimal selector is also safer: had it included `model`, a later `kubectl apply` with a different model would be rejected.
 - `"template"`: the blueprint every pod is stamped from. `template.metadata.labels` are the labels each pod gets; they contain `app: llm-server`, so the selector, the Service and the PodMonitor all match them (checked by `test_selectors_match_pod_labels`).
 
-### Lines 126–141: the pod spec and the container
+### Lines 151–167: the pod spec and the container
 
 ```python
                     # On scale-down: run the preStop hook (if any), then
@@ -270,6 +313,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
                     # since termination began. See _scale_down_behavior. FLAG
                     # for months 5+: migrate/replay hook in here.
                     "terminationGracePeriodSeconds": grace_s,
+                    "initContainers": _init_containers(cfg, spec.image, resources),
                     "containers": [{
                         "name": "server",
                         "image": spec.image,
@@ -284,6 +328,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 ```
 
 - The comment and `"terminationGracePeriodSeconds": grace_s`: 30 for abort, 600 for drain (see the "Lines 86–93" chunk above for the full preStop → SIGTERM → SIGKILL sequence). The "FLAG for months 5+" marks where migrate/replay hooks would go.
+- `"initContainers": _init_containers(cfg, spec.image, resources)` (Stage 3): the emulated-startup sleep from `_init_containers` above, or an empty list when `cluster.emulated_startup_delay_s` is 0. It gets the same image and the same `resources` dict as the server container below.
 - `"containers": [...]`: a pod can hold several containers; ours has one.
 - `"name": "server"`: the container name. The dashboard's CPU and memory queries filter on `container="server"`.
 - `"image": spec.image`: the pinned image tag from config (e.g. `ghcr.io/ggml-org/llama.cpp:server-b11382`). A fixed tag, never `latest`, so every run uses the same server build.
@@ -291,9 +336,9 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `"args": spec.args`: the llama-server command-line flags (model path, port, threads, slots, context size, `--metrics`). In Kubernetes, `args` are appended to the image's own entrypoint.
 - `"env": [...]`: Kubernetes wants environment variables as a list of `{name, value}` objects, so the list comprehension converts the spec's `dict`. llama.cpp sets none, so this renders as `env: []`.
 - `"ports": [{"name": "http", "containerPort": spec.port}]`: declares port 8080 and gives it a **name**. Later fields refer to `"http"` instead of the number, so the number lives in one place.
-- `"resources": {"requests": resources, "limits": resources}`: requests = limits, so Guaranteed QoS (the comment at lines 106–111).
+- `"resources": {"requests": resources, "limits": resources}`: requests = limits, so Guaranteed QoS (the comment at lines 131–136).
 
-### Lines 142–156: readiness probe, model volume, optional hook
+### Lines 168–182: readiness probe, model volume, optional hook
 
 ```python
                         # Readiness gates traffic: the Service only sends
@@ -321,7 +366,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `**({"lifecycle": lifecycle} if lifecycle else {})`: dict unpacking. If there is a lifecycle block (drain), add the key `lifecycle`; if not (abort), add nothing. This keeps the abort pod identical to a default Kubernetes pod instead of carrying `lifecycle: null`.
 - `"volumes"`: the pod-level definition of the `models` volume. A **hostPath** volume exposes a directory of the *node's* filesystem. Here that is `/models` inside the kind node, which is itself the laptop's `data/models` through `extraMounts`. So the chain is laptop folder → node `/models` → container `/models`. `"type": "Directory"` means "this must already exist as a directory", so a missing mount fails the pod at start, clearly, instead of silently creating an empty folder. (hostPath only works because there is one node; on a real multi-node cluster each node would need the files.)
 
-### Lines 157–172: closing the Deployment; the Service
+### Lines 183–198: closing the Deployment; the Service
 
 ```python
                 },
@@ -348,7 +393,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `"selector": {"app": APP}`: a Service selector is a plain label map (no `matchLabels` wrapper, unlike a Deployment). It picks the pods to send traffic to.
 - `"ports"`: `port` is the port of the Service itself inside the cluster (8080), `targetPort: "http"` is the pod's *named* port, and `nodePort` is the fixed node port 30080. Spreading is per *connection*, and kube-proxy picks a pod at random. NOTES.md saw a 3/3/6 split of 12 requests over 3 pods, which is a load-imbalance effect worth remembering.
 
-### Lines 173–187: the PodMonitor, the Namespace, and apply order
+### Lines 199–213: the PodMonitor, the Namespace, and apply order
 
 ```python
     pod_monitor = {
@@ -380,7 +425,8 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - **One `ContainerSpec`, two runtimes.** `pas serve` (docker) and the Deployment use the same image, args, port and paths, so laptop measurements and cluster measurements describe the same server. `test_container_matches_backend_spec` enforces it.
 - **Backend-neutral.** Nothing here mentions llama.cpp. The drain script comes from `backend.drain_script()`, built from canonical metric names, so swapping in vLLM means writing a backend module, not editing manifests.
 - **Labels are the wiring.** Deployment → pods, Service → pods and PodMonitor → pods are all label matches; a mismatch fails silently. `APP` is the one spelling, and the tests check every selector against the pod labels.
-- **Guaranteed QoS as a capacity model.** requests = limits turns "CPUs per replica" into a hard limit on how many replicas fit, standing in for GPUs. The limit is CPU time (CFS quota), not core pinning, so P-core/E-core placement is still noise (NOTES.md; Stage 3 may pin CPUs).
+- **Guaranteed QoS as a capacity model.** requests = limits turns "CPUs per replica" into a hard limit on how many replicas fit, standing in for GPUs. The limit is CPU time (CFS quota), not core pinning, so P-core/E-core placement is still noise (NOTES.md). Stage 3 added `hardware.cpuset` only for the local `pas serve` container; on WSL2 even that cannot reliably pick P-cores, because Linux does not see the CPU topology.
+- **Emulated startup is explicit and off by default.** The init-container sleep makes the laptop behave like slow-starting GPU replicas for scale-up studies. It is a config value (`cluster.emulated_startup_delay_s`), so it is saved with every result, and runs that use it are labelled as emulated.
 - **Drain vs abort is a measured result, not an assumption.** NOTES.md 2026-10-05: abort cut off 4/6 requests after a ~30 s freeze (on SIGTERM llama.cpp stops generating but does not exit or close connections until the SIGKILL); drain completed 6/6, with the removed pods pinned about 13 s each. Every baseline must say which policy it used, because they cost different amounts of replica time.
 - **Pitfalls.** Port mappings and mounts are fixed when the kind cluster is created (`cluster_drift` guards this). The PodMonitor CRD must exist before apply. hostPath volumes only work on a single node. The readiness timestamp has about 1 s resolution.
 
