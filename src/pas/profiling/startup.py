@@ -4,13 +4,20 @@ One run = scale the Deployment from 1 to 2 replicas, follow the new pod until
 it has answered two requests, then scale back to 1. Repeated `runs` times,
 because single startup measurements varied 3x on this laptop (NOTES.md).
 
-Two clocks are combined. Both are the same machine's wall clock, so they can be compared:
+Two sources are combined. Both use the machine's wall clock, so they can be compared:
   1. Kubernetes watch events (pod created, scheduled, init done, running,
      Ready), timestamped by us the moment each event arrives. Kubernetes' own
      timestamps have only 1 s resolution, too coarse for 2 s startups.
   2. The server's log lines, timestamped by the container runtime in
      nanoseconds. The backend says which lines end which phase
      (`startup_log_markers`).
+
+The wall clock can JUMP. WSL re-syncs its clock with Windows now and then,
+which once moved it back by ~0.8 s in the middle of a run and produced an
+impossible 0.88 s startup (NOTES.md, Stage 3). So every timestamp we take is
+paired with the monotonic clock, which never jumps. If (wall - monotonic)
+changes during a run, the wall clock jumped: the run is marked invalid and
+left out of the statistics.
 
 Phases, in order (each is the time from the previous boundary):
   api               scale command -> pod object exists
@@ -56,6 +63,13 @@ from pas.stats import fmt_summary, summarize
 from pas.util import PasError
 
 PROBE_PROMPT_TOKENS = 16
+MAX_CLOCK_JUMP_S = 0.02   # wall-vs-monotonic drift above this within a run = the wall clock jumped
+
+
+def stamp() -> tuple[float, float]:
+    """(wall-clock time, wall - monotonic offset). The offset only changes if the wall clock jumps."""
+    wall = time.time()
+    return wall, wall - time.monotonic()
 
 
 class PodWatcher:
@@ -67,7 +81,7 @@ class PodWatcher:
     """
 
     def __init__(self, cfg: Config):
-        self.events: queue.Queue[tuple[float, dict]] = queue.Queue()
+        self.events: queue.Queue[tuple[float, float, dict]] = queue.Queue()   # (wall time, clock offset, pod)
         self.proc = subprocess.Popen(
             kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}",
                     "--watch", "--output-watch-events", "-o", "json"),
@@ -82,7 +96,7 @@ class PodWatcher:
                 obj, end = decoder.raw_decode(buf.lstrip())
             except json.JSONDecodeError:
                 continue   # object not complete yet: keep reading lines
-            self.events.put((time.time(), obj["object"]))
+            self.events.put((*stamp(), obj["object"]))
             buf = buf.lstrip()[end:]
 
     def drain(self) -> None:
@@ -119,9 +133,11 @@ def _conditions(pod: dict) -> dict[str, str]:
     return {c["type"]: c["status"] for c in pod["status"].get("conditions", [])}
 
 
-def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str], timeout_s: float) -> tuple[str, dict]:
-    """Wait for the pod created by the scale-up and record when each milestone was first seen."""
+def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str],
+                    timeout_s: float) -> tuple[str, dict, list[float]]:
+    """Wait for the pod created by the scale-up; return (name, milestone times, clock offsets seen)."""
     t: dict[str, float] = {}
+    offsets: list[float] = []
     name = None
     deadline = time.monotonic() + timeout_s
     while "ready" not in t:
@@ -129,13 +145,14 @@ def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str], timeou
         if remaining <= 0:
             raise PasError(f"new replica not Ready within {timeout_s:g}s (seen so far: {sorted(t)})")
         try:
-            seen_at, pod = watcher.events.get(timeout=remaining)
+            seen_at, offset, pod = watcher.events.get(timeout=remaining)
         except queue.Empty:
             continue
         pod_name = pod["metadata"]["name"]
         if pod_name in existing or (name and pod_name != name):
             continue
         name = pod_name
+        offsets.append(offset)
         t.setdefault("created", seen_at)
         cond = _conditions(pod)
         if cond.get("PodScheduled") == "True":
@@ -148,7 +165,7 @@ def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str], timeou
             t.setdefault("running", seen_at)
         if cond.get("Ready") == "True":
             t["ready"] = seen_at
-    return name, t
+    return name, t, offsets
 
 
 def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[str, float]:
@@ -170,11 +187,11 @@ def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[st
     return found
 
 
-async def _probe(url: str, cfg: Config, prompt: str) -> tuple[float, dict]:
-    """Send one request; return (send wall time, result dict)."""
+async def _probe(url: str, cfg: Config, prompt: str) -> tuple[tuple[float, float], dict]:
+    """Send one request; return (stamp() at sending, result dict)."""
     backend = get_backend(cfg)
     async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)) as client:
-        sent = time.time()
+        sent = stamp()
         res = await stream_completion(client, url, backend, prompt, cfg.profiling.startup.probe_output_tokens)
     if not res.ok:
         raise PasError(f"probe request to new replica failed: {res.error}")
@@ -225,9 +242,10 @@ def profile_startup(cfg: Config) -> RunDir:
                 drop_page_cache(cfg)
             time.sleep(1)          # let the watch report the settled state, then discard it
             watcher.drain()
-            t = {"scale": time.time()}
+            t_scale, offset0 = stamp()
+            t = {"scale": t_scale}
             scale(cfg, 2)
-            pod, seen = _follow_new_pod(cfg, watcher, existing, timeout)
+            pod, seen, offsets = _follow_new_pod(cfg, watcher, existing, timeout)
             t.update(seen)
             forward = PortForward(cfg, pod, cfg.backend.port)
             try:
@@ -240,30 +258,40 @@ def profile_startup(cfg: Config) -> RunDir:
             # Ready and sending (port-forward setup) is measurement overhead, not the
             # server's, so it is excluded here and reported as probe_gap_s.
             phases = _phases(t, logs, markers, t["ready"] + first["ttft_s"])
-            run_record = {"run": i, "pod": pod, "condition": condition, "phases_s": phases,
+            all_offsets = [offset0, *offsets, sent1[1], sent2[1], stamp()[1]]
+            clock_jump = max(all_offsets) - min(all_offsets)
+            valid = clock_jump <= MAX_CLOCK_JUMP_S
+            run_record = {"run": i, "pod": pod, "condition": condition, "valid": valid,
+                          "clock_jump_s": clock_jump, "phases_s": phases,
                           "events": t, "log_times": logs,
-                          "probe_gap_s": sent1 - t["ready"],   # our own delay between Ready and sending
+                          "probe_gap_s": sent1[0] - t["ready"],   # our own delay between Ready and sending
                           "first_request": first, "second_request": second}
             out.append_jsonl("runs.jsonl", run_record)
             print(f"  run {i + 1}/{sp.runs}: ready {phases['total_to_ready']:.2f}s, "
                   f"first token {phases['total_to_first_token']:.2f}s "
-                  f"(first-request TTFT {first['ttft_s'] * 1000:.0f} ms, second {second['ttft_s'] * 1000:.0f} ms)")
+                  f"(first-request TTFT {first['ttft_s'] * 1000:.0f} ms, second {second['ttft_s'] * 1000:.0f} ms)"
+                  + ("" if valid else f"  INVALID: wall clock jumped {clock_jump:.3f}s"))
     finally:
         watcher.close()
         scale(cfg, cfg.cluster.initial_replicas)
 
-    runs = [json.loads(line) for line in (out.path / "runs.jsonl").read_text().splitlines()]
+    all_runs = [json.loads(line) for line in (out.path / "runs.jsonl").read_text().splitlines()]
+    runs = [r for r in all_runs if r["valid"]]
+    if not runs:
+        raise PasError("every run was invalid (wall clock jumped); see runs.jsonl")
     names = list(runs[0]["phases_s"])
     summary = {
         "condition": condition,
         "runs": len(runs),
+        "invalid_runs": len(all_runs) - len(runs),   # excluded: the wall clock jumped during them
         "phases_s": {n: summarize(r["phases_s"][n] for r in runs) for n in names},
         "first_request_ttft_s": summarize(r["first_request"]["ttft_s"] for r in runs),
         "second_request_ttft_s": summarize(r["second_request"]["ttft_s"] for r in runs),
         "probe_gap_s": summarize(r["probe_gap_s"] for r in runs),
     }
     out.write_json("summary.json", summary)
-    print(f"\n{'phase':24s} median and spread over {len(runs)} runs")
+    print(f"\n{'phase':24s} median and spread over {len(runs)} valid runs"
+          + (f" ({summary['invalid_runs']} invalid, excluded)" if summary["invalid_runs"] else ""))
     for n in names:
         print(f"  {n:22s} {fmt_summary(summary['phases_s'][n])}")
     print(f"  {'first-request TTFT':22s} {fmt_summary(summary['first_request_ttft_s'], 1000, 'ms')}")

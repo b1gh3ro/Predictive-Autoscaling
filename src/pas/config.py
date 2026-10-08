@@ -134,9 +134,10 @@ class StartupProfilingCfg(_Strict):
 class CapacityProfilingCfg(_Strict):
     mixes: list[tuple[int, int]] = Field(min_length=1)   # (input tokens, output tokens)
     concurrency: list[int] = Field(min_length=1)
-    step_duration_s: float = Field(gt=0)
     rate_fractions: list[float] = Field(min_length=1)
-    rate_step_duration_s: float = Field(gt=0)
+    min_requests_per_step: int = Field(ge=1)
+    min_step_s: float = Field(gt=0)
+    max_step_s: float = Field(gt=0)
     settle_s: float = Field(ge=0)
 
 

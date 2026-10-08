@@ -154,3 +154,32 @@ def test_prompt_factory_reaches_exact_length():
         assert pf._count(None, pf.make(n)) == n
     prompts = pf.make_many(20, 5)
     assert len(set(prompts)) == 5    # distinct: no shared prefixes for a prefix cache to exploit
+
+
+def test_closed_loop_runs_until_min_requests(monkeypatch):
+    """With fast fake requests, the step must keep going until min_requests were started, even past min_s."""
+    import asyncio
+
+    from pas import loadgen
+    from pas.client import RequestResult
+
+    async def fake(url, backend, prompt, max_tokens):
+        await asyncio.sleep(0.01)
+        return RequestResult(ok=True, ttft_s=0.001, tpot_s=0.001, e2e_s=0.01, prompt_tokens=1, completion_tokens=2)
+
+    monkeypatch.setattr(loadgen, "complete_on_new_connection", fake)
+    recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=2, min_s=0.0, max_s=5.0, min_requests=25))
+    assert 25 <= len(recs) <= 26          # stops right after reaching the count (2 clients may overshoot by 1)
+    recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=1, min_s=0.0, max_s=0.05, min_requests=10**6))
+    assert len(recs) < 10                 # ...but never runs past max_s
+
+
+def test_git_dirty_ignores_profiles(monkeypatch):
+    from pas import results
+
+    cfg = load_config()
+    monkeypatch.setattr(results, "_git", lambda *a: "?? profiles/laptop-cpu/x.yaml" if a[0] == "status" else "abc")
+    monkeypatch.setattr(results, "power_source", lambda: "ac")
+    assert results.environment_snapshot(cfg)["git_dirty"] is False
+    monkeypatch.setattr(results, "_git", lambda *a: " M src/pas/cli.py" if a[0] == "status" else "abc")
+    assert results.environment_snapshot(cfg)["git_dirty"] is True

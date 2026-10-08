@@ -98,12 +98,16 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
   capacity:
     # (input tokens, output tokens) request shapes to profile.
     mixes: [[128, 128], [512, 128], [1024, 64], [128, 512]]
-    concurrency: [1, 2, 3, 4, 6, 8]   # closed loop: N clients, each sending back to back
-    step_duration_s: 30
+    concurrency: [1, 2, 4, 8]   # closed loop: N clients, each sending back to back
     # Open loop: Poisson arrivals at these fractions of the best closed-loop
     # request rate, to find where p95 TTFT/TPOT cross the SLO.
-    rate_fractions: [0.25, 0.5, 0.75, 0.9, 1.0, 1.2]
-    rate_step_duration_s: 45
+    rate_fractions: [0.5, 0.75, 0.9, 1.0, 1.2]
+    # Each step lasts long enough to collect min_requests_per_step requests
+    # (a p95 of 4 requests means nothing), but at least min_step_s and at most
+    # max_step_s. Steps cut off by max_step_s are flagged as low-count.
+    min_requests_per_step: 30
+    min_step_s: 20
+    max_step_s: 240
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
 
 autoscaler:                     # (Stage 5-6)

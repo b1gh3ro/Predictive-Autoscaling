@@ -111,7 +111,9 @@ def environment_snapshot(cfg: Config) -> dict:
         "time_utc": datetime.now(UTC).isoformat(),
         "git_commit": _git("rev-parse", "HEAD"),
         # Uncommitted changes mean the commit alone does not reproduce this run.
-        "git_dirty": bool(_git("status", "--porcelain")),
+        # profiles/ is measurement output, not code, so it doesn't count.
+        "git_dirty": any(not line[3:].startswith(f"{cfg.profiling.profiles_dir}/")
+                         for line in _git("status", "--porcelain").splitlines()),
         "power_source": power_source(),
         "hostname": platform.node(),
         "kernel": platform.release(),

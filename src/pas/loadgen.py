@@ -35,18 +35,27 @@ def record(res: RequestResult, sent_at: float, **tags) -> dict:
 
 
 async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
-                      concurrency: int, duration_s: float, **tags) -> list[dict]:
-    """`concurrency` clients send back-to-back requests until `duration_s` has passed.
+                      concurrency: int, min_s: float, max_s: float, min_requests: int, **tags) -> list[dict]:
+    """`concurrency` clients send back-to-back requests.
 
-    Requests still running at the deadline are allowed to finish (and are
-    recorded), so the server never sees a request cut off.
+    Clients keep starting new requests while the step is younger than `min_s`
+    or fewer than `min_requests` have been started, but never after `max_s`.
+    Requests still running at the end are allowed to finish (and are recorded),
+    so the server never sees a request cut off.
     """
     prompt_iter = cycle(prompts)   # reuses prompts if the list runs out (fine with prompt caching off)
-    deadline = time.monotonic() + duration_s
+    t0 = time.monotonic()
+    started = 0
     records: list[dict] = []
 
+    def keep_going() -> bool:
+        elapsed = time.monotonic() - t0
+        return elapsed < max_s and (elapsed < min_s or started < min_requests)
+
     async def client(i: int) -> None:
-        while time.monotonic() < deadline:
+        nonlocal started
+        while keep_going():
+            started += 1
             sent_at = time.time()
             res = await complete_on_new_connection(url, backend, next(prompt_iter), max_tokens)
             records.append(record(res, sent_at, client=i, **tags))

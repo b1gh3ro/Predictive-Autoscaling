@@ -1,6 +1,6 @@
-"""Run every Stage 3 measurement in sequence: startup (warm and cold page cache), then capacity.
+"""Run every Stage 3 measurement in sequence: replica startup, then single-replica capacity.
 
-Takes about an hour. Keep the laptop plugged in and otherwise idle: anything
+Takes about 1.5 hours. Keep the laptop plugged in and otherwise idle: anything
 else using the CPU becomes part of the numbers. Each step writes its own
 results folder and updates profiles/<hardware>/<model>.yaml.
 
@@ -13,10 +13,11 @@ from pas.profiling.capacity import profile_capacity
 from pas.profiling.startup import profile_startup
 
 steps = [
-    ("startup, model file cached in RAM", lambda: profile_startup(load_config(sets=[
-        "experiment.name=stage3"]))),
-    ("startup, model file read from disk", lambda: profile_startup(load_config(sets=[
-        "experiment.name=stage3", "profiling.startup.drop_page_cache=true"]))),
+    # 20 runs: some get excluded when the WSL wall clock jumps (NOTES.md, Stage 3).
+    # No "cold page cache" step here: on WSL, Windows caches the virtual disk,
+    # so dropping Linux's cache does not produce a real disk read (NOTES.md).
+    ("replica startup", lambda: profile_startup(load_config(sets=[
+        "experiment.name=stage3", "profiling.startup.runs=20"]))),
     ("capacity of one replica, via the Service", lambda: profile_capacity(load_config(sets=[
         "experiment.name=stage3"]), "cluster")),
 ]

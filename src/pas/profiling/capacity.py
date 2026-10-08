@@ -36,11 +36,13 @@ from pas.util import PasError
 PROMPTS_PER_MIX = 120   # distinct prompts prepared per mix (reused in a cycle if a step needs more)
 
 
-def _compact(step: dict) -> dict:
+def _compact(step: dict, min_requests: int) -> dict:
     """The handful of numbers worth keeping in the profile file for one step."""
     if not step.get("ok"):
         return {"ok": 0, "errors": step.get("requests", 0)}
     return {
+        # Fewer requests than asked for (the step hit max_step_s): its p95 is weak evidence.
+        "low_count": step["ok"] < min_requests,
         "req_per_s": round(step["req_per_s"], 3),
         "output_tok_per_s": round(step["output_tok_per_s"], 1),
         "ttft_p50_s": round(step["ttft_s"]["p50"], 4), "ttft_p95_s": round(step["ttft_s"]["p95"], 4),
@@ -59,7 +61,7 @@ def _meets_slo(cfg: Config, step: dict) -> bool:
 def _line(label: str, step: dict) -> str:
     if not step.get("ok"):
         return f"  {label:22s} all {step.get('requests', 0)} requests failed"
-    return (f"  {label:22s} {step['req_per_s']:6.2f} req/s {step['output_tok_per_s']:7.1f} tok/s | "
+    return (f"  {label:22s} n={step['ok']:3d} {step['req_per_s']:6.2f} req/s {step['output_tok_per_s']:7.1f} tok/s | "
             f"TTFT p50 {step['ttft_s']['p50'] * 1000:6.0f} p95 {step['ttft_s']['p95'] * 1000:6.0f} ms | "
             f"TPOT p50 {step['tpot_s']['p50'] * 1000:5.1f} p95 {step['tpot_s']['p95'] * 1000:5.1f} ms"
             + (f" | {step['errors']} errors" if step["errors"] else ""))
@@ -99,11 +101,11 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 
     def reference(label: str) -> dict:
         mix = tuple(cp.mixes[0])
-        step = run_step("reference", mix, closed_loop(url, backend, prompts[mix], mix[1], 1, cp.step_duration_s),
-                        when=label)
+        step = run_step("reference", mix, closed_loop(url, backend, prompts[mix], mix[1], 1, *limits), when=label)
         print(_line(f"reference ({label})", step))
         return step
 
+    limits = (cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)   # closed-loop step length rules
     ref_start = reference("start")
     results = {}
     for i, o in cp.mixes:
@@ -111,22 +113,24 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         print(f"\nmix: {i} input tokens, {o} output tokens")
         closed = []
         for c in cp.concurrency:
-            step = run_step("closed", mix, closed_loop(url, backend, prompts[mix], o, c, cp.step_duration_s),
-                            concurrency=c)
+            step = run_step("closed", mix, closed_loop(url, backend, prompts[mix], o, c, *limits), concurrency=c)
             print(_line(f"closed, concurrency {c}", step))
-            closed.append({"concurrency": c, **_compact(step)})
+            closed.append({"concurrency": c, **_compact(step, cp.min_requests_per_step)})
         best = max((s.get("req_per_s", 0) for s in closed), default=0)
         if best <= 0:
             raise PasError(f"mix {mix}: no request succeeded in the closed-loop sweep")
         opened, max_ok_rate = [], 0.0
         for f in cp.rate_fractions:
             rate = best * f
-            arrivals = poisson_arrivals(rate, cp.rate_step_duration_s, seed=cfg.experiment.seed)
+            # Long enough for ~min_requests arrivals at this rate, within [min_step_s, max_step_s].
+            duration = min(max(cp.min_requests_per_step / rate, cp.min_step_s), cp.max_step_s)
+            arrivals = poisson_arrivals(rate, duration, seed=cfg.experiment.seed)
             step = run_step("open", mix, open_loop(url, backend, prompts[mix], o, arrivals),
                             rate_per_s=rate, fraction_of_best=f)
             ok = _meets_slo(cfg, step)
             print(_line(f"open, {rate:.2f} req/s ({f:.0%})", step) + ("" if ok else "  <- misses SLO"))
-            opened.append({"rate_per_s": round(rate, 3), "fraction_of_best": f, "meets_slo": ok, **_compact(step)})
+            opened.append({"rate_per_s": round(rate, 3), "fraction_of_best": f, "meets_slo": ok,
+                           **_compact(step, cp.min_requests_per_step)})
             # Usable capacity = highest rate such that it and every lower rate met the SLO.
             if ok and all(s["meets_slo"] for s in opened):
                 max_ok_rate = rate
