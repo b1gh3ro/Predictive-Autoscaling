@@ -132,9 +132,9 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         opened, max_ok_rate = [], 0.0
         for f in cp.rate_fractions:
             rate = best * f
-            # Long enough for ~min_requests arrivals at this rate, within [min_step_s, max_step_s].
-            duration = min(max(cp.min_requests_per_step / rate, cp.min_step_s), cp.max_step_s)
-            arrivals = poisson_arrivals(rate, duration, seed=cfg.experiment.seed)
+            # At least min_requests_per_step arrivals and min_step_s seconds, at most max_step_s.
+            arrivals = poisson_arrivals(rate, cfg.experiment.seed, min_s=cp.min_step_s, max_s=cp.max_step_s,
+                                        min_count=cp.min_requests_per_step)
             step = run_step("open", mix, open_loop(url, backend, prompts[mix], o, arrivals),
                             rate_per_s=rate, fraction_of_best=f)
             ok = _meets_slo(cfg, step)

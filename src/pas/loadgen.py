@@ -76,13 +76,23 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
     return records
 
 
-def poisson_arrivals(rate_per_s: float, duration_s: float, seed: int) -> list[float]:
-    """Send times (seconds from start) of a Poisson process: gaps are exponentially distributed with mean 1/rate."""
+def poisson_arrivals(rate_per_s: float, seed: int, *, min_s: float, max_s: float,
+                     min_count: int = 0) -> list[float]:
+    """Send times (seconds from start) of a Poisson process: gaps are exponentially distributed with mean 1/rate.
+
+    Arrivals continue until the schedule is at least `min_s` long AND has at
+    least `min_count` arrivals, but never past `max_s` (the same stopping rule
+    as closed_loop). For a fixed duration, pass min_s = max_s.
+
+    The same seed gives the same sequence of gaps at every rate, only scaled
+    in time ("common random numbers"): steps at different rates then differ
+    only in rate, not in luck, which makes them directly comparable.
+    """
     rng = random.Random(seed)
     t, out = 0.0, []
     while True:
         t += rng.expovariate(rate_per_s)
-        if t >= duration_s:
+        if t >= max_s or (t >= min_s and len(out) >= min_count):
             return out
         out.append(t)
 

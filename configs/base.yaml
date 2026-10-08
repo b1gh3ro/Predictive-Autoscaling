@@ -107,7 +107,7 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     # max_step_s. Steps cut off by max_step_s are flagged as low-count.
     min_requests_per_step: 30
     min_step_s: 20
-    max_step_s: 240
+    max_step_s: 360              # 30 requests at 0.1 req/s (the slowest shapes at half load) need ~300 s
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
 
 autoscaler:                     # (Stage 5-6)

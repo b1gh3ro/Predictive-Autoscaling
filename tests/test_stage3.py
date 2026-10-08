@@ -28,8 +28,8 @@ def test_summarize_ignores_none_and_handles_empty():
 
 
 def test_poisson_arrivals_rate_and_reproducibility():
-    a = poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)
-    assert a == poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)   # same seed, same schedule
+    a = poisson_arrivals(10, seed=1, min_s=200, max_s=200)
+    assert a == poisson_arrivals(10, seed=1, min_s=200, max_s=200)   # same seed, same schedule
     assert all(0 < x < 200 for x in a) and a == sorted(a)
     assert 1800 < len(a) < 2200                                            # ~ rate * duration
     gaps = [b - a_ for a_, b in zip(a, a[1:], strict=False)]
@@ -235,3 +235,16 @@ def test_capacity_line_prints_without_tpot():
     step = {"ok": 2, "errors": 0, "req_per_s": 1.0, "output_tok_per_s": 1.0, "generator_lagging": False,
             "ttft_s": {"p50": 0.1, "p95": 0.2}, "tpot_s": {"n": 0}}
     assert "nan" in _line("x", step)
+
+
+def test_poisson_arrivals_reach_min_count_within_max():
+    # The bug this guards against: sizing a step by duration gave 23 arrivals when 30 were wanted.
+    for rate in (0.1, 0.5, 2.0):
+        a = poisson_arrivals(rate, seed=0, min_s=20, max_s=10_000, min_count=30)
+        assert len(a) == 30 or (len(a) > 30 and a[-1] < 20)   # exactly 30, unless 20 s holds more
+    capped = poisson_arrivals(0.05, seed=0, min_s=1, max_s=50, min_count=30)
+    assert len(capped) < 30 and all(x < 50 for x in capped)      # never past max_s, even if short of min_count
+    # Common random numbers: the same seed at double the rate is the same schedule, twice as fast.
+    slow = poisson_arrivals(1.0, seed=7, min_s=0, max_s=1e9, min_count=20)
+    fast = poisson_arrivals(2.0, seed=7, min_s=0, max_s=1e9, min_count=20)
+    assert fast == pytest.approx([x / 2 for x in slow])
