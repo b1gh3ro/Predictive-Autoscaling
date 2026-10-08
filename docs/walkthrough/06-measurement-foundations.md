@@ -713,28 +713,41 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
 - `await asyncio.gather(*(client(i) for i in range(concurrency)))`: create N client coroutines and run them concurrently; `gather` finishes when all of them have returned, i.e. when every client has stopped starting requests and its last request is done.
 - `return records`: one record per request, failed ones included (`ok: false`).
 
-### Lines 79–87: `poisson_arrivals`: a random but reproducible schedule
+### Lines 79–97: `poisson_arrivals`: a random but reproducible schedule
 
 ```python
-def poisson_arrivals(rate_per_s: float, duration_s: float, seed: int) -> list[float]:
-    """Send times (seconds from start) of a Poisson process: gaps are exponentially distributed with mean 1/rate."""
+def poisson_arrivals(rate_per_s: float, seed: int, *, min_s: float, max_s: float,
+                     min_count: int = 0) -> list[float]:
+    """Send times (seconds from start) of a Poisson process: gaps are exponentially distributed with mean 1/rate.
+
+    Arrivals continue until the schedule is at least `min_s` long AND has at
+    least `min_count` arrivals, but never past `max_s` (the same stopping rule
+    as closed_loop). For a fixed duration, pass min_s = max_s.
+
+    The same seed gives the same sequence of gaps at every rate, only scaled
+    in time ("common random numbers"): steps at different rates then differ
+    only in rate, not in luck, which makes them directly comparable.
+    """
     rng = random.Random(seed)
     t, out = 0.0, []
     while True:
         t += rng.expovariate(rate_per_s)
-        if t >= duration_s:
+        if t >= max_s or (t >= min_s and len(out) >= min_count):
             return out
         out.append(t)
 ```
 
-- Returns the send times, in seconds from the start, of a Poisson process with average `rate_per_s` over `duration_s`.
+- Returns the send times, in seconds from the start, of a Poisson process with average `rate_per_s`.
+- The keyword-only arguments (after `*`) set when the schedule ends, with the same rule as `closed_loop`: keep adding arrivals until the schedule is at least `min_s` long *and* has at least `min_count` arrivals, but never past `max_s`. For a plain fixed duration, pass `min_s = max_s`.
+- Why by count: steps used to be sized by duration (about `30 / rate` seconds). With a fixed seed, every step then got the same 23 arrivals instead of 30, which was found during the Stage 3 run. A tail percentile needs a minimum *number* of requests, so the count is what's guaranteed.
+- The docstring's "common random numbers": the same seed gives the same sequence of gaps at every rate, only scaled in time (half the rate = every gap twice as long). Steps at different rates then differ only in rate, not in luck, so comparing them is fairer. The test checks that doubling the rate exactly halves every arrival time.
 - *Poisson process*: arrivals that are independent of each other and happen at a constant average rate. Its defining property is that the gaps between arrivals follow an *exponential distribution* with mean `1/rate`: many short gaps, occasional long ones, and it is *memoryless* (how long since the last arrival tells you nothing about when the next comes). So arrivals come in random bursts, unlike a metronome, and bursts are what create queues.
 - `rng = random.Random(seed)`: seeded, so the same call gives the same schedule (the test checks this). Different load steps are then comparable run to run.
 - `t, out = 0.0, []`: current time and the list of arrival times.
 - `t += rng.expovariate(rate_per_s)`: draw the next gap. `expovariate(lambd)` takes the rate λ (not the mean) and returns an exponentially distributed number with mean `1/λ`: at 10 requests/s, gaps average 0.1 s.
-- `if t >= duration_s: return out`: stop at the first arrival past the end. Otherwise `out.append(t)`. The number of arrivals is itself random, about `rate * duration` (the test expects 1800 to 2200 for 10/s over 200 s).
+- `if t >= max_s or (t >= min_s and len(out) >= min_count): return out`: the stopping rule above, checked before each new arrival is added. Otherwise `out.append(t)`. With only a duration (`min_s = max_s`, no `min_count`), the number of arrivals is itself random, about `rate * duration` (the test expects 1800 to 2200 for 10/s over 200 s).
 
-### Lines 90–97: `open_loop`: signature and the lag check
+### Lines 100–107: `open_loop`: signature and the lag check
 
 ```python
 async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
@@ -751,7 +764,7 @@ async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], m
 - "regardless of how the server is doing": the next request is sent on time even if earlier ones are still running, so the number in flight is not bounded.
 - *Lag of the load generator*: the generator itself is a program on the same laptop. If it is slow (the event loop is busy parsing many streams, or the CPU is saturated by the model server), a request scheduled for t = 10.0 s may leave at 10.3 s. Then the server saw a smoother, lighter load than intended, and the measurement is wrong without the server being at fault. So each record carries `lag_s`, `step_summary` reports its distribution and sets `generator_lagging` when the p95 lag exceeds `MAX_LAG_S`, and `capacity.py` prints a warning on that step's line.
 
-### Lines 98–106: `open_loop`: one scheduled request
+### Lines 108–116: `open_loop`: one scheduled request
 
 ```python
     prompt_iter = cycle(prompts)
@@ -771,7 +784,7 @@ async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], m
 - `lag = sent[1] - t0 - offset`: `sent[1]` is the monotonic reading, the same clock as `t0`, so `sent[1] - t0` is how long after the step's start the request really left; minus its scheduled `offset`, that is how late it is. It is measured when this task actually began running, so it also includes any delay of the event loop in starting it.
 - `res = await complete_on_new_connection(...)`, then `records.append(record(res, sent, sched_offset_s=offset, lag_s=lag, **tags))`: the schedule and the lag are saved with the request.
 
-### Lines 108–113: `open_loop`: the scheduler
+### Lines 118–123: `open_loop`: the scheduler
 
 ```python
     tasks = []
@@ -789,7 +802,7 @@ async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], m
 - `await asyncio.gather(*tasks)`: after the last arrival, wait for all requests still running.
 - `return records`. The records are in completion order, not send order; `sched_offset_s` and `sent_at` give the order if needed.
 
-### Lines 116–125: `step_summary`: elapsed time of the step, and the lag
+### Lines 126–135: `step_summary`: elapsed time of the step, and the lag
 
 ```python
 def step_summary(records: list[dict]) -> dict:
@@ -813,7 +826,7 @@ def step_summary(records: list[dict]) -> dict:
 - *Throughput over elapsed time*: rates below divide by this elapsed time, not by summed request durations. That is what "requests per second" means for a server: how much work it completed per second of real time. It includes the start (clients ramping up) and the end (last requests finishing while other clients are idle), which slightly understates the steady-state rate; longer steps make that edge effect smaller.
 - `lag = summarize(r.get("lag_s") for r in records)`: the open-loop lag distribution. `r.get` returns `None` for closed-loop records, which have no lag, and `summarize` drops `None`, so closed-loop steps get `{"n": 0}` (the comment). It is stored in a variable because it is used twice below.
 
-### Lines 126–139: `step_summary`: throughput, latency distributions and the lag flag
+### Lines 136–149: `step_summary`: throughput, latency distributions and the lag flag
 
 ```python
     return {

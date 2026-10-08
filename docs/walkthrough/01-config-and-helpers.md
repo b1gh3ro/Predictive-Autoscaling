@@ -220,7 +220,7 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     # max_step_s. Steps cut off by max_step_s are flagged as low-count.
     min_requests_per_step: 30
     min_step_s: 20
-    max_step_s: 240
+    max_step_s: 360              # 30 requests at 0.1 req/s (the slowest shapes at half load) need ~300 s
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
 ```
 - `profiling:` groups the settings of the two Stage 3 measurement tools. A *profile* here means a measured description of one replica on one kind of hardware: how long it takes to start (startup profile) and how much load it can serve within the SLO (capacity profile). Autoscalers and the simulator in later stages read these numbers instead of guessing them.
@@ -234,7 +234,7 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
   - `concurrency: [1, 2, 4, 8]`: the *closed-loop* part. With concurrency N, N clients each send a request, wait for its answer and immediately send the next, so exactly N requests are in flight. This finds the best throughput (requests per second) of a replica. 8 is above the 4 slots (`parallel: 4`), to show what queueing does.
   - Lines 102–103 introduce the *open-loop* part. Real users do not wait for each other: requests arrive at random times whether or not the server keeps up. A *Poisson* arrival process (random, independent arrivals at a given average rate) models that. The open-loop test is needed because a closed loop can never overload the server (clients slow down with it), so it cannot show where latency blows up.
   - `rate_fractions` are those arrival rates, as fractions of the best closed-loop rate: 50 % up to 120 %. The point where p95 TTFT or TPOT crosses the `slo:` values above is the replica's usable capacity.
-  - Lines 105–107 explain how long each load step lasts. A p95 (the value 95 % of requests stay below) computed from 4 requests is meaningless, so each step runs until `min_requests_per_step: 30` requests are done, but never shorter than `min_step_s: 20` seconds and never longer than `max_step_s: 240` seconds. A step stopped by the 240 s cap is flagged as low-count in the results instead of being trusted silently.
+  - Lines 105–107 explain how long each load step lasts. A p95 (the value 95 % of requests stay below) computed from 4 requests is meaningless, so each step runs until `min_requests_per_step: 30` requests are done, but never shorter than `min_step_s: 20` seconds and never longer than `max_step_s: 360` seconds (the comment explains the number: 30 requests at 0.1 requests/s, the slowest shapes at half load, take about 300 s). A step stopped by the cap is flagged as low-count in the results instead of being trusted silently.
   - `settle_s: 3` is a pause with no load between steps, so requests still queued from one step cannot slow down the start of the next one.
 
 ### Lines 113–123: pluggable policies: autoscaler, victim selection, routing

@@ -814,9 +814,9 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         opened, max_ok_rate = [], 0.0
         for f in cp.rate_fractions:
             rate = best * f
-            # Long enough for ~min_requests arrivals at this rate, within [min_step_s, max_step_s].
-            duration = min(max(cp.min_requests_per_step / rate, cp.min_step_s), cp.max_step_s)
-            arrivals = poisson_arrivals(rate, duration, seed=cfg.experiment.seed)
+            # At least min_requests_per_step arrivals and min_step_s seconds, at most max_step_s.
+            arrivals = poisson_arrivals(rate, cfg.experiment.seed, min_s=cp.min_step_s, max_s=cp.max_step_s,
+                                        min_count=cp.min_requests_per_step)
             step = run_step("open", mix, open_loop(url, backend, prompts[mix], o, arrivals),
                             rate_per_s=rate, fraction_of_best=f)
             ok = _meets_slo(cfg, step)
@@ -829,8 +829,8 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 ```
 
 - `rate = best * f` for each fraction in `[0.5, 0.75, 0.9, 1.0, 1.2]`. Going beyond 1.0 on purpose shows the overload behaviour: above capacity the queue grows without bound, and TTFT explodes.
-- `duration = min(max(min_requests / rate, min_step_s), max_step_s)`: long enough to expect `min_requests_per_step` arrivals (30 requests at 0.5 req/s need 60 s), at least `min_step_s`, at most `max_step_s`. At very low rates the cap wins and the step gets fewer requests, which `low_count` then flags.
-- `poisson_arrivals(rate, duration, seed=...)`: the send times. The same seed for every step means the same random pattern, just stretched or squeezed by the rate, so steps differ only in rate, and the run is reproducible.
+- `poisson_arrivals(rate, seed, min_s=..., max_s=..., min_count=...)`: the send times. The schedule gets at least `min_requests_per_step` arrivals (and lasts at least `min_step_s`), but stops at `max_step_s`; at very low rates the cap wins and the step gets fewer requests, which `low_count` then flags. An earlier version sized the step by duration (`30 / rate` seconds); with a fixed seed that produced exactly 23 arrivals at every rate, so every open-loop step fell short of 30. Counting arrivals fixes that.
+- The same seed for every step means the same random pattern, just stretched or squeezed by the rate ("common random numbers"), so steps differ only in rate, not in luck, and the run is reproducible.
 - `open_loop(...)` sends one request at each arrival time, whether or not earlier ones finished.
 - `ok = _meets_slo(cfg, step)`; misses are marked in the printout. The compact entry records the rate, the fraction, and whether it met the SLO.
 - **Usable capacity**: `max_ok_rate` is raised to `rate` only if this step met the SLO **and every lower rate did too** (`all(...)` over all steps so far, which includes this one). So if 0.75 fails by noise and 0.9 passes, capacity stays at 0.5×best. This is deliberately conservative: an autoscaler that trusted an isolated lucky pass would under-provision.
@@ -1039,14 +1039,15 @@ def test_summarize_ignores_none_and_handles_empty():
 
 ```python
 def test_poisson_arrivals_rate_and_reproducibility():
-    a = poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)
-    assert a == poisson_arrivals(rate_per_s=10, duration_s=200, seed=1)   # same seed, same schedule
+    a = poisson_arrivals(10, seed=1, min_s=200, max_s=200)
+    assert a == poisson_arrivals(10, seed=1, min_s=200, max_s=200)   # same seed, same schedule
     assert all(0 < x < 200 for x in a) and a == sorted(a)
     assert 1800 < len(a) < 2200                                            # ~ rate * duration
     gaps = [b - a_ for a_, b in zip(a, a[1:], strict=False)]
     assert sum(gaps) / len(gaps) == pytest.approx(0.1, rel=0.1)           # mean gap = 1 / rate
 ```
 
+- `min_s=200, max_s=200` asks for a plain fixed duration of 200 s (no minimum count).
 - Same seed, same schedule: the open-loop steps are reproducible.
 - All times lie inside `(0, 200)` and are sorted.
 - Count ≈ rate × duration = 2000; the bounds 1800–2200 are about ±4.5 standard deviations (a Poisson count's std is √2000 ≈ 45), so a correct generator essentially never fails, while a wrong rate (e.g. using 1/rate as the rate) fails badly.
@@ -1374,6 +1375,27 @@ def test_capacity_line_prints_without_tpot():
 
 - Builds a minimal successful step whose TPOT summary is empty (`{"n": 0}`), which is what `summarize` returns when every request produced a single token (no gaps between tokens, so no TPOT).
 - `_line` must format it without crashing and show `nan` for the missing TPOT. Before this fix it read `step['tpot_s']['p50']` directly and raised `KeyError`; a writer found that while documenting the code.
+
+### Lines 240–250: Open-loop steps reach their minimum request count
+
+```python
+def test_poisson_arrivals_reach_min_count_within_max():
+    # The bug this guards against: sizing a step by duration gave 23 arrivals when 30 were wanted.
+    for rate in (0.1, 0.5, 2.0):
+        a = poisson_arrivals(rate, seed=0, min_s=20, max_s=10_000, min_count=30)
+        assert len(a) == 30 or (len(a) > 30 and a[-1] < 20)   # exactly 30, unless 20 s holds more
+    capped = poisson_arrivals(0.05, seed=0, min_s=1, max_s=50, min_count=30)
+    assert len(capped) < 30 and all(x < 50 for x in capped)      # never past max_s, even if short of min_count
+    # Common random numbers: the same seed at double the rate is the same schedule, twice as fast.
+    slow = poisson_arrivals(1.0, seed=7, min_s=0, max_s=1e9, min_count=20)
+    fast = poisson_arrivals(2.0, seed=7, min_s=0, max_s=1e9, min_count=20)
+    assert fast == pytest.approx([x / 2 for x in slow])
+```
+
+- Guards the bug found in the Stage 3 run: sizing an open-loop step by duration gave every step exactly 23 arrivals when 30 were wanted.
+- For three rates, with a huge `max_s`, the schedule must stop at exactly 30 arrivals, unless `min_s` (20 s) already holds more than 30, as at 2 requests/s, where 20 s holds about 40.
+- With a cap of 50 s at 0.05 requests/s (about 2.5 expected arrivals), the schedule stays short of 30 and never goes past 50 s: the cap always wins.
+- Common random numbers: the same seed at twice the rate must give exactly the same schedule at half the times. That is what makes steps at different rates comparable.
 
 ### Design notes
 
