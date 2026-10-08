@@ -56,8 +56,8 @@ Phase 1 stages:
 |---|---|---|
 | 1 | Repo skeleton, config, llama-server in Docker, one request, metrics | **done** |
 | 2 | kind + Deployment + Service + Prometheus + Grafana | **done** (plus the drain/abort finding) |
-| 3 | Cold-start breakdown and per-replica capacity (load sweep) | next |
-| 4 | Trace replayer at fixed replica count | |
+| 3 | Cold-start breakdown and per-replica capacity (load sweep) | **done** (two decisions pending: laptop SLOs, emulated startup delay) |
+| 4 | Trace replayer at fixed replica count | next |
 | 5 | KEDA/HPA baselines + one-command experiment runner | |
 | 6 | EWMA-UCB predictive controller | |
 | 7 | First comparison: violations, TTFT percentiles, replica-seconds, plots | |
@@ -121,6 +121,11 @@ worse in our tests.
 | `metrics.py` | parse one server's `/metrics` page |
 | `prom.py` | query Prometheus |
 | `interfaces.py` | plug-in points for autoscaling, victim selection, routing, request actions |
+| `stats.py` | percentiles and summaries (never report one run) |
+| `results.py` | results folders: config + environment snapshot (git, power source, CPU, model hash) |
+| `prompts.py` | unique prompts of an exact token length (via the server's tokenizer) |
+| `loadgen.py` | closed-loop and open-loop (Poisson) load generation; the Stage 4 replayer will reuse it |
+| `profiling/` | `pas profile startup` / `capacity`, and the profile file (`store.py`) |
 | `deploy/manifests.py` | generate the kind config and Kubernetes objects |
 | `deploy/monitoring.py` | Helm values and the Grafana dashboard |
 | `deploy/cluster.py` | `pas cluster up/down/status/render` |
@@ -169,6 +174,15 @@ Local Kubernetes:
     uv run python scripts/stage2/scaledown_inflight.py    # what scale-down does to running requests
     uv run pas cluster down      # delete everything
 
+Measurements (Stage 3; laptop plugged in, Windows power mode "Best performance"):
+
+    uv run pas profile startup                      # replica startup, phase by phase, 10 runs
+    uv run pas profile capacity --target cluster    # one replica under increasing load (~2 h)
+    uv run python scripts/stage3/measure_all.py     # both, as used for the Stage 3 results
+
+Raw data goes to `results/<timestamp>_<kind>_<name>/`; summaries to
+`profiles/laptop-cpu/qwen2.5-0.5b-instruct.yaml`, which later stages read.
+
 Web pages (from the Windows browser): Grafana http://localhost:3000/d/pas-llm-serving
 (no login), Prometheus http://localhost:9090.
 
@@ -193,29 +207,47 @@ All numbers are on this laptop. See `NOTES.md` for conditions and dates.
    drained, the Deployment reported 1 replica while 3 held CPUs. The dashboard
    counts *scheduled pods* instead. These are the "pinned replica-seconds"
    central to the research question.
-3. **CPU batching is not GPU batching.** One replica: 60 tok/s alone, 119 tok/s
-   with 4 concurrent requests, so only about 2× at 4× load. On a GPU, decode
-   batching is nearly free (about 4×). Laptop capacity numbers don't transfer
-   to GPUs.
+3. **CPU batching is not GPU batching.** 4 concurrent requests give 1.8× the
+   throughput of one for short prompts, 1.4× for 512-token prompts, and 1.1× for
+   1024-token prompts. A long prompt's processing (prefill, ~200 tokens/s here)
+   stalls everyone else's generation. On a GPU, decode batching is nearly free.
+   Laptop capacity numbers don't transfer to GPUs.
 4. **Service load-balancing is uneven.** 12 requests over 3 pods split 3/3/6;
    one pod queued (TTFT up to 4.6 s) while others had free slots. Placement
    imbalance is visible even at 3 pods.
-5. **Laptop cold start is about 1–4 s against about 50 s+ on GPUs,** and it is
-   noisy (1.15 to 3.77 s in four runs), mostly CPU-bound work. Scale-up lateness
-   barely exists here unless startup delay is emulated (decided in Stage 3).
-6. **Measurement plumbing has delays:** a new PodMonitor takes about 3 min to
+5. **A new replica serves after ~2.3 s on the laptop (p10–p90 2.2–2.6 s, 18
+   runs)** against ~50 s+ on GPUs: container start 0.6 s, model load 0.8 s, and
+   ~0.6 s waiting for the 1 s readiness probe. Scale-up lateness barely exists
+   here unless a GPU-like startup delay is emulated (decision pending).
+6. **Latency breaks before capacity runs out.** For short prompts, p95 TTFT
+   meets a 2 s target up to ~75% of a replica's maximum throughput, then
+   doubles by 90%. Bursty arrivals make queues long before a replica is "full",
+   which limits how hot an autoscaler can run replicas.
+7. **This laptop varies ~30% between sessions but only 2–5% within one.**
+   Compare policies only within one session, interleaved, with a reference
+   measurement first.
+8. **WSL quirks matter for measurement:** the wall clock jumps by ~0.5 s now and
+   then (runs with a jump are detected and excluded), the performance/efficiency
+   core split is hidden (no pinning possible), and a "cold" disk read can't be
+   produced (Windows caches the virtual disk).
+9. **Measurement plumbing has delays:** a new PodMonitor takes about 3 min to
    start collecting; Prometheus data is up to one scrape interval (5 s) old;
    Kubernetes timestamps have 1 s resolution. Each one has caused or could
    cause a wrong number, and each is now handled or noted.
-7. **Battery throttling** changes results by 1.5–3×. Always plug in.
+10. **Battery throttling** changes results by 1.5–3×. Always plug in
+    (measurements now refuse to run on battery).
 
 ## 7. Limits of the laptop testbed (be honest about these)
 
 - CPU-only: different batching economics, and no real KV-cache pressure or
   preemption metrics (llama.cpp exposes neither).
-- P-cores vs E-cores make replicas unequal; the CPU limit doesn't pin cores.
-- Startup is about 2 s, not 50 s+.
+- P-cores vs E-cores make replicas unequal, and WSL hides which is which, so
+  replicas can't be pinned. Noise is handled with repeats and drift checks.
+- Startup is about 2.3 s, not 50 s+ (an emulated delay can be switched on).
+- Prompts are slow: ~200 prompt tokens/s per replica, so 512+ token prompts
+  can't meet a 2 s TTFT even unloaded. Laptop SLOs must be set for the hardware.
 - At most about 4 replicas (4 CPUs each).
+- ~30% performance variation between sessions.
 
 The laptop is for building and validating the machinery, and for *relative*
 comparisons under clearly stated conditions. Absolute claims about GPU waste
@@ -246,9 +278,11 @@ schema (as `DrainParams` does) so typos fail.
     src/pas/                 the code (see §4)
     tests/                   unit tests + docs coverage check
     scripts/stage2/          experiments behind the Stage 2 findings
+    scripts/stage3/          the Stage 3 measurement batch
     scripts/docs_sync.py     keeps walkthrough line numbers in sync
+    profiles/                measured startup and capacity profiles (committed, machine-readable)
     docs/GUIDE.md            this document
     docs/walkthrough/        line-by-line explanations
     NOTES.md                 lab notebook
     data/                    model, logs, later traces (not in git)
-    results/                 experiment outputs (from Stage 5; not in git)
+    results/                 raw measurement data, one folder per run (not in git)

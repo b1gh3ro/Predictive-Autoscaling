@@ -11,7 +11,8 @@ per-request data in results/ is not.
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -38,8 +39,11 @@ def update_profile(cfg: Config, section: list[str], data: dict, source: Path) ->
     parent = profile
     for key in section[:-1]:
         parent = parent.setdefault(key, {})
+    env = source / "environment.json"   # written by RunDir when the measurement started
+    measured_at = (json.loads(env.read_text())["time_utc"] if env.exists()
+                   else datetime.now(UTC).isoformat(timespec="seconds"))
     parent[section[-1]] = {
-        "measured_at": datetime.now().isoformat(timespec="seconds"),
+        "measured_at": measured_at,   # when the data was measured, not when this file was written
         "source": str(source.relative_to(REPO_ROOT)),   # results folder holding the raw data
         # The setup THIS section was measured with. Stored per section, because
         # sections can be re-measured separately with different settings.

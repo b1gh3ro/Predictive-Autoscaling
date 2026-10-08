@@ -887,12 +887,13 @@ per-request data in results/ is not.
 - "records which results folder the numbers came from": each section has a `source` path, so any number in the profile can be traced back to its raw data, config and `environment.json`.
 - Committed vs not: the profile is small and is what other code reads, so it is versioned; raw per-request data in `results/` can be large and stays out of git.
 
-### Lines 12–19: imports
+### Lines 12–20: imports
 
 ```python
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -900,11 +901,11 @@ import yaml
 from pas.config import REPO_ROOT, Config
 ```
 
-- `datetime`: the `measured_at` timestamp. `Path`: the file path type.
+- `json`: reads the results folder's `environment.json` (for `measured_at`). `datetime` and `UTC`: the fallback timestamp. `Path`: the file path type.
 - `import yaml`: PyYAML, the same library used for `configs/base.yaml`. YAML is used (rather than JSON) because people will read and diff this file.
 - `REPO_ROOT, Config` from `src/pas/config.py`: the repository root (so the file location doesn't depend on the current directory) and the config type.
 
-### Lines 22–28: `profile_path` and `load_profile`
+### Lines 23–29: `profile_path` and `load_profile`
 
 ```python
 def profile_path(cfg: Config) -> Path:
@@ -921,7 +922,7 @@ def load_profile(cfg: Config) -> dict:
 - `yaml.safe_load` only builds plain data (dicts, lists, strings, numbers). The non-safe loader can construct arbitrary Python objects from tags in the file, which is never needed here.
 - `yaml.safe_load(...) or {}`: an existing but *empty* file is a valid YAML document with no content, and `safe_load` returns `None` for it (the comment). `None or {}` evaluates to `{}` (`or` returns its right side when the left side is false-like), so an empty file behaves like a missing one instead of crashing `update_profile` on `None.update`. `tests/test_stage3.py` checks this.
 
-### Lines 31–35: `update_profile`: signature
+### Lines 32–36: `update_profile`: signature
 
 ```python
 def update_profile(cfg: Config, section: list[str], data: dict, source: Path) -> Path:
@@ -934,7 +935,7 @@ def update_profile(cfg: Config, section: list[str], data: dict, source: Path) ->
 - `section` is a list of keys, a *path* into the nested YAML. `["capacity"]` replaces the whole top-level `capacity` section; `["startup", "warm_page_cache"]` replaces only one condition inside `startup`, so a cold-cache and a warm-cache measurement can sit side by side (the docstring's example).
 - `data` is the summary to store, `source` the `RunDir` path it came from. It returns the profile's path so the caller can print it.
 
-### Lines 36–37: `update_profile`: load, then refresh the header
+### Lines 37–38: `update_profile`: load, then refresh the header
 
 ```python
     profile = load_profile(cfg)
@@ -944,14 +945,17 @@ def update_profile(cfg: Config, section: list[str], data: dict, source: Path) ->
 - `profile = load_profile(cfg)`: start from what is already in the file. This is what "keeping everything else" means: read, modify one part, write the whole file back.
 - `profile.update({...})`: the top-level header holds only what is the same for every section by definition: the hardware profile and the model name, which are also what the file's path is made of. Everything that could differ between sections (backend, params, CPUs) is stored inside each section instead (next chunk).
 
-### Lines 38–50: `update_profile`: walk the nested path and replace one section
+### Lines 39–54: `update_profile`: walk the nested path and replace one section
 
 ```python
     parent = profile
     for key in section[:-1]:
         parent = parent.setdefault(key, {})
+    env = source / "environment.json"   # written by RunDir when the measurement started
+    measured_at = (json.loads(env.read_text())["time_utc"] if env.exists()
+                   else datetime.now(UTC).isoformat(timespec="seconds"))
     parent[section[-1]] = {
-        "measured_at": datetime.now().isoformat(timespec="seconds"),
+        "measured_at": measured_at,   # when the data was measured, not when this file was written
         "source": str(source.relative_to(REPO_ROOT)),   # results folder holding the raw data
         # The setup THIS section was measured with. Stored per section, because
         # sections can be re-measured separately with different settings.
@@ -964,12 +968,12 @@ def update_profile(cfg: Config, section: list[str], data: dict, source: Path) ->
 
 - `parent = profile`, then `for key in section[:-1]: parent = parent.setdefault(key, {})`: walk down through all keys except the last. `setdefault(key, {})` returns the existing sub-dict, or inserts an empty one and returns it, so missing levels are created. For `["startup", "warm_page_cache"]`, `parent` ends at `profile["startup"]`. For `["capacity"]` the loop does nothing and `parent` stays the whole profile.
 - `parent[section[-1]] = {...}`: replace (not merge) the final section. Old numbers of the same section disappear completely, so a stale value from a previous measurement can never survive next to new ones.
-- `"measured_at": datetime.now().isoformat(timespec="seconds")`: local time to the second, e.g. `2026-10-08T10:20:23`.
+- `measured_at` comes from the results folder's own `environment.json` (`time_utc`, written by `RunDir` when the measurement started). It is when the data was **measured**, not when the profile file was written. These differ whenever a profile is rebuilt from existing results, which is exactly what happened at the end of Stage 3, and a provenance field that says "today" for three-day-old data would mislead. Times are UTC (e.g. `2026-10-08T17:20:34+00:00`), so they don't depend on the machine's time zone. If the folder has no `environment.json`, the current UTC time is the fallback.
 - `"source": str(source.relative_to(REPO_ROOT))`: the results folder as a repository-relative path (e.g. `results/20261008-102002_startup_trial`), so it stays valid on another machine or after moving the repo. (`relative_to` raises `ValueError` if the folder is outside the repository.)
 - `"setup": {...}`: the settings this section was measured with: backend kind, pinned image, backend params (such as `threads`, `parallel`, `ctx_size`, `cache_prompt`), `cpus_per_replica` and the emulated startup delay. Why per section (the comment): `startup` and `capacity` are measured by separate commands, possibly days apart and with different settings. If capacity was measured with `parallel: 4` and startup later with `parallel: 8`, each section now says which one it used; a single shared header could only describe the latest run and would mislabel the older section. `tests/test_stage3.py` checks that the params land in the section.
 - `**data`: then all the summary fields.
 
-### Lines 51–54: `update_profile`: write the file
+### Lines 55–58: `update_profile`: write the file
 
 ```python
     path = profile_path(cfg)

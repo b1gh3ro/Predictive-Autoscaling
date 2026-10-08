@@ -1397,6 +1397,23 @@ def test_poisson_arrivals_reach_min_count_within_max():
 - With a cap of 50 s at 0.05 requests/s (about 2.5 expected arrivals), the schedule stays short of 30 and never goes past 50 s: the cap always wins.
 - Common random numbers: the same seed at twice the rate must give exactly the same schedule at half the times. That is what makes steps at different rates comparable.
 
+### Lines 253–261: The profile records when its data was measured
+
+```python
+def test_profile_records_when_data_was_measured(tmp_path, monkeypatch):
+    from pas.profiling import store
+
+    monkeypatch.setattr(store, "REPO_ROOT", tmp_path)
+    src = tmp_path / "results" / "run"
+    src.mkdir(parents=True)
+    (src / "environment.json").write_text(json.dumps({"time_utc": "2026-10-05T12:00:00+00:00"}))
+    store.update_profile(load_config(), ["capacity"], {}, src)
+    assert store.load_profile(load_config())["capacity"]["measured_at"] == "2026-10-05T12:00:00+00:00"
+```
+
+- Writes a fake results folder whose `environment.json` says the measurement started at `2026-10-05T12:00:00+00:00`, then updates a profile section from it.
+- The section's `measured_at` must be that time, not "now". This guards against provenance that lies when a profile is rebuilt from old results.
+
 ### Design notes
 
 - **No cluster, no server.** Every test replaces the outside world with a small fake (`monkeypatch`, `tmp_path`, fake tokenizer, fake log, fake request), so the suite runs in seconds and can't be flaky because of the machine.

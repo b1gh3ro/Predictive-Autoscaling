@@ -328,3 +328,41 @@ it). At ~2 s, scale-up lateness almost doesn't exist on this testbed: a reactive
 detection delay, not for startup. Studying scale-up lateness on the laptop therefore requires the emulated
 startup delay (decision pending; see the Stage 3 report). Also, ~0.6 s of every startup is the readiness-probe
 period, a knob worth remembering when startup matters (on GPUs it's a small fraction).
+
+### Capacity of one replica (final: results/20261008-103611_capacity_stage3)
+4 CPUs, 4 slots, via the Service, ≥30 requests per step (3 steps capped at 360 s with 22–29), AC power,
+Windows power plan "Balanced". Drift between the start and end reference points: +2.2%.
+
+| shape (in/out tokens) | idle TTFT p50 | idle TPOT p50 | max req/s | max out tok/s | batch gain C1→C4 | usable rate (TTFT ≤ 2 s, TPOT ≤ 200 ms) |
+|---|---|---|---|---|---|---|
+| 128 / 128 | 0.74 s | 21.7 ms | 0.52 | 66.6 | 1.81× | 0.39 req/s (75% of max) |
+| 512 / 128 | 2.86 s | 21.8 ms | 0.26 | 32.8 | 1.40× | **none**: idle TTFT already > 2 s |
+| 1024 / 64 | 4.72 s | 20.6 ms | 0.18 | 11.7 | 1.10× | **none** |
+| 128 / 512 | 0.62 s | 23.6 ms | 0.15 | 78.9 | 1.82× | 0.12 req/s (75% of max) |
+
+Open-loop p95 TTFT for 128/128 by load (fraction of max): 50% 0.69 s, 75% 1.15 s, 90% 2.19 s, 100% 4.71 s,
+120% 6.64 s. For 128/512: 75% 0.85 s, then 90% 6.29 s (a cliff, not a slope).
+
+**What it shows**
+- **Prefill dominates on CPU:** ~200 prompt tokens/s per replica (1024 tokens → 4.7 s before the first output
+  token, with no other load). Decode is ~21 ms/token for one stream.
+- **Batching helps decode, not prefill.** 4 concurrent requests give 1.8× throughput for short prompts, 1.4× for
+  512-token prompts, 1.1× for 1024-token prompts. A long prefill stalls every other request's decoding: with 4
+  concurrent 1024-token requests, TPOT p50 rose from 21 ms to 198 ms (p95 274 ms). (GPUs: chunked prefill exists
+  precisely to limit this; on GPUs, batched decode is close to free.)
+- **The replica saturates at its slot count (4).** At 8 concurrent requests throughput is flat and TTFT is
+  dominated by queueing (27 s p50 for 128/512).
+- **Tail latency breaks well before full load,** and abruptly: p95 TTFT doubles from 75% to 90% load. This is
+  queueing behaviour with bursty (Poisson) arrivals, and it bounds how hot an autoscaler can run replicas: on this
+  testbed ~75% of the closed-loop maximum is the usable capacity for short prompts.
+- **The current SLO (TTFT 2 s) is impossible for ≥512-token prompts on this CPU** even with zero load. Laptop
+  SLOs must be set relative to the hardware (decision pending; see the Stage 3 report).
+
+**Variation between sessions is much larger than within one.** The same sweep on 2026-10-05 (first version,
+partly with too few requests per step) measured 128/128 at 0.46 s idle TTFT and 50 tok/s for one stream;
+today 0.74 s and 34 tok/s, about 30% slower, while drift *within* each run was 2–5%. Candidate causes (not
+separable from the data): Windows power plan "Balanced" rather than "Best performance" (not visible to our
+battery check), Grafana using ~18% of a CPU in the background, a documentation agent briefly running at the
+start of today's run, thermal state. **Consequences for Stage 5:** compare policies only within one session,
+interleaved (A, B, A, B), with a reference step at the start of every experiment that is checked against the
+profile; never compare numbers measured on different days.

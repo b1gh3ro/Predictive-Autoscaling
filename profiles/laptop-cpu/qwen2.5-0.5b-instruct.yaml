@@ -1,0 +1,696 @@
+hardware: laptop-cpu
+model: qwen2.5-0.5b-instruct
+startup:
+  warm_page_cache:
+    measured_at: '2026-10-08T17:20:34.609584+00:00'
+    source: results/20261008-102034_startup_stage3
+    setup:
+      backend: llamacpp
+      image: ghcr.io/ggml-org/llama.cpp:server-b11382
+      params:
+        threads: 4
+        parallel: 4
+        ctx_size: 8192
+        cache_prompt: false
+      cpus_per_replica: 4.0
+      emulated_startup_delay_s: 0.0
+    runs: 18
+    invalid_runs: 2
+    phases_s:
+      api:
+        n: 18
+        mean: 0.2650904390547011
+        std: 0.033101971587726924
+        min: 0.21246743202209473
+        p10: 0.23830864429473878
+        p50: 0.26288318634033203
+        p90: 0.28961184024810793
+        p95: 0.31581025123596185
+        p99: 0.3559471225738524
+        max: 0.3659813404083252
+      scheduling:
+        n: 18
+        mean: 0.00993551148308648
+        std: 0.0031037969832743983
+        min: 0.005217552185058594
+        p10: 0.0073928356170654295
+        p50: 0.008873939514160156
+        p90: 0.014319562911987304
+        p95: 0.01495321989059448
+        p99: 0.015849606990814207
+        max: 0.01607370376586914
+      container_start:
+        n: 18
+        mean: 0.6330181625154283
+        std: 0.0438408882994887
+        min: 0.5821783542633057
+        p10: 0.5885592937469483
+        p50: 0.6213259696960449
+        p90: 0.6944806337356567
+        p95: 0.7023720383644104
+        p99: 0.7110358166694641
+        max: 0.7132017612457275
+      runtime_init:
+        n: 18
+        mean: 0.021094812287224665
+        std: 0.008494648904985054
+        min: 0.014546871185302734
+        p10: 0.015354371070861817
+        p50: 0.017182111740112305
+        p90: 0.031364870071411144
+        p95: 0.03998218774795531
+        p99: 0.04389960527420043
+        max: 0.04487895965576172
+      weights_load:
+        n: 18
+        mean: 0.8603307406107584
+        std: 0.37286281715085057
+        min: 0.7084269523620605
+        p10: 0.7150535821914673
+        p50: 0.7757080793380737
+        p90: 0.8571762800216675
+        p95: 1.1052715063095073
+        p99: 2.093472704887388
+        max: 2.3405230045318604
+      context_init:
+        n: 18
+        mean: 0.011249966091579862
+        std: 0.006399316415285113
+        min: 0.005233049392700195
+        p10: 0.005459475517272949
+        p50: 0.008976936340332031
+        p90: 0.019571757316589358
+        p95: 0.023320543766021728
+        p99: 0.02398574113845825
+        max: 0.024152040481567383
+      http_start:
+        n: 18
+        mean: 3.6146905687120226e-05
+        std: 1.9186425132281062e-05
+        min: 1.4066696166992188e-05
+        p10: 1.6641616821289062e-05
+        p50: 3.063678741455078e-05
+        p90: 6.086826324462891e-05
+        p95: 6.389617919921872e-05
+        p99: 7.686614990234372e-05
+        max: 8.0108642578125e-05
+      ready_detection:
+        n: 18
+        mean: 0.5550475915273031
+        std: 0.16940603076897556
+        min: 0.19822192192077637
+        p10: 0.3477323532104492
+        p50: 0.6071263551712036
+        p90: 0.725933289527893
+        p95: 0.7477924466133116
+        p99: 0.8174086022377013
+        max: 0.8348126411437988
+      first_token:
+        n: 18
+        mean: 0.08498259385426839
+        std: 0.012721917814281421
+        min: 0.07204508781433105
+        p10: 0.07461373805999756
+        p50: 0.08105349540710449
+        p90: 0.10078141689300538
+        p95: 0.1106068730354309
+        p99: 0.11614488840103149
+        max: 0.11752939224243164
+      total_to_ready:
+        n: 18
+        mean: 2.355803370475769
+        std: 0.46869482647924104
+        min: 1.9086792469024658
+        p10: 2.074515175819397
+        p50: 2.2588518857955933
+        p90: 2.562090539932251
+        p95: 2.803617417812345
+        p99: 3.845009601116178
+        max: 4.105357646942139
+      total_to_first_token:
+        n: 18
+        mean: 2.4407859643300376
+        std: 0.46772969251518703
+        min: 1.9820210933685303
+        p10: 2.1542308807373045
+        p50: 2.340214490890503
+        p90: 2.6445400714874268
+        p95: 2.8976473569869974
+        p99: 3.925148863792417
+        max: 4.182024240493774
+    first_request_ttft_s:
+      n: 18
+      mean: 0.08498259433124783
+      std: 0.01272194675024721
+      min: 0.0720449770160485
+      p10: 0.07461368809163105
+      p50: 0.08105349150719121
+      p90: 0.10078137538512238
+      p95: 0.11060694284387863
+      p99: 0.11614497095462864
+      max: 0.11752947798231617
+    second_request_ttft_s:
+      n: 18
+      mean: 0.07934663138682178
+      std: 0.007240115107292783
+      min: 0.07029169899760745
+      p10: 0.07322855870588682
+      p50: 0.0775432990049012
+      p90: 0.08606730091560166
+      p95: 0.09059333500917999
+      p99: 0.1000021413946524
+      max: 0.10235434299102053
+    probe_gap_s:
+      n: 18
+      mean: 0.31914356019761825
+      std: 0.0425590738075849
+      min: 0.24893426895141602
+      p10: 0.27107741832733157
+      p50: 0.3148488998413086
+      p90: 0.36608448028564455
+      p95: 0.37192316055297847
+      p99: 0.3982314491271972
+      max: 0.40480852127075195
+capacity:
+  measured_at: '2026-10-08T17:36:11.427223+00:00'
+  source: results/20261008-103611_capacity_stage3
+  setup:
+    backend: llamacpp
+    image: ghcr.io/ggml-org/llama.cpp:server-b11382
+    params:
+      threads: 4
+      parallel: 4
+      ctx_size: 8192
+      cache_prompt: false
+    cpus_per_replica: 4.0
+    emulated_startup_delay_s: 0.0
+  target: cluster
+  slo:
+    ttft_ms: 2000.0
+    tpot_ms: 200.0
+  mixes:
+    in128_out128:
+      input_tokens: 128
+      output_tokens: 128
+      max_req_per_s: 0.521
+      max_output_tok_per_s: 66.6
+      max_rate_meeting_slo: 0.391
+      closed_loop:
+      - concurrency: 1
+        low_count: false
+        req_per_s: 0.268
+        output_tok_per_s: 34.3
+        ttft_p50_s: 0.7368
+        ttft_p95_s: 1.1326
+        tpot_p50_s: 0.0217
+        tpot_p95_s: 0.0313
+        e2e_p50_s: 3.488
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 2
+        low_count: false
+        req_per_s: 0.385
+        output_tok_per_s: 49.3
+        ttft_p50_s: 1.0981
+        ttft_p95_s: 1.7587
+        tpot_p50_s: 0.0316
+        tpot_p95_s: 0.0364
+        e2e_p50_s: 5.091
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 4
+        low_count: false
+        req_per_s: 0.485
+        output_tok_per_s: 62.0
+        ttft_p50_s: 2.3488
+        ttft_p95_s: 3.0431
+        tpot_p50_s: 0.0464
+        tpot_p95_s: 0.0634
+        e2e_p50_s: 8.586
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 8
+        low_count: false
+        req_per_s: 0.521
+        output_tok_per_s: 66.6
+        ttft_p50_s: 9.1194
+        ttft_p95_s: 9.728
+        tpot_p50_s: 0.0455
+        tpot_p95_s: 0.0549
+        e2e_p50_s: 15.016
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      open_loop:
+      - rate_per_s: 0.261
+        fraction_of_best: 0.5
+        meets_slo: true
+        low_count: false
+        req_per_s: 0.209
+        output_tok_per_s: 26.7
+        ttft_p50_s: 0.5211
+        ttft_p95_s: 0.6936
+        tpot_p50_s: 0.0246
+        tpot_p95_s: 0.0408
+        e2e_p50_s: 3.634
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.391
+        fraction_of_best: 0.75
+        meets_slo: true
+        low_count: false
+        req_per_s: 0.31
+        output_tok_per_s: 39.7
+        ttft_p50_s: 0.5992
+        ttft_p95_s: 1.1529
+        tpot_p50_s: 0.0385
+        tpot_p95_s: 0.0531
+        e2e_p50_s: 5.566
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.469
+        fraction_of_best: 0.9
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.369
+        output_tok_per_s: 47.3
+        ttft_p50_s: 0.7109
+        ttft_p95_s: 2.1922
+        tpot_p50_s: 0.0467
+        tpot_p95_s: 0.0626
+        e2e_p50_s: 6.894
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.521
+        fraction_of_best: 1.0
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.41
+        output_tok_per_s: 52.4
+        ttft_p50_s: 1.3803
+        ttft_p95_s: 4.7139
+        tpot_p50_s: 0.0543
+        tpot_p95_s: 0.0621
+        e2e_p50_s: 8.557
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.625
+        fraction_of_best: 1.2
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.474
+        output_tok_per_s: 60.6
+        ttft_p50_s: 2.8077
+        ttft_p95_s: 6.6391
+        tpot_p50_s: 0.0565
+        tpot_p95_s: 0.0621
+        e2e_p50_s: 9.555
+        generator_lagging: false
+        requests: 30
+        errors: 0
+    in512_out128:
+      input_tokens: 512
+      output_tokens: 128
+      max_req_per_s: 0.256
+      max_output_tok_per_s: 32.8
+      max_rate_meeting_slo: 0.0
+      closed_loop:
+      - concurrency: 1
+        low_count: false
+        req_per_s: 0.177
+        output_tok_per_s: 22.6
+        ttft_p50_s: 2.8595
+        ttft_p95_s: 3.1402
+        tpot_p50_s: 0.0218
+        tpot_p95_s: 0.025
+        e2e_p50_s: 5.63
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 2
+        low_count: false
+        req_per_s: 0.205
+        output_tok_per_s: 26.2
+        ttft_p50_s: 5.2794
+        ttft_p95_s: 6.3937
+        tpot_p50_s: 0.0334
+        tpot_p95_s: 0.0573
+        e2e_p50_s: 9.627
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 4
+        low_count: false
+        req_per_s: 0.247
+        output_tok_per_s: 31.6
+        ttft_p50_s: 9.4175
+        ttft_p95_s: 11.317
+        tpot_p50_s: 0.0463
+        tpot_p95_s: 0.1042
+        e2e_p50_s: 15.95
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 8
+        low_count: false
+        req_per_s: 0.256
+        output_tok_per_s: 32.8
+        ttft_p50_s: 22.6781
+        ttft_p95_s: 24.8939
+        tpot_p50_s: 0.0667
+        tpot_p95_s: 0.1046
+        e2e_p50_s: 30.906
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      open_loop:
+      - rate_per_s: 0.128
+        fraction_of_best: 0.5
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.103
+        output_tok_per_s: 13.2
+        ttft_p50_s: 2.0035
+        ttft_p95_s: 2.2933
+        tpot_p50_s: 0.0244
+        tpot_p95_s: 0.0483
+        e2e_p50_s: 5.21
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.192
+        fraction_of_best: 0.75
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.153
+        output_tok_per_s: 19.6
+        ttft_p50_s: 2.0256
+        ttft_p95_s: 3.1955
+        tpot_p50_s: 0.0372
+        tpot_p95_s: 0.0863
+        e2e_p50_s: 7.354
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.23
+        fraction_of_best: 0.9
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.183
+        output_tok_per_s: 23.4
+        ttft_p50_s: 2.1368
+        ttft_p95_s: 5.2166
+        tpot_p50_s: 0.0613
+        tpot_p95_s: 0.0986
+        e2e_p50_s: 10.349
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.256
+        fraction_of_best: 1.0
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.203
+        output_tok_per_s: 26.0
+        ttft_p50_s: 2.2321
+        ttft_p95_s: 6.1245
+        tpot_p50_s: 0.064
+        tpot_p95_s: 0.0975
+        e2e_p50_s: 11.524
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.307
+        fraction_of_best: 1.2
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.242
+        output_tok_per_s: 31.0
+        ttft_p50_s: 2.9791
+        ttft_p95_s: 8.0695
+        tpot_p50_s: 0.0785
+        tpot_p95_s: 0.0912
+        e2e_p50_s: 12.986
+        generator_lagging: false
+        requests: 30
+        errors: 0
+    in1024_out64:
+      input_tokens: 1024
+      output_tokens: 64
+      max_req_per_s: 0.183
+      max_output_tok_per_s: 11.7
+      max_rate_meeting_slo: 0.0
+      closed_loop:
+      - concurrency: 1
+        low_count: false
+        req_per_s: 0.166
+        output_tok_per_s: 10.6
+        ttft_p50_s: 4.7167
+        ttft_p95_s: 4.8249
+        tpot_p50_s: 0.0206
+        tpot_p95_s: 0.0215
+        e2e_p50_s: 6.019
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 2
+        low_count: false
+        req_per_s: 0.178
+        output_tok_per_s: 11.4
+        ttft_p50_s: 8.8457
+        ttft_p95_s: 9.5766
+        tpot_p50_s: 0.0297
+        tpot_p95_s: 0.1049
+        e2e_p50_s: 11.274
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 4
+        low_count: false
+        req_per_s: 0.183
+        output_tok_per_s: 11.7
+        ttft_p50_s: 9.486
+        ttft_p95_s: 16.0705
+        tpot_p50_s: 0.1983
+        tpot_p95_s: 0.2735
+        e2e_p50_s: 21.967
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 8
+        low_count: false
+        req_per_s: 0.175
+        output_tok_per_s: 11.2
+        ttft_p50_s: 26.9744
+        ttft_p95_s: 37.8137
+        tpot_p50_s: 0.2702
+        tpot_p95_s: 0.325
+        e2e_p50_s: 43.707
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      open_loop:
+      - rate_per_s: 0.091
+        fraction_of_best: 0.5
+        meets_slo: false
+        low_count: true
+        req_per_s: 0.081
+        output_tok_per_s: 5.2
+        ttft_p50_s: 4.914
+        ttft_p95_s: 7.0244
+        tpot_p50_s: 0.0357
+        tpot_p95_s: 0.2107
+        e2e_p50_s: 7.877
+        generator_lagging: false
+        requests: 28
+        errors: 0
+      - rate_per_s: 0.137
+        fraction_of_best: 0.75
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.11
+        output_tok_per_s: 7.0
+        ttft_p50_s: 5.7881
+        ttft_p95_s: 14.5002
+        tpot_p50_s: 0.1458
+        tpot_p95_s: 0.3382
+        e2e_p50_s: 21.069
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.165
+        fraction_of_best: 0.9
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.131
+        output_tok_per_s: 8.4
+        ttft_p50_s: 13.3578
+        ttft_p95_s: 22.0974
+        tpot_p50_s: 0.2362
+        tpot_p95_s: 0.3465
+        e2e_p50_s: 29.142
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.183
+        fraction_of_best: 1.0
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.144
+        output_tok_per_s: 9.2
+        ttft_p50_s: 14.5396
+        ttft_p95_s: 27.1162
+        tpot_p50_s: 0.3168
+        tpot_p95_s: 0.3446
+        e2e_p50_s: 31.68
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.22
+        fraction_of_best: 1.2
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.149
+        output_tok_per_s: 9.5
+        ttft_p50_s: 29.2882
+        ttft_p95_s: 42.9147
+        tpot_p50_s: 0.3295
+        tpot_p95_s: 0.3465
+        e2e_p50_s: 48.599
+        generator_lagging: false
+        requests: 30
+        errors: 0
+    in128_out512:
+      input_tokens: 128
+      output_tokens: 512
+      max_req_per_s: 0.154
+      max_output_tok_per_s: 78.9
+      max_rate_meeting_slo: 0.115
+      closed_loop:
+      - concurrency: 1
+        low_count: true
+        req_per_s: 0.079
+        output_tok_per_s: 40.4
+        ttft_p50_s: 0.622
+        ttft_p95_s: 0.7352
+        tpot_p50_s: 0.0236
+        tpot_p95_s: 0.0251
+        e2e_p50_s: 12.68
+        generator_lagging: false
+        requests: 29
+        errors: 0
+      - concurrency: 2
+        low_count: false
+        req_per_s: 0.118
+        output_tok_per_s: 60.3
+        ttft_p50_s: 1.1404
+        ttft_p95_s: 1.6172
+        tpot_p50_s: 0.0306
+        tpot_p95_s: 0.0341
+        e2e_p50_s: 16.856
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 4
+        low_count: false
+        req_per_s: 0.144
+        output_tok_per_s: 73.6
+        ttft_p50_s: 2.5387
+        ttft_p95_s: 3.3453
+        tpot_p50_s: 0.0483
+        tpot_p95_s: 0.0537
+        e2e_p50_s: 26.511
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - concurrency: 8
+        low_count: false
+        req_per_s: 0.154
+        output_tok_per_s: 78.9
+        ttft_p50_s: 26.7645
+        ttft_p95_s: 27.8314
+        tpot_p50_s: 0.047
+        tpot_p95_s: 0.049
+        e2e_p50_s: 50.613
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      open_loop:
+      - rate_per_s: 0.077
+        fraction_of_best: 0.5
+        meets_slo: true
+        low_count: true
+        req_per_s: 0.065
+        output_tok_per_s: 33.5
+        ttft_p50_s: 0.5733
+        ttft_p95_s: 0.7126
+        tpot_p50_s: 0.0248
+        tpot_p95_s: 0.032
+        e2e_p50_s: 13.249
+        generator_lagging: false
+        requests: 22
+        errors: 0
+      - rate_per_s: 0.115
+        fraction_of_best: 0.75
+        meets_slo: true
+        low_count: false
+        req_per_s: 0.091
+        output_tok_per_s: 46.7
+        ttft_p50_s: 0.6056
+        ttft_p95_s: 0.846
+        tpot_p50_s: 0.0341
+        tpot_p95_s: 0.0488
+        e2e_p50_s: 18.175
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.139
+        fraction_of_best: 0.9
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.109
+        output_tok_per_s: 55.8
+        ttft_p50_s: 0.7177
+        ttft_p95_s: 6.2865
+        tpot_p50_s: 0.0449
+        tpot_p95_s: 0.0522
+        e2e_p50_s: 23.782
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.154
+        fraction_of_best: 1.0
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.12
+        output_tok_per_s: 61.6
+        ttft_p50_s: 0.6529
+        ttft_p95_s: 7.5877
+        tpot_p50_s: 0.0434
+        tpot_p95_s: 0.0486
+        e2e_p50_s: 23.762
+        generator_lagging: false
+        requests: 30
+        errors: 0
+      - rate_per_s: 0.185
+        fraction_of_best: 1.2
+        meets_slo: false
+        low_count: false
+        req_per_s: 0.139
+        output_tok_per_s: 71.2
+        ttft_p50_s: 5.7846
+        ttft_p95_s: 19.7471
+        tpot_p50_s: 0.0502
+        tpot_p95_s: 0.0522
+        e2e_p50_s: 31.089
+        generator_lagging: false
+        requests: 30
+        errors: 0
+  reference_drift: 0.0222

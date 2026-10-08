@@ -248,3 +248,14 @@ def test_poisson_arrivals_reach_min_count_within_max():
     slow = poisson_arrivals(1.0, seed=7, min_s=0, max_s=1e9, min_count=20)
     fast = poisson_arrivals(2.0, seed=7, min_s=0, max_s=1e9, min_count=20)
     assert fast == pytest.approx([x / 2 for x in slow])
+
+
+def test_profile_records_when_data_was_measured(tmp_path, monkeypatch):
+    from pas.profiling import store
+
+    monkeypatch.setattr(store, "REPO_ROOT", tmp_path)
+    src = tmp_path / "results" / "run"
+    src.mkdir(parents=True)
+    (src / "environment.json").write_text(json.dumps({"time_utc": "2026-10-05T12:00:00+00:00"}))
+    store.update_profile(load_config(), ["capacity"], {}, src)
+    assert store.load_profile(load_config())["capacity"]["measured_at"] == "2026-10-05T12:00:00+00:00"

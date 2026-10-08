@@ -24,11 +24,18 @@ src/pas/
     manifests.py         kind cluster config, Deployment, Service, PodMonitor
     monitoring.py        kube-prometheus-stack Helm values, Grafana dashboard
     cluster.py           `pas cluster up|down|status|render`
+  stats.py               percentiles and summaries (never report one run)
+  results.py             results folders: config + environment snapshot (git, power, CPU, model hash)
+  prompts.py             unique prompts of an exact token length
+  loadgen.py             closed-loop and open-loop (Poisson) load generation
+  profiling/             `pas profile startup|capacity`, and the profile file (profiling/store.py)
   util.py                PasError, run() for shell commands, wait_until() polling
   prom.py                Prometheus HTTP API client
   cli.py                 `pas` command
 tests/                   unit tests (no Docker needed), incl. docs coverage check
 scripts/stage2/          experiment scripts behind the Stage 2 findings
+scripts/stage3/          the Stage 3 measurement batch
+profiles/                measured startup and capacity profiles (committed, machine-readable)
 docs/walkthrough/        line-by-line code walkthrough
 data/                    models, traces (gitignored, on the WSL ext4 disk)
 results/                 one timestamped folder per experiment, never overwritten (gitignored)
@@ -72,6 +79,18 @@ Grafana: http://localhost:3000/d/pas-llm-serving · Prometheus: http://localhost
 Scale-down behavior is set by `request_action.policy`: `drain` (default) waits in a preStop hook until
 the replica is idle; `abort` is the Kubernetes default, which cuts off running requests. Reproduce the
 difference with `scripts/stage2/scaledown_inflight.py` (see NOTES.md, Stage 2).
+
+## Stage 3: startup and capacity profiling
+
+```bash
+uv run pas profile startup                      # 10 replica startups, each split into phases
+uv run pas profile capacity --target cluster    # load sweep on one replica (~2 h)
+uv run python scripts/stage3/measure_all.py     # both, as used for the Stage 3 results
+```
+
+Each run writes `results/<timestamp>_<kind>_<name>/` (config, environment snapshot, per-request data) and
+updates the machine-readable profile `profiles/<hardware>/<model>.yaml`. Measurements refuse to run on
+battery. `--set cluster.emulated_startup_delay_s=50` emulates a GPU-like slow startup (off by default).
 
 ## Documentation
 
