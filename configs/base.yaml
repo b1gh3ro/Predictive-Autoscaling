@@ -75,19 +75,33 @@ cluster:
   # a non-zero value must be labelled as emulated.
   emulated_startup_delay_s: 0
 
-trace:                          # (Stage 4)
+trace:                          # which recorded traffic to replay (Stage 4); see src/pas/trace.py
   name: burstgpt
+  url: https://github.com/HPMLL/BurstGPT/releases/download/v2.0/BurstGPT_1.csv   # 52 MB
   path: data/traces/BurstGPT_1.csv
-  window_start_s: 0
-  window_duration_s: 600
-  time_compression: 1.0         # >1 replays faster than real time
-  rate_scale: 1.0               # multiplies arrival rate (thins/duplicates requests)
-  max_input_tokens: 2048
-  max_output_tokens: 512
+  # Default window: day 28, 20 min, 603 requests, 0.50 req/s, peaks of 1.6 req/s over 10 s,
+  # inter-arrival CV 3.0. Among the 165 windows of 0.4-0.6 req/s, one of the closest to the
+  # whole trace's prompt/output length distribution (none is close: NOTES.md, Stage 4).
+  # Burstier alternative: 2550000 (peaks 3.1 req/s, CV 5.4).
+  window_start_s: 2406000       # trace seconds; inspect any window with `pas trace stats`
+  window_duration_s: 1200       # trace seconds
+  time_compression: 1.0         # >1 replays faster than real time, same burst shape
+  rate_scale: 1.0               # <1 drops requests at random, >1 adds jittered copies
+  duplicate_jitter_s: 1.0       # copies from rate_scale > 1 are shifted by up to this much
+  skip_failed: true             # drop rows with 0 response tokens (1.8% of BurstGPT: failed upstream)
+  models: []                    # e.g. [ChatGPT] to keep one model's traffic; [] = all
+  max_input_tokens: 2048        # clamp (BurstGPT p99 is ~3400 tokens; 2048 takes ~9.5 s to prefill here)
+  max_output_tokens: 512        # clamp (BurstGPT p99 ~1500)
 
 slo:
-  ttft_ms: 2000                 # laptop CPU numbers; re-set per hardware profile
-  tpot_ms: 200
+  # scaled: TTFT limit = ttft_scale x the TTFT of the same prompt length on an
+  #         idle replica (from the capacity profile). Chosen 2026-10-09: on the
+  #         laptop CPU, long prompts are slow even unloaded (NOTES.md).
+  # fixed:  TTFT limit = ttft_ms for every request.
+  mode: scaled
+  ttft_scale: 5
+  ttft_ms: 2000                 # fixed mode only
+  tpot_ms: 100                  # time between output tokens; ~5x the unloaded ~21 ms on the laptop
 
 profiling:                      # `pas profile startup|capacity` (Stage 3)
   profiles_dir: profiles        # machine-readable results: profiles/<hardware>/<model>.yaml (committed)
@@ -110,9 +124,10 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     max_step_s: 360              # 30 requests at 0.1 req/s (the slowest shapes at half load) need ~300 s
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
 
-autoscaler:                     # (Stage 5-6)
-  policy: static                # static | hpa | keda | ewma_ucb | oracle
-  params: {}
+autoscaler:                     # how many replicas to run (Stage 4: static; Stage 5-6: autoscalers)
+  policy: static                # static | hpa | keda | ewma_ucb | oracle (only static so far)
+  params:
+    replicas: 2                 # static: this many replicas for the whole replay
 
 victim_selection:               # which replica to remove on scale-down (Stage 5+)
   policy: kubernetes_default

@@ -24,7 +24,15 @@ from __future__ import annotations
 
 from pydantic import Field
 
-from pas.backends.base import MODEL_MOUNT, BackendParams, ContainerSpec, Metric, ModelServerBackend
+from pas.backends.base import (
+    MODEL_MOUNT,
+    POD_NAME_VAR,
+    BackendParams,
+    ContainerSpec,
+    Metric,
+    ModelServerBackend,
+    StreamChunk,
+)
 
 
 class LlamaCppParams(BackendParams):
@@ -55,6 +63,9 @@ class LlamaCppBackend(ModelServerBackend):
     def max_concurrency(self) -> int:
         return self.params.parallel
 
+    def served_by(self, chunk: StreamChunk) -> str | None:
+        return chunk.model
+
     def tokenize_request(self, text: str) -> tuple[str, dict]:
         return "/tokenize", {"content": text}
 
@@ -68,7 +79,11 @@ class LlamaCppBackend(ModelServerBackend):
             "-m", f"{MODEL_MOUNT}/{self.cfg.model.file}",
             "--host", "0.0.0.0",                        # listen on all interfaces (needed inside a container)
             "--port", str(port),
-            "-a", self.cfg.model.name,                  # model name clients put in requests
+            # Model aliases. llama-server accepts any model name in requests and
+            # always reports its LAST alias in responses (verified on b11382), so
+            # the pod's own name goes last: every response then says which pod
+            # served it (see served_by).
+            "-a", f"{self.cfg.model.name},$({POD_NAME_VAR})",
             "-t", str(p.threads),                       # decode threads
             "-tb", str(p.threads),                      # prefill threads (keep equal: one CPU budget per replica)
             "-np", str(p.parallel),                     # slots = max concurrent requests in the batch

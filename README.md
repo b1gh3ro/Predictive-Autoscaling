@@ -28,13 +28,17 @@ src/pas/
   results.py             results folders: config + environment snapshot (git, power, CPU, model hash)
   prompts.py             unique prompts of an exact token length
   loadgen.py             closed-loop and open-loop (Poisson) load generation
-  profiling/             `pas profile startup|capacity`, and the profile file (profiling/store.py)
+  profiling/             `pas profile startup|capacity`, session check, and the profile file (profiling/store.py)
+  slo.py                 when a request is "too slow" (length-scaled TTFT, TPOT)
+  trace.py               load a window of a recorded trace (BurstGPT)
+  replay.py              `pas replay`: replay a trace window against fixed replicas
   util.py                PasError, run() for shell commands, wait_until() polling
   prom.py                Prometheus HTTP API client
   cli.py                 `pas` command
 tests/                   unit tests (no Docker needed), incl. docs coverage check
 scripts/stage2/          experiment scripts behind the Stage 2 findings
 scripts/stage3/          the Stage 3 measurement batch
+scripts/stage4/          the Stage 4 measurement batch
 profiles/                measured startup and capacity profiles (committed, machine-readable)
 docs/walkthrough/        line-by-line code walkthrough
 data/                    models, traces (gitignored, on the WSL ext4 disk)
@@ -91,6 +95,18 @@ uv run python scripts/stage3/measure_all.py     # both, as used for the Stage 3 
 Each run writes `results/<timestamp>_<kind>_<name>/` (config, environment snapshot, per-request data) and
 updates the machine-readable profile `profiles/<hardware>/<model>.yaml`. Measurements refuse to run on
 battery. `--set cluster.emulated_startup_delay_s=50` emulates a GPU-like slow startup (off by default).
+
+## Stage 4: trace replay
+
+```bash
+uv run pas fetch-trace                          # BurstGPT trace, 52 MB
+uv run pas trace stats                          # describe the configured window
+uv run pas replay --target cluster --set autoscaler.params.replicas=3
+uv run python scripts/stage4/replay_fixed.py    # replays at 1,2,3,4,4,3,2,1 replicas, each with a session check (~3 h)
+```
+
+Every request is judged against the SLO (`slo:` in the config; by default the TTFT limit scales with prompt
+length) and logged with the pod that served it.
 
 ## Documentation
 

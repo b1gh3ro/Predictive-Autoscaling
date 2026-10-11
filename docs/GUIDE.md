@@ -56,8 +56,8 @@ Phase 1 stages:
 |---|---|---|
 | 1 | Repo skeleton, config, llama-server in Docker, one request, metrics | **done** |
 | 2 | kind + Deployment + Service + Prometheus + Grafana | **done** (plus the drain/abort finding) |
-| 3 | Cold-start breakdown and per-replica capacity (load sweep) | **done** (two decisions pending: laptop SLOs, emulated startup delay) |
-| 4 | Trace replayer at fixed replica count | next |
+| 3 | Cold-start breakdown and per-replica capacity (load sweep) | **done** (decided: length-scaled SLOs; experiments with and without emulated 50 s startup) |
+| 4 | Trace replayer at fixed replica count | **code done**; measurement pending (needs AC power) |
 | 5 | KEDA/HPA baselines + one-command experiment runner | |
 | 6 | EWMA-UCB predictive controller | |
 | 7 | First comparison: violations, TTFT percentiles, replica-seconds, plots | |
@@ -125,7 +125,10 @@ worse in our tests.
 | `results.py` | results folders: config + environment snapshot (git, power source, CPU, model hash) |
 | `prompts.py` | unique prompts of an exact token length (via the server's tokenizer) |
 | `loadgen.py` | closed-loop and open-loop (Poisson) load generation; the Stage 4 replayer will reuse it |
-| `profiling/` | `pas profile startup` / `capacity`, and the profile file (`store.py`) |
+| `profiling/` | `pas profile startup` / `capacity`, the session check, and the profile file (`store.py`) |
+| `slo.py` | when a request is "too slow": length-scaled TTFT limits, TPOT limit |
+| `trace.py` | load a window of a recorded trace (BurstGPT): filters, clamping, compression, rate scaling |
+| `replay.py` | `pas replay`: replay a trace window against a fixed replica count |
 | `deploy/manifests.py` | generate the kind config and Kubernetes objects |
 | `deploy/monitoring.py` | Helm values and the Grafana dashboard |
 | `deploy/cluster.py` | `pas cluster up/down/status/render` |
@@ -183,6 +186,15 @@ Measurements (Stage 3; laptop plugged in, Windows power mode "Best performance")
 Raw data goes to `results/<timestamp>_<kind>_<name>/`; summaries to
 `profiles/laptop-cpu/qwen2.5-0.5b-instruct.yaml`, which later stages read.
 
+Trace replay (Stage 4):
+
+    uv run pas fetch-trace                          # BurstGPT, 52 MB
+    uv run pas trace stats                          # rate, burstiness, lengths of the configured window
+    uv run pas replay --target cluster --set autoscaler.params.replicas=3
+    uv run python scripts/stage4/replay_fixed.py    # replays at 1,2,3,4,4,3,2,1 replicas, each with a session check (~3 h)
+
+Each replay judges every request against the SLO (§6, item 11) and records which pod served it.
+
 Web pages (from the Windows browser): Grafana http://localhost:3000/d/pas-llm-serving
 (no login), Prometheus http://localhost:9090.
 
@@ -236,6 +248,14 @@ All numbers are on this laptop. See `NOTES.md` for conditions and dates.
    cause a wrong number, and each is now handled or noted.
 10. **Battery throttling** changes results by 1.5–3×. Always plug in
     (measurements now refuse to run on battery).
+11. **SLOs scale with prompt length** (decided 2026-10-09): a request is too
+    slow if its TTFT exceeds 5× the TTFT of the same prompt length on an idle
+    replica (fitted: 0.19 s + 4.6 ms per prompt token), or its TPOT exceeds
+    100 ms. Under this rule, long prompts fail on TPOT: one request's prefill
+    stalls everyone else's token generation.
+12. **Real traffic is extremely bursty.** BurstGPT's arrivals vary 13× more
+    than random (Poisson) arrivals, and no 20-minute window has the whole
+    trace's mix of request lengths, so every result must name its window.
 
 ## 7. Limits of the laptop testbed (be honest about these)
 
@@ -279,6 +299,7 @@ schema (as `DrainParams` does) so typos fail.
     tests/                   unit tests + docs coverage check
     scripts/stage2/          experiments behind the Stage 2 findings
     scripts/stage3/          the Stage 3 measurement batch
+    scripts/stage4/          the Stage 4 measurement batch (replays at 1-4 replicas)
     scripts/docs_sync.py     keeps walkthrough line numbers in sync
     profiles/                measured startup and capacity profiles (committed, machine-readable)
     docs/GUIDE.md            this document

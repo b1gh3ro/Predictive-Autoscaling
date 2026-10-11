@@ -62,11 +62,13 @@ def test_step_summary_flags_a_lagging_load_generator():
 
 def test_slo_check_without_tpot():
     from pas.profiling.capacity import _meets_slo
+    from pas.slo import SloModel
 
-    cfg = load_config()
-    step = {"ok": 3, "errors": 0, "ttft_s": {"p95": 0.1}, "tpot_s": {"n": 0}}   # 1-token outputs: no TPOT
-    assert _meets_slo(cfg, step)
-    assert not _meets_slo(cfg, {**step, "errors": 1})
+    slo = SloModel(load_config(sets=["slo.mode=fixed"]))
+    entry = {"errors": 0, "ttft_p95_s": 0.1, "tpot_p95_s": float("nan")}   # 1-token outputs: no TPOT
+    assert _meets_slo(slo, 128, entry)
+    assert not _meets_slo(slo, 128, {**entry, "errors": 1})
+    assert not _meets_slo(slo, 128, {"ok": 0, "errors": 5})                  # every request failed
 
 
 def test_fmt_summary_never_uses_scientific_notation_for_large_numbers():

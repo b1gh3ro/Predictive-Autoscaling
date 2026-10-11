@@ -23,6 +23,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from pas.backends import get_backend
+from pas.backends.base import POD_NAME_VAR
 from pas.config import REPO_ROOT, Config
 
 APP = "llm-server"   # label shared by Deployment, Service and PodMonitor
@@ -162,7 +163,11 @@ def llm_manifests(cfg: Config) -> list[dict]:
                         # matches the "image pre-pulled" cold-start condition.
                         "imagePullPolicy": "IfNotPresent",
                         "args": spec.args,
-                        "env": [{"name": k, "value": v} for k, v in spec.env.items()],
+                        "env": [
+                            # The downward API: Kubernetes fills in the pod's own name.
+                            {"name": POD_NAME_VAR, "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                            *({"name": k, "value": v} for k, v in spec.env.items()),
+                        ],
                         "ports": [{"name": "http", "containerPort": spec.port}],
                         "resources": {"requests": resources, "limits": resources},
                         # Readiness gates traffic: the Service only sends

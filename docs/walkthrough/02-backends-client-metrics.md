@@ -53,9 +53,9 @@ def get_backend(cfg: Config) -> ModelServerBackend:
 
 ## `src/pas/backends/base.py`
 
-**What this file is for.** It defines what a "backend" (one LLM server implementation: llama.cpp now, vLLM/SGLang later) must provide, plus the shared data types: canonical metric names (`Metric`), how to run a replica (`ContainerSpec`), one parsed streaming chunk (`StreamChunk`), and the base for per-backend config schemas (`BackendParams`). It also holds behavior that is identical across OpenAI-compatible servers: building the completion request, parsing the SSE stream, the Kubernetes preStop drain script, and translating metric names.
+**What this file is for.** It defines what a "backend" (one LLM server implementation: llama.cpp now, vLLM/SGLang later) must provide, plus the shared data types: canonical metric names (`Metric`), how to run a replica (`ContainerSpec`), one parsed streaming chunk (`StreamChunk`), and the base for per-backend config schemas (`BackendParams`). It also holds behavior that is identical across OpenAI-compatible servers: building the completion request, parsing the SSE stream, the Kubernetes preStop drain script, and translating metric names, plus the name of the environment variable that tells each replica its own name (`POD_NAME_VAR`) and a hook for finding out which replica answered a request (`served_by`).
 
-**Where it fits.** `llamacpp.py` subclasses `ModelServerBackend` and `BackendParams`. `client.py` uses `completion_request` and `parse_sse_line`. `prompts.py` uses `tokenize_request` and `token_count` to build prompts of an exact token length, and `profiling/startup.py` uses `startup_log_markers` (Stage 3). `deploy/manifests.py` uses `container_spec()` for the Deployment and `drain_script()` for the preStop hook (only when `request_action.policy` is `drain`). `cli.py` uses `container_spec()` for `docker run`, and `canonical_metrics()` plus `Metric` in `pas smoke`. `deploy/monitoring.py` builds dashboard queries from `metric_map` and `max_concurrency`. `tests/test_drain_script.py` executes the generated drain script under `sh`.
+**Where it fits.** `llamacpp.py` subclasses `ModelServerBackend` and `BackendParams`. `client.py` uses `completion_request` and `parse_sse_line`. `prompts.py` uses `tokenize_request` and `token_count` to build prompts of an exact token length, and `profiling/startup.py` uses `startup_log_markers` (Stage 3). `deploy/manifests.py` uses `container_spec()` for the Deployment and `drain_script()` for the preStop hook (only when `request_action.policy` is `drain`). `cli.py` uses `container_spec()` for `docker run`, and `canonical_metrics()` plus `Metric` in `pas smoke`. `client.py` calls `served_by()` on every chunk, and `POD_NAME_VAR` is shared by `llamacpp.py`, `cli.py` (`pas serve`) and `deploy/manifests.py` (Stage 4). `deploy/monitoring.py` builds dashboard queries from `metric_map` and `max_concurrency`. `tests/test_drain_script.py` executes the generated drain script under `sh`.
 
 ### Lines 1–18: module docstring
 
@@ -109,7 +109,22 @@ MODEL_MOUNT = "/models"   # directory inside the container where the weights are
 - `from pas.config import Config`: the config type for annotations and `__init__`.
 - `MODEL_MOUNT = "/models"`: the directory inside the container where the model weights are mounted (by `docker run -v` in `cli.py` and by a volume in the Kubernetes manifests). A module constant so the launch flags (`-m /models/<file>`) and the mount point cannot disagree.
 
-### Lines 34–47: `Metric`, the canonical metric names
+### Lines 32–36: `POD_NAME_VAR`, each replica knows its own name
+
+```python
+# In Kubernetes, every replica's environment has this variable set to its pod
+# name (via the downward API), and "$(POD_NAME)" in container args is replaced
+# by it. `pas serve` has no such variable; it replaces "$(POD_NAME)" in the
+# args with the container name itself before calling docker.
+POD_NAME_VAR = "POD_NAME"
+```
+
+- Why this exists (Stage 4): when a trace is replayed through a Kubernetes Service against several replicas, the Service picks a pod for each connection and the client never learns which one. To study load imbalance (and later, which replica to remove on scale-down) every request result should say which replica served it. The first step is that every replica knows its own name.
+- `POD_NAME_VAR = "POD_NAME"` is the name of the environment variable (a name=value setting every process inherits from whoever started it) that holds the replica's name. One constant, imported by every file that sets or uses it, so the spelling cannot drift.
+- The comment explains who sets it. In Kubernetes, `deploy/manifests.py` uses the *downward API* (a Kubernetes feature that passes facts about a pod, such as its name, into its own containers) to set it to the pod name, e.g. `llm-server-7d9c...-x2k4p`. Under `pas serve` there is no Kubernetes and no such environment variable: `cli.py` replaces the `$(POD_NAME)` text in the arguments with the container name `pas-local` directly before calling docker. Nothing in the local container reads the variable, so it does not need to exist there.
+- `$(NAME)` in a container's arguments is Kubernetes syntax: before starting the container, Kubernetes replaces it with the value of the environment variable `NAME`. Docker does not do this, so `pas serve` performs the same replacement itself. That is how `llamacpp.py` can put the pod name into llama-server's command line without knowing it in advance.
+
+### Lines 39–52: `Metric`, the canonical metric names
 
 ```python
 class Metric(StrEnum):
@@ -138,7 +153,7 @@ class Metric(StrEnum):
 - `PREEMPTIONS_TOTAL`: counter: requests evicted from the KV cache to make room (vLLM does this under memory pressure).
 - The comments mark counters with `_total`, matching the Prometheus naming convention; `pas smoke` in `cli.py` relies on that suffix to decide whether to print a delta.
 
-### Lines 50–64: `ContainerSpec`
+### Lines 55–69: `ContainerSpec`
 
 ```python
 @dataclass
@@ -168,7 +183,7 @@ class ContainerSpec:
 - `model_mount: str = MODEL_MOUNT`: where the weights directory is mounted.
 - `env: dict[str, str] = field(default_factory=dict)`: environment variables. A plain `= {}` default is rejected by dataclasses because one dict would be shared by every instance; `default_factory=dict` calls `dict()` to make a fresh one for each instance.
 
-### Lines 67–81: `StreamChunk`
+### Lines 72–87: `StreamChunk`
 
 ```python
 @dataclass
@@ -186,6 +201,7 @@ class StreamChunk:
     completion_tokens: int | None = None   # only present on the final usage chunk
     prompt_tokens: int | None = None
     is_token: bool = False                 # chunk carries newly generated token(s)
+    model: str | None = None               # the response's "model" field (see served_by)
 ```
 
 - A dataclass for one parsed *server-sent event* (SSE). With `"stream": true`, the server keeps the HTTP response open and writes lines like `data: {...json...}` as tokens are produced, ending with `data: [DONE]`.
@@ -195,9 +211,10 @@ class StreamChunk:
 - `finish_reason: str | None = None`: set on the closing chunk, e.g. `"length"` (hit `max_tokens`) or `"stop"`. `str | None` means "a string or None".
 - `completion_tokens` / `prompt_tokens`: exact token counts, present only on the final usage chunk.
 - `is_token: bool = False`: whether the chunk carries newly generated token(s); `client.py` records a timestamp only for those.
+- `model: str | None = None` (Stage 4): the `"model"` field of the JSON chunk. OpenAI-compatible servers put the model name in every chunk; llama.cpp is set up so that this name is the pod's name (see `llamacpp.py`), and `served_by()` reads it from here.
 - All fields have defaults, so `StreamChunk()` is valid and the parser fills fields in afterwards.
 
-### Lines 84–87: `BackendParams`
+### Lines 90–93: `BackendParams`
 
 ```python
 class BackendParams(BaseModel):
@@ -209,7 +226,7 @@ class BackendParams(BaseModel):
 - A pydantic `BaseModel` that each backend subclasses to declare its `backend.params` schema (llama.cpp: threads, parallel, ctx_size, cache_prompt).
 - `model_config = ConfigDict(extra="forbid")`: pydantic's class-level settings. (The name `model_config` is pydantic's, meaning "config of this data model", unrelated to the LLM.) `extra="forbid"` makes unknown keys a validation error, so `parralel: 4` fails loudly instead of being ignored, as in the main config.
 
-### Lines 90–104: `ModelServerBackend` class attributes and constructor
+### Lines 96–110: `ModelServerBackend` class attributes and constructor
 
 ```python
 class ModelServerBackend(ABC):
@@ -237,7 +254,7 @@ class ModelServerBackend(ABC):
 - `def __init__(self, cfg: Config):` stores the config on the instance.
 - `self.params = self.Params.model_validate(cfg.backend.params)`: in the config, `backend.params` is a free-form dict (the main schema cannot know each backend's keys). `model_validate` checks that dict against this backend's schema and returns a typed object, so later code writes `self.params.parallel` with a guaranteed `int >= 1`. `self.Params` looks up the class attribute, which resolves to the subclass's schema.
 
-### Lines 106–113: the two abstract members
+### Lines 112–119: the two abstract members
 
 ```python
     @abstractmethod
@@ -254,7 +271,7 @@ class ModelServerBackend(ABC):
 - `@property` then `@abstractmethod` on `max_concurrency`: `@property` makes a method read like an attribute (`backend.max_concurrency`, no parentheses). Stacking `@abstractmethod` under it makes the property mandatory. The order matters: `@property` must be outermost.
 - `max_concurrency` is the most requests one replica processes at once (its batch limit); anything beyond is queued. `deploy/monitoring.py` uses it to draw the "slots" line on the dashboard.
 
-### Lines 115–121: the tokenizer pair (Stage 3)
+### Lines 121–127: the tokenizer pair (Stage 3)
 
 ```python
     @abstractmethod
@@ -271,7 +288,7 @@ class ModelServerBackend(ABC):
 - `token_count(response)` reads the token count out of the server's JSON answer, because each server's answer looks different.
 - They are `@abstractmethod` without a shared default because there is no standard endpoint: llama.cpp has `/tokenize`, vLLM has its own. A backend that forgets them cannot be instantiated at all, so the gap shows up at config load (`load_config` creates the backend once), not halfway through a profile.
 
-### Lines 123–139: `completion_request`
+### Lines 129–145: `completion_request`
 
 ```python
     def completion_request(self, prompt: str, max_tokens: int, ignore_eos: bool = True) -> tuple[str, dict]:
@@ -304,7 +321,7 @@ class ModelServerBackend(ABC):
 - `"ignore_eos": ignore_eos`: not part of the OpenAI spec, but llama.cpp and vLLM both accept it.
 - `return "/v1/completions", body`: a tuple without parentheses. With the default config, `completion_request("hi", 4)` returns `('/v1/completions', {'model': 'qwen2.5-0.5b-instruct', 'prompt': 'hi', 'max_tokens': 4, 'temperature': 0.0, 'stream': True, 'stream_options': {'include_usage': True}, 'ignore_eos': True})`.
 
-### Lines 141–153: `parse_sse_line`, first half
+### Lines 147–159: `parse_sse_line`, first half
 
 ```python
     def parse_sse_line(self, line: str) -> StreamChunk | None:
@@ -315,7 +332,7 @@ class ModelServerBackend(ABC):
         if payload == "[DONE]":
             return StreamChunk(done=True)
         obj = json.loads(payload)
-        chunk = StreamChunk()
+        chunk = StreamChunk(model=obj.get("model"))
         if obj.get("choices"):
             c = obj["choices"][0]
             chunk.text = c.get("text", "")
@@ -327,12 +344,12 @@ class ModelServerBackend(ABC):
 - `payload = line[5:].strip()`: slice off the 5 characters `data:` and surrounding whitespace (the space after the colon is optional in SSE).
 - `if payload == "[DONE]": return StreamChunk(done=True)`: the OpenAI-style end-of-stream sentinel.
 - `obj = json.loads(payload)`: decode the JSON object.
-- `chunk = StreamChunk()`: start with all defaults.
+- `chunk = StreamChunk(model=obj.get("model"))`: start with all defaults except `model`, copied from the JSON (`None` if the server did not send one).
 - `if obj.get("choices"):` the usage-only final chunk can have an empty `choices` list; `.get` returns `None` if the key is missing, and an empty list is falsy, so both skip this block.
 - `c = obj["choices"][0]`: one prompt per request, so only the first choice matters.
 - `chunk.text = c.get("text", "")` and `chunk.finish_reason = c.get("finish_reason")`: copy the fields, tolerating their absence.
 
-### Lines 154–162: `parse_sse_line`, deciding "is this a token?"
+### Lines 160–168: `parse_sse_line`, deciding "is this a token?"
 
 ```python
             # The text can be "" for a real token (part of a multi-byte UTF-8
@@ -351,7 +368,7 @@ class ModelServerBackend(ABC):
 - `if obj.get("usage"):` the final chunk carries `{"usage": {"completion_tokens": N, "prompt_tokens": M}}`; copy both counts.
 - `return chunk`.
 
-### Lines 164–186: `drain_script` signature and docstring
+### Lines 170–192: `drain_script` signature and docstring
 
 ```python
     def drain_script(self, settle_s: float = 3, poll_s: float = 1) -> str:
@@ -384,7 +401,7 @@ class ModelServerBackend(ABC):
 - `settle_s`: when a pod starts terminating it is removed from the Service, but kube-proxy (the node component that routes Service traffic) needs a moment to stop sending it new connections. Sleeping first avoids declaring "idle" just before a late request arrives.
 - Fail-safe rules: ending a drain early silently turns it into an abort while results are still labelled "drain", corrupting the study. So: only curl exit code 7 ("connection refused") means the server is gone; any other failure is retried. A missing metric counts as BUSY: a renamed metric makes the drain wait until Kubernetes kills the pod at the grace period, which is visible in events, rather than ending instantly. Labelled series (vLLM style `name{model_name="..."} 3`) are summed. These rules came from the code review recorded in NOTES.md (findings 1 and 2).
 
-### Lines 187–197: metric names and the awk program
+### Lines 193–203: metric names and the awk program
 
 ```python
         spec = self.container_spec()
@@ -411,7 +428,7 @@ class ModelServerBackend(ABC):
 - Rule 3, `END { if (f) print int(s) }`: runs after the last line. Print only if the metric was found; otherwise print nothing (that empty output is how "missing" reaches the shell). `int(s)` truncates to an integer because the shell test `[ "$r" -eq 0 ]` only compares integers and would error on `0.0`.
 - The awk program is wrapped in single quotes in the shell so `$0` and `$1` inside it are not expanded by the shell.
 
-### Lines 198–210: the shell script itself
+### Lines 204–216: the shell script itself
 
 ```python
         return f"""\
@@ -442,7 +459,23 @@ done
 - The closing `"""` ends the string with a final newline.
 - `tests/test_drain_script.py` runs exactly this script with `sh -c`, putting a fake `curl` first on `PATH` that replays scripted exit codes and bodies, to check waiting, retries on 22/28, exit on 7, label summing, float formats, and missing-metric-is-busy. NOTES.md records that the server image uses `mawk`, and the script parses correctly there too.
 
-### Lines 212–214: `canonical_metrics`
+### Lines 218–224: `served_by`, which replica answered
+
+```python
+    def served_by(self, chunk: StreamChunk) -> str | None:
+        """Which replica produced this response, if the backend can tell (None = unknown).
+
+        Through a Kubernetes Service the client can't see which pod answered;
+        each backend needs its own trick to reveal it.
+        """
+        return None
+```
+
+- `served_by(chunk)` (Stage 4) returns the name of the replica that produced a streamed response, or `None` when the backend has no way to tell. `client.py` calls it for every chunk and stores the first non-`None` answer in `RequestResult.served_by`.
+- The docstring says why this is a per-backend method. A Kubernetes Service forwards each connection to some pod, and the HTTP response carries no standard field naming that pod. Each server needs its own trick: llama.cpp reports a configurable model alias (see `llamacpp.py`); vLLM in Phase 2 may need another one (for example a response header).
+- The default `return None` is honest: unknown, rather than a guess. Analysis code must accept `None`.
+
+### Lines 226–228: `canonical_metrics`
 
 ```python
     def canonical_metrics(self, samples: dict[str, float]) -> dict[Metric, float]:
@@ -455,7 +488,7 @@ done
 
 ### Design notes
 
-- The split is: what differs between servers is abstract or a class attribute (`container_spec`, `max_concurrency`, `tokenize_request`, `token_count`, `metric_map`, `Params`, `startup_log_markers`); what is the same for OpenAI-compatible servers has a default implementation (`completion_request`, `parse_sse_line`, `drain_script`, `canonical_metrics`). A vLLM module overrides only what is truly different.
+- The split is: what differs between servers is abstract or a class attribute (`container_spec`, `max_concurrency`, `tokenize_request`, `token_count`, `metric_map`, `Params`, `startup_log_markers`); what is the same for OpenAI-compatible servers has a default implementation (`completion_request`, `parse_sse_line`, `drain_script`, `canonical_metrics`, and `served_by`, whose default is "unknown"). A vLLM module overrides only what is truly different.
 - The drain script is built from canonical names, so vLLM reuses it unchanged; NOTES.md notes that whether vLLM drains on its own on SIGTERM still has to be checked in Phase 2.
 - Fail-safe over fail-fast in the drain: the costly failure is an early "idle" that silently corrupts results, so every doubtful case (timeouts, HTTP errors, missing metric) is treated as busy. The worst case becomes a visible kill at `drain_timeout_s`.
 - Pitfalls: `int(s)` truncates, so a fractional gauge below 1 would read as 0 (fine for request counts, which are whole numbers). `metric_map` is a mutable class attribute; subclasses must *assign* their own dict, never mutate the base one. The drain needs `curl`, `awk` and `sh` inside the server image.
@@ -465,7 +498,7 @@ done
 
 **What this file is for.** The concrete backend for llama.cpp's `llama-server`, used on the laptop (CPU). It declares the llama.cpp-specific params schema, names the log lines that mark its startup phases, maps canonical metrics to llama.cpp's metric names, says how to ask the server to count tokens, and builds the command line for one replica.
 
-**Where it fits.** Created only by `get_backend` in `backends/__init__.py`. It imports `MODEL_MOUNT`, `BackendParams`, `ContainerSpec`, `Metric` and `ModelServerBackend` from `base.py`. Its values come from the `backend:` and `model:` sections of `configs/base.yaml`. Its `ContainerSpec` feeds `pas serve` (`cli.py`) and the Kubernetes Deployment (`deploy/manifests.py`).
+**Where it fits.** Created only by `get_backend` in `backends/__init__.py`. It imports `MODEL_MOUNT`, `POD_NAME_VAR`, `BackendParams`, `ContainerSpec`, `Metric`, `ModelServerBackend` and `StreamChunk` from `base.py`. Its values come from the `backend:` and `model:` sections of `configs/base.yaml`. Its `ContainerSpec` feeds `pas serve` (`cli.py`) and the Kubernetes Deployment (`deploy/manifests.py`).
 
 ### Lines 1–21: module docstring (how llama-server serves many users)
 
@@ -498,21 +531,29 @@ Limitations compared with vLLM, verified on build b11382:
 - A request arriving while all slots are busy is *deferred* (queued), so `llamacpp:requests_deferred` is the queue-depth signal.
 - Limitations verified on build b11382: no KV-usage gauge, no preemption counter, no server-side TTFT/TPOT histograms. Latency is measured client-side (`client.py`), which also includes network and queueing time.
 
-### Lines 23–27: imports
+### Lines 23–35: imports
 
 ```python
 from __future__ import annotations
 
 from pydantic import Field
 
-from pas.backends.base import MODEL_MOUNT, BackendParams, ContainerSpec, Metric, ModelServerBackend
+from pas.backends.base import (
+    MODEL_MOUNT,
+    POD_NAME_VAR,
+    BackendParams,
+    ContainerSpec,
+    Metric,
+    ModelServerBackend,
+    StreamChunk,
+)
 ```
 
 - `from __future__ import annotations`: lazy annotations, as in `base.py`.
 - `from pydantic import Field`: `Field(ge=1)` adds a constraint, "greater than or equal to 1".
-- The `base.py` import brings in everything this backend builds on.
+- The `base.py` import brings in everything this backend builds on. It grew to seven names in Stage 4 (`POD_NAME_VAR` and `StreamChunk` are new), so it is written one name per line inside parentheses: parentheses let a Python statement span several lines, and one name per line keeps future diffs to one line each (this is the layout the `ruff` formatter produces).
 
-### Lines 30–34: `LlamaCppParams`
+### Lines 38–42: `LlamaCppParams`
 
 ```python
 class LlamaCppParams(BackendParams):
@@ -528,7 +569,7 @@ class LlamaCppParams(BackendParams):
 - `ctx_size: int = Field(ge=1)`: total KV-cache tokens shared by all slots.
 - `cache_prompt: bool`: whether to reuse the KV of earlier prompts (prefix caching). Required, no default.
 
-### Lines 37–46: class header and `startup_log_markers`
+### Lines 45–54: class header and `startup_log_markers`
 
 ```python
 class LlamaCppBackend(ModelServerBackend):
@@ -551,7 +592,7 @@ class LlamaCppBackend(ModelServerBackend):
 - `("context_init", "llama_server: model loaded")`: creating the inference context: worker threads, allocating the KV cache (`ctx_size` tokens), and a warm-up pass through the model.
 - `("http_start", "llama_server: listening on")`: the HTTP server is open. After this the readiness probe can succeed, and the profiler measures the remaining gap until Kubernetes marks the pod Ready separately.
 
-### Lines 47–52: `metric_map`
+### Lines 55–60: `metric_map`
 
 ```python
     metric_map = {
@@ -564,7 +605,7 @@ class LlamaCppBackend(ModelServerBackend):
 
 - `metric_map`: `RUNNING` is `llamacpp:requests_processing`, `WAITING` is `llamacpp:requests_deferred`, the two token counters are `llamacpp:prompt_tokens_total` and `llamacpp:tokens_predicted_total`. `KV_USAGE` and `PREEMPTIONS_TOTAL` are deliberately absent (llama.cpp does not expose them), and `pas smoke` prints them as "not exposed".
 
-### Lines 54–56: `max_concurrency`
+### Lines 62–64: `max_concurrency`
 
 ```python
     @property
@@ -574,7 +615,16 @@ class LlamaCppBackend(ModelServerBackend):
 
 - Implements the abstract property: one replica runs at most `parallel` requests at once (its slot count). `tests/test_util_and_backend.py` checks that `--set backend.params.parallel=6` gives `max_concurrency == 6`.
 
-### Lines 58–62: `tokenize_request` and `token_count`
+### Lines 66–67: `served_by`
+
+```python
+    def served_by(self, chunk: StreamChunk) -> str | None:
+        return chunk.model
+```
+
+- Overrides the base class's "unknown" default. For llama.cpp the replica's name is simply the chunk's `"model"` field, because `container_spec()` below makes the pod name the alias llama-server reports in every response.
+
+### Lines 69–73: `tokenize_request` and `token_count`
 
 ```python
     def tokenize_request(self, text: str) -> tuple[str, dict]:
@@ -587,7 +637,7 @@ class LlamaCppBackend(ModelServerBackend):
 - Implements the two abstract tokenizer methods (Stage 3). llama-server has a `/tokenize` endpoint: you POST `{"content": "some text"}` and it answers `{"tokens": [id, id, ...]}`, the list of token IDs the model's tokenizer produced. It is the same tokenizer the server uses for prompts, so a count from here matches what the server will actually process.
 - `tokenize_request` returns that path and body; `token_count` returns the length of the `"tokens"` list. A missing key raises `KeyError`, which would mean the server answered something unexpected, so failing loudly is right.
 
-### Lines 64–80: `container_spec`, the command line
+### Lines 75–95: `container_spec`, the command line
 
 ```python
     def container_spec(self) -> ContainerSpec:
@@ -597,7 +647,11 @@ class LlamaCppBackend(ModelServerBackend):
             "-m", f"{MODEL_MOUNT}/{self.cfg.model.file}",
             "--host", "0.0.0.0",                        # listen on all interfaces (needed inside a container)
             "--port", str(port),
-            "-a", self.cfg.model.name,                  # model name clients put in requests
+            # Model aliases. llama-server accepts any model name in requests and
+            # always reports its LAST alias in responses (verified on b11382), so
+            # the pod's own name goes last: every response then says which pod
+            # served it (see served_by).
+            "-a", f"{self.cfg.model.name},$({POD_NAME_VAR})",
             "-t", str(p.threads),                       # decode threads
             "-tb", str(p.threads),                      # prefill threads (keep equal: one CPU budget per replica)
             "-np", str(p.parallel),                     # slots = max concurrent requests in the batch
@@ -613,7 +667,7 @@ class LlamaCppBackend(ModelServerBackend):
 - `"-m", f"{MODEL_MOUNT}/{self.cfg.model.file}"`: path to the GGUF weights file inside the container.
 - `"--host", "0.0.0.0"`: listen on all network interfaces. The default `127.0.0.1` would only accept connections from inside the container itself, so port mapping and Kubernetes traffic would fail.
 - `"--port", str(port)`: arguments must be strings for the command line, hence `str(...)`.
-- `"-a", self.cfg.model.name`: the model alias that requests put in their `"model"` field.
+- The four comment lines and `"-a", f"{self.cfg.model.name},$({POD_NAME_VAR})"` set the model *aliases*, a comma-separated list of names for the loaded model. The result is e.g. `qwen2.5-0.5b-instruct,$(POD_NAME)`; Kubernetes (or `pas serve`) replaces `$(POD_NAME)` with the replica's name before llama-server starts (see `POD_NAME_VAR` in `base.py`). The comment records a behaviour checked by hand on build b11382: llama-server accepts any model name in requests, and it writes its *last* alias into the `"model"` field of every response. Putting the pod name last therefore makes every response name the pod that served it, which `served_by()` reads. This relies on undocumented behaviour of one build, one more reason the image is pinned; a new build must be re-checked (a replay would then show `served_by` as the model name instead of pod names).
 - `"-t"` and `"-tb"`: threads for decode and for prefill (batch) work, kept equal so a replica has one CPU budget.
 - `"-np", str(p.parallel)`: slot count.
 - `"-c", str(p.ctx_size)`: total KV-cache tokens.
@@ -622,7 +676,7 @@ class LlamaCppBackend(ModelServerBackend):
 - `"--no-webui"`: skip the built-in chat web page.
 - `"--cache-ram", "0"`: disable the host-RAM prompt cache, whose default 8 GiB would exceed the pod memory limit.
 
-### Lines 81–90: optional flag and the returned spec
+### Lines 96–105: optional flag and the returned spec
 
 ```python
         if not p.cache_prompt:
@@ -645,6 +699,7 @@ class LlamaCppBackend(ModelServerBackend):
 
 - Everything llama.cpp-specific lives in this one file; a vLLM backend would be a sibling module with its own params, metric map and command line.
 - Pinning the image tag and validating params strictly follows the project rule that every result must be reproducible from its saved config.
+- Identifying the serving pod through the model alias is a trick, not an API: it costs nothing per request and needs no proxy, but it depends on the alias behaviour of b11382.
 - Pitfall: llama.cpp metric names have changed between builds before; if a rename happens, `pas smoke` shows the metric as missing and the drain script waits (busy) instead of ending early, which is the intended fail-safe.
 - The missing KV-usage gauge matters for later stages: a laptop controller cannot use KV pressure as a signal, while a vLLM one can. Code must handle the metric being absent.
 
@@ -652,7 +707,7 @@ class LlamaCppBackend(ModelServerBackend):
 
 **What this file is for.** Sends one streaming completion request and measures its latency from the client side: TTFT, TPOT and end-to-end time, plus the arrival time of every token chunk. It records partial results for failed requests, because "how much was received before it broke" is data.
 
-**Where it fits.** `cli.py` (`pas smoke`) calls `stream_completion` on a single shared connection. `scripts/stage2/load_spread.py` and `scripts/stage2/scaledown_inflight.py` call `complete_on_new_connection` for many concurrent requests. The Stage 4 replayer will reuse it for every request. It uses the backend's `completion_request` and `parse_sse_line` from `base.py`, and the `httpx` HTTP library.
+**Where it fits.** `cli.py` (`pas smoke`) calls `stream_completion` on a single shared connection. `scripts/stage2/load_spread.py` and `scripts/stage2/scaledown_inflight.py` call `complete_on_new_connection` for many concurrent requests. The Stage 4 replayer uses it for every request, through `loadgen.open_loop`. It calls the backend's `served_by()` on each chunk. It uses the backend's `completion_request` and `parse_sse_line` from `base.py`, and the `httpx` HTTP library.
 
 ### Lines 1–12: module docstring (latency definitions)
 
@@ -696,7 +751,7 @@ REQUEST_TIMEOUT_S = 300   # one request may legitimately take minutes (long outp
 - `ModelServerBackend`: for the type annotation; the client is backend-agnostic.
 - `REQUEST_TIMEOUT_S = 300`: one request may legitimately take minutes on CPU (long outputs). `cli.py` imports it too, so there is one value.
 
-### Lines 26–41: `RequestResult`
+### Lines 26–42: `RequestResult`
 
 ```python
 @dataclass
@@ -708,6 +763,7 @@ class RequestResult:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
+    served_by: str | None = None   # replica that answered, if the backend can tell
     text: str = ""            # the generated output
     # Arrival time (relative to send) of every streamed chunk that carried a token.
     chunk_times_s: list[float] = field(default_factory=list)
@@ -721,12 +777,13 @@ class RequestResult:
 - `ttft_s`, `tpot_s`, `e2e_s`: the three latencies, in seconds.
 - `prompt_tokens`, `completion_tokens`: exact counts from the server's usage chunk.
 - `finish_reason`: e.g. `"length"`.
+- `served_by` (Stage 4): the name of the replica that answered (the pod name for llama.cpp), or `None` if the backend cannot tell or no chunk arrived. Trace replays use it to see how the Service spread requests across replicas.
 - `text`: the generated output, concatenated from chunks.
 - `chunk_times_s: list[float] = field(default_factory=list)`: arrival time (relative to send) of every token-carrying chunk. Same mutable-default rule as `ContainerSpec.env`.
 - `error`: a message when something went wrong.
 - `to_dict` returns `asdict(self)`, a JSON-friendly dict for saving results.
 
-### Lines 44–55: `stream_completion` signature and start time
+### Lines 45–56: `stream_completion` signature and start time
 
 ```python
 async def stream_completion(
@@ -749,7 +806,7 @@ async def stream_completion(
 - `res = RequestResult(ok=False)`: pessimistic start; `ok` becomes true only at the very end.
 - The comment and `t0 = time.perf_counter()`: `perf_counter` is a high-resolution *monotonic* clock: it never jumps backwards. Wall-clock time (`time.time()`) can be adjusted by NTP mid-request and produce wrong or negative durations. Only differences of `perf_counter` values are meaningful.
 
-### Lines 56–61: open the stream and handle HTTP errors
+### Lines 57–62: open the stream and handle HTTP errors
 
 ```python
     try:
@@ -766,7 +823,7 @@ async def stream_completion(
 - `res.error = f"HTTP {r.status_code}: {(await r.aread())[:200]!r}"`: `await r.aread()` reads the rest of the body as bytes, `[:200]` keeps the first 200 bytes, `!r` shows them with `repr()`.
 - `res.e2e_s = time.perf_counter() - t0` and `return res`: record when it failed and return with `ok=False`.
 
-### Lines 62–76: read the stream
+### Lines 63–78: read the stream
 
 ```python
             async for line in r.aiter_lines():
@@ -776,6 +833,7 @@ async def stream_completion(
                 now = time.perf_counter() - t0
                 if chunk.is_token:
                     res.chunk_times_s.append(now)
+                res.served_by = res.served_by or backend.served_by(chunk)
                 res.text += chunk.text
                 if chunk.finish_reason:
                     res.finish_reason = chunk.finish_reason
@@ -790,12 +848,13 @@ async def stream_completion(
 - `chunk = backend.parse_sse_line(line)`, and `continue` for lines that are not `data:` events (blank separators).
 - `now = time.perf_counter() - t0`: time since the request was sent.
 - `if chunk.is_token: res.chunk_times_s.append(now)`: record a timestamp only for chunks carrying generated tokens, so the closing and usage chunks do not distort TTFT/TPOT.
+- `res.served_by = res.served_by or backend.served_by(chunk)`: ask the backend which replica produced this chunk, but keep the first answer once there is one. `a or b` evaluates to `a` if `a` is truthy, otherwise to `b`, so after the first chunk that names a replica the backend's answer is no longer used (all chunks of one response come from the same replica anyway).
 - `res.text += chunk.text`: build the output text.
 - `if chunk.finish_reason:` remember why generation stopped.
 - `if chunk.completion_tokens is not None:` copy the exact token counts from the usage chunk. `is not None` (not just truthiness) so a legitimate `0` would still be copied.
 - `if chunk.done: break`: stop on `[DONE]`.
 
-### Lines 77–84: network failure mid-request
+### Lines 79–86: network failure mid-request
 
 ```python
     except httpx.HTTPError as e:
@@ -814,7 +873,7 @@ async def stream_completion(
 - `res.e2e_s = ...`: elapsed time until the failure. NOTES.md's corrected abort result (connections closing at t = 34.3 s = 4 s + 30 s grace) came from this field.
 - If any tokens arrived, `ttft_s` is the first one; then return with `ok=False`.
 
-### Lines 85–97: finalize a completed stream
+### Lines 87–99: finalize a completed stream
 
 ```python
     res.e2e_s = time.perf_counter() - t0
@@ -839,7 +898,7 @@ async def stream_completion(
 - `if n > 1: res.tpot_s = (res.chunk_times_s[-1] - res.chunk_times_s[0]) / (n - 1)`: TPOT needs at least two tokens. `[-1]` is the last element.
 - `res.ok = True` and `return res`: success only if the server sent a finish reason.
 
-### Lines 100–109: `complete_on_new_connection`
+### Lines 102–111: `complete_on_new_connection`
 
 ```python
 async def complete_on_new_connection(base_url: str, backend: ModelServerBackend,

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -111,18 +111,24 @@ class ClusterCfg(_Strict):
 
 class TraceCfg(_Strict):
     name: str
+    url: str
     path: str
-    window_start_s: float
-    window_duration_s: float
-    time_compression: float
-    rate_scale: float
-    max_input_tokens: int
-    max_output_tokens: int
+    window_start_s: float = Field(ge=0)
+    window_duration_s: float = Field(gt=0)
+    time_compression: float = Field(gt=0)
+    rate_scale: float = Field(gt=0)
+    duplicate_jitter_s: float = Field(ge=0)
+    skip_failed: bool
+    models: list[str]
+    max_input_tokens: int = Field(ge=1)
+    max_output_tokens: int = Field(ge=1)
 
 
 class SloCfg(_Strict):
-    ttft_ms: float
-    tpot_ms: float
+    mode: Literal["scaled", "fixed"]
+    ttft_scale: float = Field(gt=0)
+    ttft_ms: float = Field(gt=0)
+    tpot_ms: float = Field(gt=0)
 
 
 class StartupProfilingCfg(_Strict):

@@ -19,6 +19,7 @@ profile file hold the summaries.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Coroutine
 
@@ -27,10 +28,11 @@ import httpx
 from pas.backends import get_backend
 from pas.config import Config, server_url
 from pas.deploy.cluster import apply_model_server, cluster_exists, wait_settled
-from pas.loadgen import closed_loop, open_loop, poisson_arrivals, step_summary
+from pas.loadgen import closed_loop, open_loop, poisson_arrivals, same_shape, step_summary
 from pas.profiling.store import update_profile
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
+from pas.slo import SloModel
 from pas.util import PasError
 
 NAN = float("nan")      # shown for TPOT when a step has none (1-token outputs have no gaps between tokens)
@@ -55,16 +57,52 @@ def _compact(step: dict, min_requests: int) -> dict:
     }
 
 
-def _meets_slo(cfg: Config, step: dict) -> bool:
-    """p95 TTFT and p95 TPOT within the SLO, and no errors.
+def mix_slo(cfg: Config, mix: dict) -> SloModel:
+    """The SLO for one request shape. In scaled mode its idle TTFT is this shape's own
+    concurrency-1 median, measured in the same sweep."""
+    if cfg.slo.mode != "scaled":
+        return SloModel(cfg)
+    idle = next((c.get("ttft_p50_s") for c in mix["closed_loop"] if c["concurrency"] == 1), None)
+    if idle is None:
+        raise PasError(f"shape with {mix['input_tokens']} prompt tokens has no concurrency-1 TTFT "
+                       "(every request failed?); the scaled SLO needs it as the idle reference")
+    return SloModel(cfg, [(mix["input_tokens"], idle)])
 
-    TPOT is undefined for 1-token outputs (no gaps between tokens); then only TTFT is checked.
+
+def _meets_slo(slo: SloModel, input_tokens: int, entry: dict) -> bool:
+    """A step (compact entry) meets the SLO if p95 TTFT and p95 TPOT are within the limits and nothing failed.
+
+    TPOT is undefined for 1-token outputs (no gaps between tokens; stored as NaN); then only TTFT is checked.
     """
-    if step.get("ok", 0) == 0 or step["errors"]:
+    if "ttft_p95_s" not in entry or entry["errors"]:
         return False
-    tpot_p95 = step["tpot_s"].get("p95")
-    return (step["ttft_s"]["p95"] * 1000 <= cfg.slo.ttft_ms
-            and (tpot_p95 is None or tpot_p95 * 1000 <= cfg.slo.tpot_ms))
+    tpot = entry["tpot_p95_s"]
+    return (entry["ttft_p95_s"] <= slo.ttft_limit_s(input_tokens)
+            and (math.isnan(tpot) or tpot <= slo.tpot_limit_s))
+
+
+def judge_capacity(cfg: Config, mixes: dict) -> dict:
+    """(Re)compute `meets_slo` and `max_rate_meeting_slo` for every shape under the configured SLO.
+
+    The profile keeps the raw percentiles, so changing the SLO never requires
+    re-measuring: this recomputes the verdicts from stored numbers. Usable
+    capacity = the highest rate such that it and every lower rate met the SLO
+    (conservative: a lucky pass above an unlucky fail doesn't count), and never
+    more than the closed-loop maximum: above it the queue grows without bound,
+    just too slowly for a ~30-request step to show it under a generous TTFT
+    limit (seen for 512-token prompts, NOTES.md Stage 4).
+    """
+    for mix in mixes.values():
+        slo = mix_slo(cfg, mix)
+        max_ok, all_ok = 0.0, True
+        for entry in mix["open_loop"]:
+            entry["meets_slo"] = _meets_slo(slo, mix["input_tokens"], entry)
+            all_ok = all_ok and entry["meets_slo"]
+            if all_ok:
+                max_ok = entry["rate_per_s"]
+        mix["ttft_limit_s"] = round(slo.ttft_limit_s(mix["input_tokens"]), 3)
+        mix["max_rate_meeting_slo"] = min(max_ok, mix["max_req_per_s"])
+    return mixes
 
 
 def _line(label: str, step: dict) -> str:
@@ -77,10 +115,47 @@ def _line(label: str, step: dict) -> str:
             + (" | LOAD GENERATOR LAGGING: rate not actually delivered" if step["generator_lagging"] else ""))
 
 
+SESSION_TOLERANCE = 0.10   # a session more than 10% off the profile's reference throughput gets a warning
+
+
+def session_check(cfg: Config, url: str) -> dict:
+    """Is the machine performing today like it did when the profile was measured?
+
+    This laptop varies ~30% between sessions but only 2-5% within one
+    (NOTES.md, Stage 3), so every experiment starts by re-measuring the
+    profile's reference point (first request shape, one request at a time) and
+    records the ratio. Comparing experiments from sessions whose ratios differ
+    is comparing machines, not policies.
+    """
+    from pas.profiling.store import load_profile
+
+    ref = load_profile(cfg).get("capacity", {}).get("reference")
+    if not ref:
+        raise PasError("the profile has no capacity reference point; run: uv run pas profile capacity")
+    cp = cfg.profiling.capacity
+    backend = get_backend(cfg)
+    prompts = PromptFactory(url, backend, cfg.experiment.seed).make_many(ref["input_tokens"], cp.min_requests_per_step)
+    print(f"session check: reference shape {ref['input_tokens']}/{ref['output_tokens']} tokens, one request at a time ...")
+    step = step_summary(asyncio.run(closed_loop(url, backend, prompts, ref["output_tokens"], 1,
+                                                cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)))
+    if not step.get("ok"):
+        raise PasError("session check: every reference request failed")
+    profile_tps = (ref["start"]["output_tok_per_s"] + ref["end"]["output_tok_per_s"]) / 2
+    ratio = step["output_tok_per_s"] / profile_tps
+    ok = abs(ratio - 1) <= SESSION_TOLERANCE
+    print(_line("session reference", step))
+    print(f"  {ratio:.0%} of the profile's reference throughput"
+          + ("" if ok else "  <- outside ±10%: this machine is not performing like when the profile was measured"))
+    return {"profile_output_tok_per_s": profile_tps, "now": _compact(step, cp.min_requests_per_step),
+            "ratio": ratio, "within_tolerance": ok}
+
+
 def profile_capacity(cfg: Config, target: str) -> RunDir:
     """`pas profile capacity`: closed- and open-loop sweeps on one replica."""
     power = require_ac_power(cfg)
     cp = cfg.profiling.capacity
+    if 1 not in cp.concurrency:   # checked before measuring anything, not minutes into the sweep
+        raise PasError("profiling.capacity.concurrency must include 1 (it is the idle reference for the SLO)")
     backend = get_backend(cfg)
     url = server_url(cfg, target)
     if target == "cluster":
@@ -129,28 +204,26 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         best = max((s.get("req_per_s", 0) for s in closed), default=0)
         if best <= 0:
             raise PasError(f"mix {mix}: no request succeeded in the closed-loop sweep")
-        opened, max_ok_rate = [], 0.0
+        slo = mix_slo(cfg, {"input_tokens": i, "closed_loop": closed})
+        opened = []
         for f in cp.rate_fractions:
             rate = best * f
             # At least min_requests_per_step arrivals and min_step_s seconds, at most max_step_s.
             arrivals = poisson_arrivals(rate, cfg.experiment.seed, min_s=cp.min_step_s, max_s=cp.max_step_s,
                                         min_count=cp.min_requests_per_step)
-            step = run_step("open", mix, open_loop(url, backend, prompts[mix], o, arrivals),
+            step = run_step("open", mix, open_loop(url, backend, same_shape(arrivals, prompts[mix], o)),
                             rate_per_s=rate, fraction_of_best=f)
-            ok = _meets_slo(cfg, step)
+            entry = {"rate_per_s": round(rate, 3), "fraction_of_best": f, **_compact(step, cp.min_requests_per_step)}
+            ok = _meets_slo(slo, i, entry)
             print(_line(f"open, {rate:.2f} req/s ({f:.0%})", step) + ("" if ok else "  <- misses SLO"))
-            opened.append({"rate_per_s": round(rate, 3), "fraction_of_best": f, "meets_slo": ok,
-                           **_compact(step, cp.min_requests_per_step)})
-            # Usable capacity = highest rate such that it and every lower rate met the SLO.
-            if ok and all(s["meets_slo"] for s in opened):
-                max_ok_rate = rate
+            opened.append(entry)
         results[f"in{i}_out{o}"] = {
             "input_tokens": i, "output_tokens": o,
             "max_req_per_s": round(best, 3),
             "max_output_tok_per_s": max(s.get("output_tok_per_s", 0) for s in closed),
-            "max_rate_meeting_slo": round(max_ok_rate, 3),
             "closed_loop": closed, "open_loop": opened,
         }
+    judge_capacity(cfg, results)
     ref_end = reference("end")
 
     drift = None
@@ -159,6 +232,10 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         print(f"\ndrift check: reference throughput changed by {drift:+.1%} between start and end"
               + ("  <- more than 10%: treat results with care" if abs(drift) > 0.10 else ""))
     summary = {"target": target, "slo": cfg.slo.model_dump(), "mixes": results,
+               # The reference point, kept so later sessions can check the machine against it (session_check).
+               "reference": {"input_tokens": cp.mixes[0][0], "output_tokens": cp.mixes[0][1],
+                             "start": _compact(ref_start, cp.min_requests_per_step),
+                             "end": _compact(ref_end, cp.min_requests_per_step)},
                "reference_drift": None if drift is None else round(drift, 4)}
     out.write_json("summary.json", summary)
     path = update_profile(cfg, ["capacity"], summary, out.path)

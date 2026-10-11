@@ -6,6 +6,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
+
+import httpx
 
 
 class PasError(Exception):
@@ -31,6 +34,24 @@ def run(cmd: list[str], *, input: str | None = None, check: bool = True,
     # after the subprocess's output, which writes straight to the file.
     sys.stdout.flush()
     return subprocess.run(cmd, input=input, text=True, check=check, capture_output=capture)
+
+
+def download(url: str, path: Path) -> None:
+    """Download `url` to `path`, streaming 1 MiB at a time (never the whole file in RAM).
+
+    It writes to `<path>.part` and renames at the end; rename is atomic, so a
+    half-downloaded file can never be mistaken for a complete one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".part")
+    print(f"downloading {url}")
+    with httpx.stream("GET", url, follow_redirects=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(tmp, "wb") as f:
+            for block in r.iter_bytes(1 << 20):
+                f.write(block)
+    tmp.rename(path)
+    print(f"saved {path} ({path.stat().st_size / 1e6:.0f} MB)")
 
 
 def wait_until(check: Callable[[], bool], timeout_s: float, interval_s: float,

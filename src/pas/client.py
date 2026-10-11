@@ -32,6 +32,7 @@ class RequestResult:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     finish_reason: str | None = None
+    served_by: str | None = None   # replica that answered, if the backend can tell
     text: str = ""            # the generated output
     # Arrival time (relative to send) of every streamed chunk that carried a token.
     chunk_times_s: list[float] = field(default_factory=list)
@@ -66,6 +67,7 @@ async def stream_completion(
                 now = time.perf_counter() - t0
                 if chunk.is_token:
                     res.chunk_times_s.append(now)
+                res.served_by = res.served_by or backend.served_by(chunk)
                 res.text += chunk.text
                 if chunk.finish_reason:
                     res.finish_reason = chunk.finish_reason

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from dataclasses import dataclass, field
 from itertools import cycle
 
 from pas.backends.base import ModelServerBackend
@@ -97,28 +98,42 @@ def poisson_arrivals(rate_per_s: float, seed: int, *, min_s: float, max_s: float
         out.append(t)
 
 
-async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
-                    arrivals: list[float], **tags) -> list[dict]:
-    """Send one request at each arrival time (seconds from now), regardless of how the server is doing.
+@dataclass(frozen=True)
+class Planned:
+    """One request to send at a planned time."""
+
+    offset: float                  # seconds from the start of the schedule
+    prompt: str
+    max_tokens: int                # output length to force (ignore_eos)
+    tags: dict = field(default_factory=dict)   # extra fields copied into its record (e.g. trace metadata)
+
+
+def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> list[Planned]:
+    """A schedule where every request has the same shape (capacity profiling), cycling through prompts."""
+    prompt_iter = cycle(prompts)
+    return [Planned(t, next(prompt_iter), max_tokens) for t in arrivals]
+
+
+async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], **tags) -> list[dict]:
+    """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
     `lag_s` records how late each request actually left compared with its
     schedule. Large lags mean the *load generator* couldn't keep up, which
     would make the measurement wrong, so step_summary flags it (MAX_LAG_S).
     """
-    prompt_iter = cycle(prompts)
     t0 = time.monotonic()
     records: list[dict] = []
 
-    async def one(offset: float, prompt: str) -> None:
+    async def one(p: Planned) -> None:
         sent = _now()
-        lag = sent[1] - t0 - offset
-        res = await complete_on_new_connection(url, backend, prompt, max_tokens)
-        records.append(record(res, sent, sched_offset_s=offset, lag_s=lag, **tags))
+        lag = sent[1] - t0 - p.offset
+        res = await complete_on_new_connection(url, backend, p.prompt, p.max_tokens)
+        records.append(record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags))
 
     tasks = []
-    for offset in arrivals:
-        await asyncio.sleep(max(0.0, t0 + offset - time.monotonic()))
-        tasks.append(asyncio.create_task(one(offset, next(prompt_iter))))
+    for p in plan:
+        await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))
+        tasks.append(asyncio.create_task(one(p)))
     await asyncio.gather(*tasks)
     return records
 

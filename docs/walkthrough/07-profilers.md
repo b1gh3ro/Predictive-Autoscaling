@@ -578,9 +578,9 @@ def profile_startup(cfg: Config) -> RunDir:
 
 ## `src/pas/profiling/capacity.py`
 
-**What this file is for.** It measures how much load *one* replica can take, for several request shapes ("mixes" of input and output length), and where latency starts to break the SLO. First a closed-loop sweep over concurrency finds the best sustainable request rate; then an open-loop sweep at fractions of that rate finds the highest rate that still meets the SLO. That last number, the **usable capacity per replica**, is what an autoscaler divides demand by to decide how many replicas it needs. A reference step at the start and at the end checks whether the machine drifted during the sweep.
+**What this file is for.** It measures how much load *one* replica can take, for several request shapes ("mixes" of input and output length), and where latency starts to break the SLO. First a closed-loop sweep over concurrency finds the best sustainable request rate; then an open-loop sweep at fractions of that rate finds the highest rate that still meets the SLO. That last number, the **usable capacity per replica**, is what an autoscaler divides demand by to decide how many replicas it needs. A reference step at the start and at the end checks whether the machine drifted during the sweep, and is stored so that later experiments can check whether the machine still performs like it did (`session_check`, Stage 4). `judge_capacity` recomputes the SLO verdicts from the stored numbers, so changing the SLO never requires measuring again.
 
-**Where it fits.** `pas profile capacity [--target local|cluster]` in `cli.py` calls `profile_capacity(cfg, target)`; `scripts/stage3/measure_all.py` calls it with `"cluster"`. The load itself comes from `pas/loadgen.py` (`closed_loop`, `open_loop`, `poisson_arrivals`, `step_summary`), prompts from `pas/prompts.py`, output folders from `pas/results.py`, the profile file from `pas/profiling/store.py`, and, for the cluster target, `apply_model_server` and `wait_settled` from `pas/deploy/cluster.py`. The SLO thresholds are `slo.ttft_ms` and `slo.tpot_ms`, and all sweep settings live under `profiling.capacity` in `configs/base.yaml`.
+**Where it fits.** `pas profile capacity [--target local|cluster]` in `cli.py` calls `profile_capacity(cfg, target)`; `scripts/stage3/measure_all.py` calls it with `"cluster"`. `replay()` in `pas/replay.py` calls `session_check` before a replay when asked to (`pas replay --session-check`, and every replay of `scripts/stage4/replay_fixed.py`), and `tests/test_stage3.py` / `tests/test_stage4.py` test `_meets_slo` and `judge_capacity`. The load itself comes from `pas/loadgen.py` (`closed_loop`, `open_loop`, `poisson_arrivals`, `same_shape`, `step_summary`), prompts from `pas/prompts.py`, output folders from `pas/results.py`, the profile file from `pas/profiling/store.py`, the SLO limits from `pas/slo.py` (`SloModel`, page 08), and, for the cluster target, `apply_model_server` and `wait_settled` from `pas/deploy/cluster.py`. The SLO settings are the `slo:` section and all sweep settings live under `profiling.capacity` in `configs/base.yaml`.
 
 ### Lines 1–17: Docstring: closed loop, open loop, reference
 
@@ -607,16 +607,17 @@ profile file hold the summaries.
 - "Request shape" matters because cost per request depends on input length (prefill work) and output length (number of decode steps). The default mixes are `[128,128]`, `[512,128]`, `[1024,64]`, `[128,512]`.
 - **Closed loop** (see `loadgen.py`): N clients, each sends its next request as soon as the previous one finishes. The load adapts to the server: if it slows, clients wait. This measures maximum throughput at each concurrency (1, 2, 4, 8) but can never overload the server, so it hides queueing.
 - **Open loop**: requests arrive on a schedule, regardless of whether the server keeps up, like real users. "Poisson arrivals" means random, independent arrivals at a given average rate (gaps between them are exponentially distributed). This is the only way to see queues build up and TTFT explode as the rate approaches capacity.
-- p95 TTFT (time to first token) and p95 TPOT (time per output token) are the SLO metrics: "95% of requests are at least this fast".
+- p95 TTFT (time to first token) and p95 TPOT (time per output token) are the SLO metrics: "95% of requests are at least this fast". Since Stage 4 the TTFT limit can depend on the prompt length (`slo.mode: scaled`); the concurrency-1 step of each mix provides that mix's idle TTFT.
 - The **reference** is the first mix at concurrency 1, measured first and last. If the two differ, something changed during the ~hour-long sweep (laptop heating up and throttling, background load), and everything in between is suspect.
 - The last paragraph: every single request is kept in `requests.jsonl`, so any metric can be recomputed later without re-running; `steps.jsonl` and the profile file hold summaries.
 
-### Lines 19–37: Imports and the prompt pool size
+### Lines 19–39: Imports and the prompt pool size
 
 ```python
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Coroutine
 
@@ -625,23 +626,24 @@ import httpx
 from pas.backends import get_backend
 from pas.config import Config, server_url
 from pas.deploy.cluster import apply_model_server, cluster_exists, wait_settled
-from pas.loadgen import closed_loop, open_loop, poisson_arrivals, step_summary
+from pas.loadgen import closed_loop, open_loop, poisson_arrivals, same_shape, step_summary
 from pas.profiling.store import update_profile
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
+from pas.slo import SloModel
 from pas.util import PasError
 
 NAN = float("nan")      # shown for TPOT when a step has none (1-token outputs have no gaps between tokens)
 PROMPTS_PER_MIX = 120   # distinct prompts prepared per mix (reused in a cycle if a step needs more)
 ```
 
-- `asyncio`: runs the load-generator coroutines. `time`: `time.sleep` between steps. `Coroutine`: the type of the `load` argument of `run_step`.
+- `asyncio`: runs the load-generator coroutines. `math`: `math.isnan`, to recognise a missing TPOT in `_meets_slo`. `time`: `time.sleep` between steps. `Coroutine`: the type of the `load` argument of `run_step`.
 - `httpx`: the health check before starting.
-- From the project: the backend, `Config` and `server_url`, three cluster helpers, the four load-generation functions, `update_profile`, `PromptFactory`, `RunDir`/`require_ac_power`, and `PasError`.
+- From the project: the backend, `Config` and `server_url`, three cluster helpers, the five load-generation functions (`same_shape` turns Poisson send times into the `Planned` list `open_loop` takes), `update_profile`, `PromptFactory`, `RunDir`/`require_ac_power`, `SloModel` (the shared SLO rules from `src/pas/slo.py`, also used by the trace replay), and `PasError`.
 - `NAN = float("nan")`: "not a number", a float value meaning "no value". Used when a step has no TPOT (1-token outputs have no gaps between tokens): it prints as `nan` and stays a number in the profile file, so the code never crashes on a missing TPOT.
 - `PROMPTS_PER_MIX = 120`: distinct prompts prepared per mix before measuring. A long step can need more; `loadgen` then cycles through them. Reuse is harmless with prompt caching off (llama.cpp here), and every prompt has a unique start (`prompts.py`), so even a prefix cache would only help on exact repeats.
 
-### Lines 40–55: `_compact`: what one step contributes to the profile file
+### Lines 42–57: `_compact`: what one step contributes to the profile file
 
 ```python
 def _compact(step: dict, min_requests: int) -> dict:
@@ -669,28 +671,85 @@ def _compact(step: dict, min_requests: int) -> dict:
 - TPOT uses `.get("p50", NAN)` (the `NAN` constant above): TPOT (time per output token) is the average gap between generated tokens, so a request that produces a single token has none, and if every request of a step was like that, `summarize` returns just `{"n": 0}` without percentiles. Then the value becomes `nan` ("not a number", the floating-point way to say "undefined"; YAML writes it as `.nan`) instead of the code crashing with `KeyError`.
 - `"generator_lagging"`: copied from `step_summary`; `True` means this (open-loop) step's arrival rate was not actually delivered because the load generator fell behind, so its latencies should not be trusted as "the server at this rate".
 
-### Lines 58–67: `_meets_slo`: did a step meet the SLO?
+### Lines 60–69: `mix_slo`: the SLO for one request shape
 
 ```python
-def _meets_slo(cfg: Config, step: dict) -> bool:
-    """p95 TTFT and p95 TPOT within the SLO, and no errors.
-
-    TPOT is undefined for 1-token outputs (no gaps between tokens); then only TTFT is checked.
-    """
-    if step.get("ok", 0) == 0 or step["errors"]:
-        return False
-    tpot_p95 = step["tpot_s"].get("p95")
-    return (step["ttft_s"]["p95"] * 1000 <= cfg.slo.ttft_ms
-            and (tpot_p95 is None or tpot_p95 * 1000 <= cfg.slo.tpot_ms))
+def mix_slo(cfg: Config, mix: dict) -> SloModel:
+    """The SLO for one request shape. In scaled mode its idle TTFT is this shape's own
+    concurrency-1 median, measured in the same sweep."""
+    if cfg.slo.mode != "scaled":
+        return SloModel(cfg)
+    idle = next((c.get("ttft_p50_s") for c in mix["closed_loop"] if c["concurrency"] == 1), None)
+    if idle is None:
+        raise PasError(f"shape with {mix['input_tokens']} prompt tokens has no concurrency-1 TTFT "
+                       "(every request failed?); the scaled SLO needs it as the idle reference")
+    return SloModel(cfg, [(mix["input_tokens"], idle)])
 ```
 
-- The docstring states the rule: at least one request succeeded, **no** errors (a server that fails requests doesn't meet any SLO, however fast the rest are), p95 TTFT within `slo.ttft_ms`, p95 TPOT within `slo.tpot_ms`.
-- `if step.get("ok", 0) == 0 or step["errors"]: return False`: first rule out steps with no success or with any error. `or` stops at the first true value ("short-circuit"), so for an all-failed step `step["errors"]`, a key such a step lacks, is never looked up. `step["errors"]` on its own counts as true when it is any non-zero number.
-- `tpot_p95 = step["tpot_s"].get("p95")`: `None` when the step has no TPOT values (1-token outputs, see `_compact`).
-- The `return`: p95 TTFT within the SLO, **and** either there is no TPOT to judge (`tpot_p95 is None`) or it is within the SLO. Latencies are in seconds, the SLO in ms, hence `* 1000`. `tests/test_stage3.py` checks a step without TPOT.
-- The SLO defaults (2000 ms TTFT, 200 ms TPOT) are laptop-CPU values from `configs/base.yaml`, re-set per hardware profile.
+- Builds the `SloModel` (from `src/pas/slo.py`, page 08) that judges one mix's steps. `mix` is a dict with at least `input_tokens` and `closed_loop`, the list of compact closed-loop steps.
+- In `fixed` mode the limits are the same for every request, so `SloModel(cfg)` needs no measurements.
+- In `scaled` mode the TTFT limit is `ttft_scale` times the TTFT this prompt length has on an idle replica. The best estimate of that for this mix is its own concurrency-1 step (one request at a time, so no queueing), measured minutes earlier in the same sweep. `next(generator, None)` returns the first item of the generator expression, or `None` if it produces nothing: here, the median TTFT (`ttft_p50_s`) of the step with `concurrency == 1`. `c.get("ttft_p50_s")` (instead of `c["ttft_p50_s"]`) also gives `None` when that step exists but has no TTFT, which is how `_compact` stores a step where every request failed.
+- `if idle is None: raise PasError(...)`: without the idle TTFT there is no scaled limit to compute, so stop with a message that names the shape and the likely cause, instead of a bare `KeyError` or `StopIteration` from deep inside a generator. The two string pieces next to each other are joined by Python into one message (implicit concatenation); only the first is an f-string because only it inserts a value.
+- `SloModel(cfg, [(input_tokens, idle)])` gets one (prompt length, idle TTFT) point. `SloModel` normally fits a straight line through the points of all mixes (used by the replay, where every request has its own length); with a single point the "line" is flat, so the limit is exactly `ttft_scale × idle` for this mix.
+- Why a mix's own point and not the line through all mixes: the sweep judges the mix against the machine as it is during this sweep, the same session.
 
-### Lines 70–77: `_line`: one printed line per step
+### Lines 72–81: `_meets_slo`: did a step meet the SLO?
+
+```python
+def _meets_slo(slo: SloModel, input_tokens: int, entry: dict) -> bool:
+    """A step (compact entry) meets the SLO if p95 TTFT and p95 TPOT are within the limits and nothing failed.
+
+    TPOT is undefined for 1-token outputs (no gaps between tokens; stored as NaN); then only TTFT is checked.
+    """
+    if "ttft_p95_s" not in entry or entry["errors"]:
+        return False
+    tpot = entry["tpot_p95_s"]
+    return (entry["ttft_p95_s"] <= slo.ttft_limit_s(input_tokens)
+            and (math.isnan(tpot) or tpot <= slo.tpot_limit_s))
+```
+
+- It judges a *compact entry* (the output of `_compact`, the form stored in the profile file), not a full step summary. That is what makes `judge_capacity` below possible: verdicts can be recomputed from the profile alone. `input_tokens` is needed because in scaled mode the TTFT limit depends on the prompt length.
+- The docstring states the rule: **no** errors (a server that fails requests doesn't meet any SLO, however fast the rest are), p95 TTFT within the TTFT limit, p95 TPOT within the TPOT limit.
+- `if "ttft_p95_s" not in entry or entry["errors"]: return False`: an entry without `ttft_p95_s` is one where every request failed (`_compact` then stores only `ok` and `errors`). `or` stops at the first true value ("short-circuit"); `entry["errors"]` counts as true when it is any non-zero number.
+- `tpot = entry["tpot_p95_s"]`: `nan` when the step had no TPOT values (1-token outputs, see `_compact`).
+- The `return`: p95 TTFT at most `slo.ttft_limit_s(input_tokens)` (seconds), **and** either there is no TPOT to judge (`math.isnan(tpot)`; `nan` can't be tested with `==`, because `nan == nan` is false) or it is within `slo.tpot_limit_s`. Everything is in seconds now; the old version compared against `slo.ttft_ms` with a `* 1000`. `tests/test_stage3.py` checks a step without TPOT, a step with an error, and a step where everything failed.
+
+### Lines 84–105: `judge_capacity`: verdicts and usable capacity from stored numbers
+
+```python
+def judge_capacity(cfg: Config, mixes: dict) -> dict:
+    """(Re)compute `meets_slo` and `max_rate_meeting_slo` for every shape under the configured SLO.
+
+    The profile keeps the raw percentiles, so changing the SLO never requires
+    re-measuring: this recomputes the verdicts from stored numbers. Usable
+    capacity = the highest rate such that it and every lower rate met the SLO
+    (conservative: a lucky pass above an unlucky fail doesn't count), and never
+    more than the closed-loop maximum: above it the queue grows without bound,
+    just too slowly for a ~30-request step to show it under a generous TTFT
+    limit (seen for 512-token prompts, NOTES.md Stage 4).
+    """
+    for mix in mixes.values():
+        slo = mix_slo(cfg, mix)
+        max_ok, all_ok = 0.0, True
+        for entry in mix["open_loop"]:
+            entry["meets_slo"] = _meets_slo(slo, mix["input_tokens"], entry)
+            all_ok = all_ok and entry["meets_slo"]
+            if all_ok:
+                max_ok = entry["rate_per_s"]
+        mix["ttft_limit_s"] = round(slo.ttft_limit_s(mix["input_tokens"]), 3)
+        mix["max_rate_meeting_slo"] = min(max_ok, mix["max_req_per_s"])
+    return mixes
+```
+
+- `mixes` is the `mixes` dict of a capacity summary (one entry per request shape, as built in `profile_capacity` below or loaded from a profile file). The function writes the verdicts into it and returns it.
+- The first docstring paragraph is the reason this function exists (Stage 4). When the user changed the SLO on 2026-10-09 (fixed 2 s → 5 × idle TTFT), the stored percentiles were enough to re-judge the existing profile; measuring the sweep again would have taken over an hour and, because the laptop varies between sessions, would have changed the numbers too.
+- *Usable capacity* (the rest of the docstring): the highest tested rate such that it **and every lower rate** met the SLO. If 0.75 × best fails by noise and 0.9 × best passes, capacity stays at 0.5 × best. Deliberately conservative: an autoscaler that trusted an isolated lucky pass would under-provision.
+- And never above the closed-loop maximum (`max_req_per_s`): above it, requests arrive faster than the replica can finish them, so the queue keeps growing. With a generous TTFT limit (5 × idle for a 512-token prompt is several seconds) a step of ~30 requests ends before the queue has grown enough to break p95, so the 1.2 × best step can "pass". That was seen in the re-judged profile for 512-token prompts (NOTES.md, Stage 4); a pass that cannot last is not capacity.
+- The loop, per mix: build its SLO (`mix_slo`); `max_ok` is the best rate so far, `all_ok` whether every step so far met the SLO. For each open-loop entry (in increasing rate order, as measured): store its verdict in `entry["meets_slo"]`; `all_ok and ...` stays `False` forever after the first failure; while it is still `True`, raise `max_ok` to this entry's rate.
+- `mix["ttft_limit_s"]` stores the TTFT limit that was applied (rounded to ms), so a reader of the profile sees what "meets the SLO" meant for this shape without recomputing it.
+- `mix["max_rate_meeting_slo"] = min(max_ok, mix["max_req_per_s"])`: the cap described above. `tests/test_stage4.py` checks the recomputation and the cap.
+
+### Lines 108–115: `_line`: one printed line per step
 
 ```python
 def _line(label: str, step: dict) -> str:
@@ -708,13 +767,73 @@ def _line(label: str, step: dict) -> str:
 - The last line appends a loud warning when `step_summary` flagged the step (`generator_lagging`): the open-loop requests left more than `MAX_LAG_S` late at p95, so the server never saw the intended rate and the step's numbers describe the load generator's limits, not the server's. The capitals make it hard to miss in a long sweep.
 - Format specs such as `:6.2f` (width 6, 2 decimals) and `:22s` (pad to 22 characters) align the columns, so a sweep reads as a table.
 
-### Lines 80–94: `profile_capacity`: preconditions
+### Lines 118–129: `session_check`: is the machine the same as when the profile was measured?
+
+```python
+SESSION_TOLERANCE = 0.10   # a session more than 10% off the profile's reference throughput gets a warning
+
+
+def session_check(cfg: Config, url: str) -> dict:
+    """Is the machine performing today like it did when the profile was measured?
+
+    This laptop varies ~30% between sessions but only 2-5% within one
+    (NOTES.md, Stage 3), so every experiment starts by re-measuring the
+    profile's reference point (first request shape, one request at a time) and
+    records the ratio. Comparing experiments from sessions whose ratios differ
+    is comparing machines, not policies.
+    """
+```
+
+- `SESSION_TOLERANCE = 0.10`: how far today's reference throughput may be from the profile's before a warning is printed (±10 %).
+- `session_check` (Stage 4) answers a question the Stage 3 data raised: the same sweep measured on two days differed by about 30 % (power plan, background load, heat), while drift *within* one run was only 2–5 %. A capacity profile from one day therefore cannot be trusted blindly on another. The fix is cheap: re-measure one known point (the profile's reference step) at the start of each experiment, compare, and save the ratio with the results.
+- The last sentence of the docstring is the rule for analysis: if two experiments ran in sessions whose ratios differ, their difference may come from the machine, not from the policies being compared.
+- The check was tested on battery power, where the laptop throttles: it measured 78 % of the profile's throughput and printed the warning, as intended (NOTES.md, Stage 4).
+
+### Lines 130–150: `session_check`: measure the reference again and compare
+
+```python
+    from pas.profiling.store import load_profile
+
+    ref = load_profile(cfg).get("capacity", {}).get("reference")
+    if not ref:
+        raise PasError("the profile has no capacity reference point; run: uv run pas profile capacity")
+    cp = cfg.profiling.capacity
+    backend = get_backend(cfg)
+    prompts = PromptFactory(url, backend, cfg.experiment.seed).make_many(ref["input_tokens"], cp.min_requests_per_step)
+    print(f"session check: reference shape {ref['input_tokens']}/{ref['output_tokens']} tokens, one request at a time ...")
+    step = step_summary(asyncio.run(closed_loop(url, backend, prompts, ref["output_tokens"], 1,
+                                                cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)))
+    if not step.get("ok"):
+        raise PasError("session check: every reference request failed")
+    profile_tps = (ref["start"]["output_tok_per_s"] + ref["end"]["output_tok_per_s"]) / 2
+    ratio = step["output_tok_per_s"] / profile_tps
+    ok = abs(ratio - 1) <= SESSION_TOLERANCE
+    print(_line("session reference", step))
+    print(f"  {ratio:.0%} of the profile's reference throughput"
+          + ("" if ok else "  <- outside ±10%: this machine is not performing like when the profile was measured"))
+    return {"profile_output_tok_per_s": profile_tps, "now": _compact(step, cp.min_requests_per_step),
+            "ratio": ratio, "within_tolerance": ok}
+```
+
+- `load_profile` is imported inside the function (a lazy import); only this function needs it.
+- `ref = load_profile(cfg).get("capacity", {}).get("reference")`: the reference point that `profile_capacity` stores (see the summary at the end of this file). The chained `.get(..., {})` returns `None` instead of crashing when the profile has no capacity section; then a `PasError` says how to create one. Profiles measured before Stage 4 have no `reference` entry and need a new sweep (or a hand-added entry).
+- `prompts = PromptFactory(...).make_many(ref["input_tokens"], cp.min_requests_per_step)`: 30 prompts of the reference length, built with the same seed as the profile, so they are the same prompts.
+- `step_summary(asyncio.run(closed_loop(..., 1, min_step_s, max_step_s, min_requests_per_step)))`: one client sending back to back, with the same step-length rules as the sweep, so the step is directly comparable to the stored reference.
+- If no request succeeded, fail loudly: there is nothing to compare.
+- `profile_tps`: the profile's reference throughput, the average of its start and end reference steps (the sweep measured it twice). Output tokens per second is the compared number because it is the most stable one: at concurrency 1 it is just the decode speed.
+- `ratio = now / profile`: e.g. 0.78 means the machine is 22 % slower today. `ok` is true when the ratio is within ±10 %.
+- Two printed lines: the step in the usual format, then the ratio (`:.0%` prints 0.78 as `78%`) and, outside the tolerance, a warning. It warns rather than fails, like the drift check: the caller decides; the replay saves the result as `session_check.json` with its results.
+- The returned dict holds the profile's number, today's step in compact form, the ratio and the verdict.
+
+### Lines 153–169: `profile_capacity`: preconditions
 
 ```python
 def profile_capacity(cfg: Config, target: str) -> RunDir:
     """`pas profile capacity`: closed- and open-loop sweeps on one replica."""
     power = require_ac_power(cfg)
     cp = cfg.profiling.capacity
+    if 1 not in cp.concurrency:   # checked before measuring anything, not minutes into the sweep
+        raise PasError("profiling.capacity.concurrency must include 1 (it is the idle reference for the SLO)")
     backend = get_backend(cfg)
     url = server_url(cfg, target)
     if target == "cluster":
@@ -729,11 +848,13 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 ```
 
 - `require_ac_power`: refuse to measure on battery (throttled CPU).
-- `cp`: the `profiling.capacity` settings. `url = server_url(cfg, target)`: `"local"` = the single `pas serve` container, `"cluster"` = the Kubernetes Service.
+- `cp`: the `profiling.capacity` settings.
+- `if 1 not in cp.concurrency: raise PasError(...)`: the concurrency-1 step (one request at a time) is the idle TTFT that the scaled SLO is built on (`mix_slo`), so a config without it is rejected. It is checked first, before deploying or measuring anything: a config error should cost seconds, not the minutes of a closed-loop sweep (an earlier version checked it only after the first shape's sweep).
+- `url = server_url(cfg, target)`: `"local"` = the single `pas serve` container, `"cluster"` = the Kubernetes Service.
 - For the cluster: check it exists, `apply_model_server(cfg)` deploys exactly this config, and `wait_settled(cfg, 1)` waits until **exactly one** replica is Ready. That matters: the Service spreads requests over all ready pods, so with two replicas we would measure two replicas' capacity and call it one.
 - The health check: `GET <url>/health` (the path comes from `container_spec()`, the one place launch settings live) with a 5 s timeout; `raise_for_status()` turns a non-2xx answer into an exception. `httpx.HTTPError` covers both "nothing listening" and a bad status. It becomes a `PasError` with a hint; `from e` keeps the original error attached for debugging.
 
-### Lines 96–100: Results folder and prompts
+### Lines 171–175: Results folder and prompts
 
 ```python
     out = RunDir(cfg, "capacity")
@@ -747,7 +868,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 - `factory = PromptFactory(url, backend, cfg.experiment.seed)`: seeded, so the same seed gives the same prompts on every run.
 - `prompts = {(i, o): factory.make_many(i, PROMPTS_PER_MIX) for i, o in cp.mixes}`: 120 prompts of exactly `i` input tokens per mix, built *before* any timing (each one takes a few tokenizer calls). The key is the tuple `(i, o)`. `cp.mixes` comes from YAML as a list of lists, and `for i, o in ...` unpacks each pair.
 
-### Lines 102–110: `run_step`: run one load step and record it
+### Lines 177–185: `run_step`: run one load step and record it
 
 ```python
     def run_step(mode: str, mix: tuple[int, int], load: Coroutine, **tags) -> dict:
@@ -767,7 +888,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 - `step = {..., **step_summary(records)}`: the step's labels plus its summary (throughput from wall time, latency percentiles). Appended to `steps.jsonl`.
 - `time.sleep(cp.settle_s)`: a short idle gap (3 s) so that requests still queued from one step can't leak into the next step's latencies.
 
-### Lines 112–119: The reference step and the step-length rules
+### Lines 187–194: The reference step and the step-length rules
 
 ```python
     def reference(label: str) -> dict:
@@ -785,7 +906,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 - `limits = (cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)`: the closed-loop step rules (passed with `*limits` as `min_s, max_s, min_requests`). A step keeps starting requests while it is younger than `min_step_s` (20 s) **or** fewer than `min_requests_per_step` (30) have been started, but never after `max_step_s` (240 s). So fast settings run for 20 s, and slow settings run until they have 30 requests, up to the cap.
 - `ref_start = reference("start")`: measured before anything else.
 
-### Lines 120–131: Per mix: the closed-loop concurrency sweep
+### Lines 195–206: Per mix: the closed-loop concurrency sweep
 
 ```python
     results = {}
@@ -808,50 +929,50 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 - `best = max(... req_per_s ...)`: the highest request rate any concurrency achieved (not necessarily the highest concurrency). `s.get("req_per_s", 0)` treats failed steps as 0, and `default=0` covers an empty list.
 - If nothing succeeded, there is no rate to sweep from: fail loudly.
 
-### Lines 132–146: Per mix: the open-loop rate sweep and usable capacity
+### Lines 207–219: Per mix: the open-loop rate sweep
 
 ```python
-        opened, max_ok_rate = [], 0.0
+        slo = mix_slo(cfg, {"input_tokens": i, "closed_loop": closed})
+        opened = []
         for f in cp.rate_fractions:
             rate = best * f
             # At least min_requests_per_step arrivals and min_step_s seconds, at most max_step_s.
             arrivals = poisson_arrivals(rate, cfg.experiment.seed, min_s=cp.min_step_s, max_s=cp.max_step_s,
                                         min_count=cp.min_requests_per_step)
-            step = run_step("open", mix, open_loop(url, backend, prompts[mix], o, arrivals),
+            step = run_step("open", mix, open_loop(url, backend, same_shape(arrivals, prompts[mix], o)),
                             rate_per_s=rate, fraction_of_best=f)
-            ok = _meets_slo(cfg, step)
+            entry = {"rate_per_s": round(rate, 3), "fraction_of_best": f, **_compact(step, cp.min_requests_per_step)}
+            ok = _meets_slo(slo, i, entry)
             print(_line(f"open, {rate:.2f} req/s ({f:.0%})", step) + ("" if ok else "  <- misses SLO"))
-            opened.append({"rate_per_s": round(rate, 3), "fraction_of_best": f, "meets_slo": ok,
-                           **_compact(step, cp.min_requests_per_step)})
-            # Usable capacity = highest rate such that it and every lower rate met the SLO.
-            if ok and all(s["meets_slo"] for s in opened):
-                max_ok_rate = rate
+            opened.append(entry)
 ```
 
+- `slo = mix_slo(cfg, {...})`: this mix's SLO, built from the closed-loop steps just measured. It is only used for the printout here; the stored verdicts come from `judge_capacity` after all mixes.
 - `rate = best * f` for each fraction in `[0.5, 0.75, 0.9, 1.0, 1.2]`. Going beyond 1.0 on purpose shows the overload behaviour: above capacity the queue grows without bound, and TTFT explodes.
 - `poisson_arrivals(rate, seed, min_s=..., max_s=..., min_count=...)`: the send times. The schedule gets at least `min_requests_per_step` arrivals (and lasts at least `min_step_s`), but stops at `max_step_s`; at very low rates the cap wins and the step gets fewer requests, which `low_count` then flags. An earlier version sized the step by duration (`30 / rate` seconds); with a fixed seed that produced exactly 23 arrivals at every rate, so every open-loop step fell short of 30. Counting arrivals fixes that.
 - The same seed for every step means the same random pattern, just stretched or squeezed by the rate ("common random numbers"), so steps differ only in rate, not in luck, and the run is reproducible.
-- `open_loop(...)` sends one request at each arrival time, whether or not earlier ones finished.
-- `ok = _meets_slo(cfg, step)`; misses are marked in the printout. The compact entry records the rate, the fraction, and whether it met the SLO.
-- **Usable capacity**: `max_ok_rate` is raised to `rate` only if this step met the SLO **and every lower rate did too** (`all(...)` over all steps so far, which includes this one). So if 0.75 fails by noise and 0.9 passes, capacity stays at 0.5×best. This is deliberately conservative: an autoscaler that trusted an isolated lucky pass would under-provision.
+- `open_loop(url, backend, same_shape(arrivals, prompts[mix], o))`: `same_shape` turns the send times into a list of `Planned` requests, all with this mix's prompts (cycled) and output length `o`; `open_loop` sends each at its time, whether or not earlier ones finished.
+- `entry = {...}`: the rate, the fraction of the best rate, and the compact step. This is exactly the form stored in the profile, and `_meets_slo(slo, i, entry)` judges it in that form, so the printed verdict and the stored one (from `judge_capacity`) use the same rule.
+- Misses are marked in the printout with `<- misses SLO`.
 
-### Lines 147–154: Per-mix result and the closing reference
+### Lines 220–227: Per-mix result, the verdicts and the closing reference
 
 ```python
         results[f"in{i}_out{o}"] = {
             "input_tokens": i, "output_tokens": o,
             "max_req_per_s": round(best, 3),
             "max_output_tok_per_s": max(s.get("output_tok_per_s", 0) for s in closed),
-            "max_rate_meeting_slo": round(max_ok_rate, 3),
             "closed_loop": closed, "open_loop": opened,
         }
+    judge_capacity(cfg, results)
     ref_end = reference("end")
 ```
 
-- `results["in128_out128"] = {...}`: the mix's shape, `max_req_per_s` (best closed-loop rate), `max_output_tok_per_s` (best closed-loop token throughput; `s.get(..., 0)` skips failed steps), `max_rate_meeting_slo` (usable capacity), and the compact closed- and open-loop steps.
+- `results["in128_out128"] = {...}`: the mix's shape, `max_req_per_s` (best closed-loop rate), `max_output_tok_per_s` (best closed-loop token throughput; `s.get(..., 0)` skips failed steps), and the compact closed- and open-loop steps.
+- `judge_capacity(cfg, results)`: after all mixes, adds `meets_slo` to every open-loop entry and `ttft_limit_s` and `max_rate_meeting_slo` (the usable capacity) to every mix, with the same function that re-judges a stored profile later. One code path for both, so they cannot disagree.
 - `ref_end = reference("end")`: the reference again, after all mixes.
 
-### Lines 156–166: Drift check, summary and profile update
+### Lines 229–243: Drift check, summary and profile update
 
 ```python
     drift = None
@@ -860,6 +981,10 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         print(f"\ndrift check: reference throughput changed by {drift:+.1%} between start and end"
               + ("  <- more than 10%: treat results with care" if abs(drift) > 0.10 else ""))
     summary = {"target": target, "slo": cfg.slo.model_dump(), "mixes": results,
+               # The reference point, kept so later sessions can check the machine against it (session_check).
+               "reference": {"input_tokens": cp.mixes[0][0], "output_tokens": cp.mixes[0][1],
+                             "start": _compact(ref_start, cp.min_requests_per_step),
+                             "end": _compact(ref_end, cp.min_requests_per_step)},
                "reference_drift": None if drift is None else round(drift, 4)}
     out.write_json("summary.json", summary)
     path = update_profile(cfg, ["capacity"], summary, out.path)
@@ -869,7 +994,8 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 
 - `drift`: relative change of reference throughput, end vs start (`+0.05` = 5% faster at the end). Only computed if both reference steps had successful requests; otherwise it stays `None`.
 - A change of more than 10% is flagged in the printout: the machine's state changed during the sweep (heat, other load), so comparisons between early and late mixes are unreliable. It warns rather than fails, because the data may still be useful with care.
-- `summary`: the target, the SLO used (`cfg.slo.model_dump()` turns the pydantic object into a plain dict, so the profile records which SLO "usable capacity" was judged against), all mixes, and the rounded drift.
+- `summary`: the target, the SLO used (`cfg.slo.model_dump()` turns the pydantic object into a plain dict, so the profile records which SLO "usable capacity" was judged against), all mixes, the reference point and the rounded drift.
+- `"reference"` (Stage 4, see the comment): the reference shape (first mix) and its start and end steps in compact form. `session_check` reads it back in later sessions to see whether the machine still performs the same.
 - Written to `summary.json`, then passed as is to `update_profile`, which stores it as the profile file's `capacity` section (replacing only that section, and adding `measured_at`, `source` and the per-section `setup`).
 - Returns the results folder.
 
@@ -877,8 +1003,10 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 
 - **Closed loop finds the ceiling, open loop finds the usable capacity.** A closed loop can't overload the server, so its best rate is an upper bound; only Poisson arrivals reveal where queueing pushes p95 TTFT over the SLO.
 - **Enough samples per p95.** `min_requests_per_step` within `[min_step_s, max_step_s]`, and `low_count` where that was impossible. Earlier p95s came from 1–4 requests; a p95 of so few values is close to just the maximum.
-- **Conservative capacity.** "Highest rate where it and all lower rates met the SLO" can't be inflated by one lucky step.
-- **Everything kept.** Per-request records allow recomputing any metric (e.g. a different SLO) without re-running an hour of load.
+- **Conservative capacity.** "Highest rate where it and all lower rates met the SLO", capped at the closed-loop maximum, can't be inflated by one lucky step or by a step too short to show an overload.
+- **Everything kept.** Per-request records allow recomputing any metric without re-running an hour of load, and the profile keeps percentiles rather than only verdicts, so `judge_capacity` can re-judge it under a new SLO.
+- **One SLO definition.** `SloModel` (`src/pas/slo.py`) is shared with the trace replay, so "meets the SLO" means the same in the capacity profile and in replay results.
+- **Sessions are compared, not assumed equal.** `session_check` re-measures the reference point at the start of an experiment; NOTES.md (Stage 3) found ~30 % differences between days.
 - **Exactly one replica.** `wait_settled(cfg, 1)` before measuring through the Service; otherwise the Service would spread load over several pods.
 - **Drift is reported, not corrected.** The reference pair only tells you whether to trust the run; it cannot fix it.
 - **Load generator checked.** Open-loop steps whose requests left late (p95 lag above `MAX_LAG_S`) are flagged `generator_lagging` in the profile and on screen, so a slow generator is not mistaken for a slow server.
@@ -1096,23 +1224,27 @@ def test_step_summary_flags_a_lagging_load_generator():
 
 - Lags of 1–2 ms (normal event-loop jitter) must not raise the flag; lags of 0.5–0.6 s (far above `MAX_LAG_S` = 0.1 s) must. Catches the lag being recorded but never acted on, which was the case before this check existed.
 
-### Lines 63–69: `test_slo_check_without_tpot`
+### Lines 63–71: `test_slo_check_without_tpot`
 
 ```python
 def test_slo_check_without_tpot():
     from pas.profiling.capacity import _meets_slo
+    from pas.slo import SloModel
 
-    cfg = load_config()
-    step = {"ok": 3, "errors": 0, "ttft_s": {"p95": 0.1}, "tpot_s": {"n": 0}}   # 1-token outputs: no TPOT
-    assert _meets_slo(cfg, step)
-    assert not _meets_slo(cfg, {**step, "errors": 1})
+    slo = SloModel(load_config(sets=["slo.mode=fixed"]))
+    entry = {"errors": 0, "ttft_p95_s": 0.1, "tpot_p95_s": float("nan")}   # 1-token outputs: no TPOT
+    assert _meets_slo(slo, 128, entry)
+    assert not _meets_slo(slo, 128, {**entry, "errors": 1})
+    assert not _meets_slo(slo, 128, {"ok": 0, "errors": 5})                  # every request failed
 ```
 
-- A hand-made step summary whose TPOT summary is just `{"n": 0}`, which is what `summarize` returns when every request produced a single token (no gaps between tokens, so no TPOT).
-- With a fast TTFT (100 ms) it must meet the SLO instead of crashing with `KeyError` on the missing `p95`.
-- `{**step, "errors": 1}` copies the dict with one field changed: a single error must still fail the SLO.
+- `SloModel(load_config(sets=["slo.mode=fixed"]))`: the SLO in fixed mode, which needs no measurements (scaled mode would need idle TTFT points from a profile; this test is about the TPOT rule, not about scaling). `--set`-style overrides work in tests too.
+- `entry` is a hand-made *compact* entry, the form `_compact` stores in the profile and `_meets_slo` judges since Stage 4. Its `tpot_p95_s` is `nan`, which is what `_compact` stores when every request produced a single token (no gaps between tokens, so no TPOT).
+- `_meets_slo(slo, 128, entry)`: with a fast TTFT (100 ms) and no TPOT, a 128-token request shape must meet the SLO instead of failing on the `nan` (any comparison with `nan` is false, so a careless `tpot <= limit` would reject it).
+- `{**entry, "errors": 1}` copies the dict with one field changed: a single error must still fail the SLO.
+- `{"ok": 0, "errors": 5}` is what `_compact` stores for a step where every request failed (no latency fields at all): it must fail, not crash with `KeyError`.
 
-### Lines 72–76: `test_fmt_summary_never_uses_scientific_notation_for_large_numbers`
+### Lines 74–78: `test_fmt_summary_never_uses_scientific_notation_for_large_numbers`
 
 ```python
 def test_fmt_summary_never_uses_scientific_notation_for_large_numbers():
@@ -1124,7 +1256,7 @@ def test_fmt_summary_never_uses_scientific_notation_for_large_numbers():
 
 - Three TTFTs of about 2.6 s, printed in ms (`scale=1000`). The median must appear as `2600ms`, and no number may be written in scientific notation (`2.6e+03`), which `.3g` formatting alone would produce.
 
-### Lines 79–82: `test_server_url_targets`
+### Lines 81–84: `test_server_url_targets`
 
 ```python
 def test_server_url_targets():
@@ -1135,7 +1267,7 @@ def test_server_url_targets():
 
 - `"local"` maps to the `pas serve` container's port and `"cluster"` to the Service's host port. A mix-up would silently measure the wrong server.
 
-### Lines 85–95: `test_emulated_delay_adds_init_container_only_when_set`
+### Lines 87–97: `test_emulated_delay_adds_init_container_only_when_set`
 
 ```python
 def test_emulated_delay_adds_init_container_only_when_set():
@@ -1156,7 +1288,7 @@ def test_emulated_delay_adds_init_container_only_when_set():
 - With `emulated_startup_delay_s=45`: exactly one init container, the expected name, and the command `sh -c "sleep 45"`.
 - It must request the same resources as the server: the point is to emulate a replica that already *costs* while it loads. An init container with no CPU request would make the emulated startup free, and the waste measurement would be wrong.
 
-### Lines 98–109: `test_run_dir_never_overwrites`
+### Lines 100–111: `test_run_dir_never_overwrites`
 
 ```python
 def test_run_dir_never_overwrites(tmp_path, monkeypatch):
@@ -1178,7 +1310,7 @@ def test_run_dir_never_overwrites(tmp_path, monkeypatch):
 - Two `RunDir`s created in the same second must get different folders (the second gets a `-2` suffix), so a measurement can never overwrite another's data.
 - `config.yaml` is written into every folder (reproducibility), and `append_jsonl` appends lines in order.
 
-### Lines 112–119: `test_require_ac_power`
+### Lines 114–121: `test_require_ac_power`
 
 ```python
 def test_require_ac_power(monkeypatch):
@@ -1194,7 +1326,7 @@ def test_require_ac_power(monkeypatch):
 - `power_source` is faked to return `"battery"`. Then `require_ac_power` must raise a `PasError`, unless `experiment.require_ac_power=false`, in which case it returns the source.
 - Catches the guard silently passing, which would let throttled battery runs (3x worse TTFT, NOTES.md Stage 1) into the results.
 
-### Lines 122–136: `test_update_profile_replaces_only_its_section`
+### Lines 124–138: `test_update_profile_replaces_only_its_section`
 
 ```python
 def test_update_profile_replaces_only_its_section(tmp_path, monkeypatch):
@@ -1220,7 +1352,7 @@ def test_update_profile_replaces_only_its_section(tmp_path, monkeypatch):
 - The last line: each section carries its own `setup` (here the backend params it was measured with), not a shared top-level header that only the latest run would describe correctly.
 - Catches a bug where updating one condition wipes the other conditions or the capacity results.
 
-### Lines 139–147: `test_empty_profile_file_is_treated_as_empty`
+### Lines 141–149: `test_empty_profile_file_is_treated_as_empty`
 
 ```python
 def test_empty_profile_file_is_treated_as_empty(tmp_path, monkeypatch):
@@ -1236,7 +1368,7 @@ def test_empty_profile_file_is_treated_as_empty(tmp_path, monkeypatch):
 
 - Creates an empty profile file in a temporary directory (`write_text("")`). YAML parses an empty file as `None`, so without the `or {}` in `load_profile` this would return `None`, and the next `update_profile` would crash. It must return `{}`, the same as a missing file.
 
-### Lines 150–161: `test_startup_phases_are_consecutive_and_sum_to_total`
+### Lines 152–163: `test_startup_phases_are_consecutive_and_sum_to_total`
 
 ```python
 def test_startup_phases_are_consecutive_and_sum_to_total():
@@ -1259,7 +1391,7 @@ def test_startup_phases_are_consecutive_and_sum_to_total():
 - The 8 phases sum to `total_to_first_token` (no gap, no double counting), and `total_to_ready` = 109 − 100 = 9.
 - Catches phases measured from the wrong point (e.g. all from the scale time) or a missing phase.
 
-### Lines 164–181: `test_startup_log_parsing`
+### Lines 166–183: `test_startup_log_parsing`
 
 ```python
 def test_startup_log_parsing(monkeypatch):
@@ -1289,7 +1421,7 @@ def test_startup_log_parsing(monkeypatch):
 - `process_start` is the first line (the `warn:` line), before `runtime_init`.
 - Adding a marker that never appears must raise `PasError`: a missing marker must fail loudly, not produce a wrong phase.
 
-### Lines 184–195: `test_prompt_factory_reaches_exact_length`
+### Lines 186–197: `test_prompt_factory_reaches_exact_length`
 
 ```python
 def test_prompt_factory_reaches_exact_length():
@@ -1311,7 +1443,7 @@ def test_prompt_factory_reaches_exact_length():
 - For lengths 1, 5, 64 and 300, `make(n)` must produce exactly `n` tokens. The 2-token word forces the factory's fix-up loop (drop or add words) to work.
 - `make_many(20, 5)` must return 5 *distinct* prompts: identical prompts would share prefixes a prefix cache could exploit, making requests look cheaper than real ones.
 
-### Lines 198–215: `test_closed_loop_runs_until_min_requests`
+### Lines 200–217: `test_closed_loop_runs_until_min_requests`
 
 ```python
 def test_closed_loop_runs_until_min_requests(monkeypatch):
@@ -1339,7 +1471,7 @@ def test_closed_loop_runs_until_min_requests(monkeypatch):
 - Second call: an impossible `min_requests` with `max_s=0.05`. With 10 ms requests only about 5 fit, so fewer than 10 records: `max_s` is a hard cap.
 - This is the regression test for the Stage 3 fix "minimum requests per load step": before it, steps ended by time alone, and some p95 values came from 1–4 requests.
 
-### Lines 218–229: `test_git_dirty_ignores_profiles`
+### Lines 220–231: `test_git_dirty_ignores_profiles`
 
 ```python
 def test_git_dirty_ignores_profiles(monkeypatch):
@@ -1362,7 +1494,7 @@ def test_git_dirty_ignores_profiles(monkeypatch):
 - `power_source` is faked to `"ac"` because the snapshot calls it (and it would run PowerShell). Only the `/proc` reads still happen for real; they are instant and don't affect `git_dirty`.
 - Catches every measurement being marked "dirty" just because a previous measurement updated the profile file.
 
-### Lines 232–237: A step without TPOT still prints
+### Lines 234–239: A step without TPOT still prints
 
 ```python
 def test_capacity_line_prints_without_tpot():
@@ -1376,7 +1508,7 @@ def test_capacity_line_prints_without_tpot():
 - Builds a minimal successful step whose TPOT summary is empty (`{"n": 0}`), which is what `summarize` returns when every request produced a single token (no gaps between tokens, so no TPOT).
 - `_line` must format it without crashing and show `nan` for the missing TPOT. Before this fix it read `step['tpot_s']['p50']` directly and raised `KeyError`; a writer found that while documenting the code.
 
-### Lines 240–250: Open-loop steps reach their minimum request count
+### Lines 242–252: Open-loop steps reach their minimum request count
 
 ```python
 def test_poisson_arrivals_reach_min_count_within_max():
@@ -1397,7 +1529,7 @@ def test_poisson_arrivals_reach_min_count_within_max():
 - With a cap of 50 s at 0.05 requests/s (about 2.5 expected arrivals), the schedule stays short of 30 and never goes past 50 s: the cap always wins.
 - Common random numbers: the same seed at twice the rate must give exactly the same schedule at half the times. That is what makes steps at different rates comparable.
 
-### Lines 253–261: The profile records when its data was measured
+### Lines 255–263: The profile records when its data was measured
 
 ```python
 def test_profile_records_when_data_was_measured(tmp_path, monkeypatch):

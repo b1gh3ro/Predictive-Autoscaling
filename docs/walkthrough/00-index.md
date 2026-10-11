@@ -19,7 +19,8 @@ the matching section here is updated (see "Keeping this in sync" at the bottom).
 | 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `src/pas/deploy/manifests.py`, `src/pas/deploy/monitoring.py` | The Kubernetes objects we generate, the drain hook, Prometheus/Grafana setup, every dashboard query |
 | 5 | [05-tests-and-scripts.md](05-tests-and-scripts.md) | `tests/*.py`, `scripts/stage2/*.py`, `scripts/docs_sync.py` | What each test proves and which bug it would catch; the two experiment scripts behind the Stage 2 findings; the docs sync tool |
 | 6 | [06-measurement-foundations.md](06-measurement-foundations.md) | `src/pas/stats.py`, `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py` | How measurements are summarized, saved and made reproducible; exact-length prompts; closed- and open-loop load; the profile file |
-| 7 | [07-profilers.md](07-profilers.md) | `src/pas/profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/measure_all.py`, `tests/test_stage3.py` | The Stage 3 measurements: cold-start phase breakdown and per-replica capacity |
+| 7 | [07-profilers.md](07-profilers.md) | `src/pas/profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/measure_all.py`, `tests/test_stage3.py` | The Stage 3 measurements: cold-start phase breakdown and per-replica capacity; re-judging a profile under a new SLO; the session check |
+| 8 | [08-trace-replay.md](08-trace-replay.md) | `src/pas/slo.py`, `trace.py`, `replay.py`, `scripts/stage4/replay_fixed.py`, `tests/test_stage4.py` | SLOs, traces and replaying recorded traffic |
 
 If you only have 20 minutes: read the "What this file is for" and "Design
 notes" parts of each section, and skip the line-by-line bullets.
@@ -40,6 +41,7 @@ down to the hardware:
      ├─ serve / stop ──► docker run <ContainerSpec>           (one local replica)
      ├─ smoke ─────────► client.py ──HTTP──► model server      (one timed request + metrics check)
      ├─ profile ───────► profiling/  (startup phases, capacity sweeps) ─► results/ + profiles/
+     ├─ trace / replay ► trace.py (BurstGPT window) ─► replay.py ─► loadgen.py ─► model server(s)
      └─ cluster up ────► deploy/cluster.py
                             ├─ kind: a Kubernetes node inside a Docker container
                             ├─ deploy/monitoring.py ─► Helm: Prometheus, kube-state-metrics, Grafana (+ dashboard)
@@ -58,6 +60,8 @@ down to the hardware:
 | Server-specific metric names | `backend.metric_map` | dashboard, drain hook, smoke test, scripts |
 | Names and ports of cluster objects | constants in `deploy/manifests.py` and `deploy/monitoring.py` | cluster commands, scripts, tests |
 | "Wait until X" | `util.wait_until` | `pas serve` health check, scrape-target wait |
+| Downloading a file | `util.download` | `pas fetch-model`, `pas fetch-trace` |
+| What "meets the SLO" means | `slo.SloModel` | capacity profile verdicts, replay results |
 | Talking to Prometheus | `prom.Prometheus` | cluster status/wait, scripts |
 
 ## How one request flows (`pas smoke`)
@@ -105,6 +109,10 @@ down to the hardware:
 - **Drain / abort**: on scale-down, wait for in-flight requests to finish /
   cut them off.
 - **SSE (Server-Sent Events)**: a streaming HTTP response made of `data: ...` lines.
+- **SLO (service-level objective)**: the latency target a request must meet
+  (here: TTFT within 5 × its idle TTFT, TPOT within 100 ms).
+- **Trace / replay**: a log of real requests (arrival time, prompt and output
+  length); replaying it sends the same requests at the same relative times.
 
 ## Keeping this in sync
 

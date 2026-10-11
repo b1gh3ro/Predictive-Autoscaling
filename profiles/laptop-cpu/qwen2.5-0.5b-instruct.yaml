@@ -186,15 +186,17 @@ capacity:
     emulated_startup_delay_s: 0.0
   target: cluster
   slo:
+    mode: scaled
+    ttft_scale: 5.0
     ttft_ms: 2000.0
-    tpot_ms: 200.0
+    tpot_ms: 100.0
   mixes:
     in128_out128:
       input_tokens: 128
       output_tokens: 128
       max_req_per_s: 0.521
       max_output_tok_per_s: 66.6
-      max_rate_meeting_slo: 0.391
+      max_rate_meeting_slo: 0.469
       closed_loop:
       - concurrency: 1
         low_count: false
@@ -275,7 +277,7 @@ capacity:
         errors: 0
       - rate_per_s: 0.469
         fraction_of_best: 0.9
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.369
         output_tok_per_s: 47.3
@@ -315,12 +317,13 @@ capacity:
         generator_lagging: false
         requests: 30
         errors: 0
+      ttft_limit_s: 3.684
     in512_out128:
       input_tokens: 512
       output_tokens: 128
       max_req_per_s: 0.256
       max_output_tok_per_s: 32.8
-      max_rate_meeting_slo: 0.0
+      max_rate_meeting_slo: 0.256
       closed_loop:
       - concurrency: 1
         low_count: false
@@ -373,7 +376,7 @@ capacity:
       open_loop:
       - rate_per_s: 0.128
         fraction_of_best: 0.5
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.103
         output_tok_per_s: 13.2
@@ -387,7 +390,7 @@ capacity:
         errors: 0
       - rate_per_s: 0.192
         fraction_of_best: 0.75
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.153
         output_tok_per_s: 19.6
@@ -401,7 +404,7 @@ capacity:
         errors: 0
       - rate_per_s: 0.23
         fraction_of_best: 0.9
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.183
         output_tok_per_s: 23.4
@@ -415,7 +418,7 @@ capacity:
         errors: 0
       - rate_per_s: 0.256
         fraction_of_best: 1.0
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.203
         output_tok_per_s: 26.0
@@ -429,7 +432,7 @@ capacity:
         errors: 0
       - rate_per_s: 0.307
         fraction_of_best: 1.2
-        meets_slo: false
+        meets_slo: true
         low_count: false
         req_per_s: 0.242
         output_tok_per_s: 31.0
@@ -441,6 +444,7 @@ capacity:
         generator_lagging: false
         requests: 30
         errors: 0
+      ttft_limit_s: 14.298
     in1024_out64:
       input_tokens: 1024
       output_tokens: 64
@@ -567,6 +571,7 @@ capacity:
         generator_lagging: false
         requests: 30
         errors: 0
+      ttft_limit_s: 23.584
     in128_out512:
       input_tokens: 128
       output_tokens: 512
@@ -693,4 +698,32 @@ capacity:
         generator_lagging: false
         requests: 30
         errors: 0
+      ttft_limit_s: 3.11
   reference_drift: 0.0222
+  reference:
+    input_tokens: 128
+    output_tokens: 128
+    start:
+      low_count: false
+      req_per_s: 0.306
+      output_tok_per_s: 39.1
+      ttft_p50_s: 0.6913
+      ttft_p95_s: 0.7831
+      tpot_p50_s: 0.0203
+      tpot_p95_s: 0.0215
+      e2e_p50_s: 3.26
+      generator_lagging: false
+      requests: 30
+      errors: 0
+    end:
+      low_count: false
+      req_per_s: 0.312
+      output_tok_per_s: 40.0
+      ttft_p50_s: 0.6104
+      ttft_p95_s: 0.7627
+      tpot_p50_s: 0.0199
+      tpot_p95_s: 0.0217
+      e2e_p50_s: 3.163
+      generator_lagging: false
+      requests: 30
+      errors: 0

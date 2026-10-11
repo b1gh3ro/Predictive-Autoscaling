@@ -29,6 +29,11 @@ from pydantic import BaseModel, ConfigDict
 from pas.config import Config
 
 MODEL_MOUNT = "/models"   # directory inside the container where the weights are mounted
+# In Kubernetes, every replica's environment has this variable set to its pod
+# name (via the downward API), and "$(POD_NAME)" in container args is replaced
+# by it. `pas serve` has no such variable; it replaces "$(POD_NAME)" in the
+# args with the container name itself before calling docker.
+POD_NAME_VAR = "POD_NAME"
 
 
 class Metric(StrEnum):
@@ -79,6 +84,7 @@ class StreamChunk:
     completion_tokens: int | None = None   # only present on the final usage chunk
     prompt_tokens: int | None = None
     is_token: bool = False                 # chunk carries newly generated token(s)
+    model: str | None = None               # the response's "model" field (see served_by)
 
 
 class BackendParams(BaseModel):
@@ -146,7 +152,7 @@ class ModelServerBackend(ABC):
         if payload == "[DONE]":
             return StreamChunk(done=True)
         obj = json.loads(payload)
-        chunk = StreamChunk()
+        chunk = StreamChunk(model=obj.get("model"))
         if obj.get("choices"):
             c = obj["choices"][0]
             chunk.text = c.get("text", "")
@@ -208,6 +214,14 @@ while true; do
   sleep {poll_s:g}
 done
 """
+
+    def served_by(self, chunk: StreamChunk) -> str | None:
+        """Which replica produced this response, if the backend can tell (None = unknown).
+
+        Through a Kubernetes Service the client can't see which pod answered;
+        each backend needs its own trick to reveal it.
+        """
+        return None
 
     def canonical_metrics(self, samples: dict[str, float]) -> dict[Metric, float]:
         """Translate parsed Prometheus samples ({name: value}) into canonical names."""

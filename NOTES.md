@@ -366,3 +366,73 @@ battery check), Grafana using ~18% of a CPU in the background, a documentation a
 start of today's run, thermal state. **Consequences for Stage 5:** compare policies only within one session,
 interleaved (A, B, A, B), with a reference step at the start of every experiment that is checked against the
 profile; never compare numbers measured on different days.
+
+### 2026-10-09: decisions after Stage 3 (made by the user)
+1. **Laptop SLOs scale with prompt length.** A request violates the TTFT SLO if its TTFT exceeds
+   5 × the unloaded TTFT for its prompt length (from the capacity profile); TPOT SLO 100 ms (≈5 × the
+   unloaded ~21 ms). Same rule later on GPUs ("SLO scale", as in DistServe). Implemented in Stage 4.
+2. **Experiments run both with and without an emulated GPU-like startup delay** (~50 s, replaced by the
+   Phase 2 measured value), results labelled. Doubles experiment time; needed because laptop startup
+   (~2.3 s) hides scale-up lateness.
+
+## Stage 4 — trace replay at fixed replica counts (2026-10-09, code done; measurement pending AC power)
+
+**Built:** `pas fetch-trace` (BurstGPT_1.csv, 52 MB, v2.0 release), `pas trace stats`,
+`pas replay [--session-check]`; `src/pas/slo.py` (length-scaled SLOs), `src/pas/trace.py` (window, filters,
+clamping, compression, rate scaling), `src/pas/replay.py`; pod identity in every response; a session check
+(`profiling.capacity.session_check`); `scripts/stage4/replay_fixed.py`: replays at 1, 2, 3, 4, 4, 3, 2, 1
+replicas ("ABBA", so steady drift hits every count alike), each with its own session check (~3 h).
+
+### BurstGPT_1, characterized (whole file)
+- 1,429,737 requests over 61.0 days; ChatGPT 85%, GPT-4 15%; API log 89%, conversation log 11%.
+- 1.8% failed (0 response tokens); skipped by default.
+- Prompt tokens: mean 622, p10 76, p50 262, p90 1824, p99 3389, max 29,665.
+  Output tokens: mean 126, p10 3, p50 36, p90 276, p99 1505.
+- Mean rate 0.27 req/s, but **extremely bursty**: inter-arrival CV 13.3 (Poisson: 1); per-minute counts p50 2,
+  p99 206, max 1250. Busiest 10 minutes: 11.2 req/s. Strong daily cycle (~10x between 7 am and midday).
+
+### Choosing a replay window (a lesson)
+- First pick, by *mean* prompt length matching the trace (618 vs 622), turned out to be a templated batch job:
+  prompts p10/p50/p90 422/673/701 tokens, outputs p50 13. Matching a mean says little about a distribution.
+- Re-selected by comparing p10/p50/p90 of prompt and output lengths with the whole trace, among the 165
+  20-minute windows with 0.4–0.6 req/s. **No window is close** (best: percentiles ~1.5x off on average): the
+  request mix shifts over the trace, so a 20-minute window is not a sample of the whole. Experiments must state
+  their window; Phase 3 should use several.
+- Default: start 2,406,000 s (day 28), 20 min, 603 requests, 0.50 req/s mean, 1.6 req/s peak (10 s), CV 3.0,
+  prompts p10/p50/p90 163/527/1127, outputs 2/48/308. Burstier alternative: 2,550,000 (peak 3.1 req/s, CV 5.4).
+
+### SLO model (user decision 2026-10-09) and what it changes
+- Idle TTFT fitted from the capacity profile: **0.19 s + 4.56 ms per prompt token** (~220 prompt tokens/s).
+  TTFT limit = 5x that: 3.9 s at 128 tokens, 6.9 s at 262 (trace median), 24 s at 1024, 47.6 s at 2048.
+  TPOT limit 100 ms.
+- The capacity profile keeps raw percentiles, so it was re-judged under the new SLO without re-measuring.
+  Usable rate per replica: 128/128 0.47 req/s (90% of max), 512/128 0.26 (capped at max, see below),
+  1024/64 **none**, 128/512 0.12 (75%).
+- **Long prompts fail on TPOT, not TTFT:** with 1024-token prompts p95 TPOT is 211 ms already at 50% load.
+  One request's prefill stalls every other request's decode on the same replica. llama.cpp's batch size
+  (`-b`, how many prompt tokens are processed per step) is its knob for interleaving; worth testing as a
+  backend parameter (cf. chunked prefill on GPUs).
+- Usable rate is now capped at the closed-loop maximum: at 120% of max for 512-token prompts every step still
+  "passed" (the queue grows without bound but too slowly for a ~30-request step under a 14 s TTFT limit).
+
+### Functional replay (on battery; labelled `functional`, not a result)
+2 replicas, first 2 minutes of the window (0.95 req/s, busier than the window's average): 114 requests,
+**pod identity worked** (51/51 per pod), SLO attainment 1.8%, TTFT p50 146 s, 12 client timeouts (300 s,
+0 tokens received). 2 replicas (~0.6 req/s at this mix) were overloaded, and the CPU was throttled.
+Session check on battery: **78%** of the profile's reference throughput (flagged, as intended).
+
+### Open questions this raised
+- When a client times out, does llama.cpp stop working on the abandoned request? If not, that's wasted work
+  (a waste category for Phase 4). Check in Stage 5.
+- Saved configs from older runs no longer validate against the current schema (fields were added); a run is
+  reproduced from its config *plus* the git commit in `environment.json`, which is how it was designed. A
+  config-upgrade step may be worth adding if this becomes common.
+
+### 2026-10-09: review fixes before measuring (found by the walkthrough writers)
+Failed requests were counted as passing TPOT (overstated TPOT attainment); cost stopped at the last
+*successful* request (trailing timeouts uncounted; now `makespan_s` to the last end of any request);
+the end-of-session check was only printed; the batch ran 1→4 once (drift would look like a replica-count
+effect; now ABBA with a check per replay); a jitter edge case in `trace.describe`; `pas replay` couldn't
+run a session check (`--session-check`); fixed-mode `idle_ttft_s` crashed; a capacity config check ran
+minutes into the sweep; a misleading comment. Known limit kept: TTFT limits for prompts > 1024 tokens are
+extrapolated from the 128–1024 token profile points.

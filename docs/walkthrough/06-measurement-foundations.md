@@ -563,9 +563,9 @@ class PromptFactory:
 
 ## `src/pas/loadgen.py`
 
-**What this file is for.** It sends many requests to a model server and records one dict per request (when it was sent, TTFT, TPOT, end-to-end time, token counts, ok/error). It offers the two standard ways to generate load, *closed loop* (a fixed number of clients, each waiting for its previous answer) and *open loop* (requests on a schedule, here Poisson arrivals), plus `step_summary`, which turns one step's records into throughput and latency percentiles.
+**What this file is for.** It sends many requests to a model server and records one dict per request (when it was sent, TTFT, TPOT, end-to-end time, token counts, ok/error). It offers the two standard ways to generate load, *closed loop* (a fixed number of clients, each waiting for its previous answer) and *open loop* (requests on a schedule: Poisson arrivals for profiling, recorded arrival times for trace replay), the `Planned` request type that describes one scheduled request, plus `step_summary`, which turns one step's records into throughput and latency percentiles.
 
-**Where it fits.** `src/pas/profiling/capacity.py` uses all of it: `closed_loop` for each concurrency level and for the reference step at start and end, `poisson_arrivals` + `open_loop` for each fraction of the best rate, and `step_summary` for each step's line in `steps.jsonl` and in the profile file. Requests go through `complete_on_new_connection` from `src/pas/client.py` (one streaming request on a fresh TCP connection, timed with a monotonic clock). Statistics come from `src/pas/stats.py`. `tests/test_stage3.py` checks the Poisson schedule, `step_summary` and the closed-loop stopping rule. The Stage 4 trace replayer will be an open-loop generator.
+**Where it fits.** `src/pas/profiling/capacity.py` uses all of it: `closed_loop` for each concurrency level and for the reference step at start and end, `poisson_arrivals` + `same_shape` + `open_loop` for each fraction of the best rate, and `step_summary` for each step's line in `steps.jsonl` and in the profile file. Requests go through `complete_on_new_connection` from `src/pas/client.py` (one streaming request on a fresh TCP connection, timed with a monotonic clock). Statistics come from `src/pas/stats.py`. `tests/test_stage3.py` checks the Poisson schedule, `step_summary` and the closed-loop stopping rule. The Stage 4 trace replayer (`src/pas/replay.py`, page 08) builds one `Planned` per trace request (each with its own prompt length, output length and trace tags) and sends them with `open_loop`.
 
 ### Lines 1–16: module docstring: closed loop vs open loop
 
@@ -593,7 +593,7 @@ be recomputed later without re-running anything.
 - *Poisson arrivals*: many independent users each sending now and then add up to arrivals that are random and independent, at some average rate. That is a Poisson process (explained at `poisson_arrivals`).
 - "Every request becomes one record": raw data is kept, so new metrics can be computed later from `requests.jsonl` without re-running hours of load.
 
-### Lines 18–27: imports
+### Lines 18–28: imports
 
 ```python
 from __future__ import annotations
@@ -601,6 +601,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from dataclasses import dataclass, field
 from itertools import cycle
 
 from pas.backends.base import ModelServerBackend
@@ -610,10 +611,11 @@ from pas.stats import summarize
 
 - `asyncio`: Python's single-threaded concurrency. Many requests can be "in flight" at once because while one waits for the network (`await`), the event loop runs another. No threads, so no locks are needed.
 - `random`: the seeded generator for Poisson gaps. `time`: `time.monotonic()` for schedules, send times and step length (a clock that never jumps), `time.time()` for the wall-clock `sent_at` (comparable with Prometheus and other processes).
+- `from dataclasses import dataclass, field`: for the `Planned` class below (`@dataclass` writes `__init__` and friends from the annotated fields; `field(default_factory=dict)` gives each instance its own fresh empty dict).
 - `from itertools import cycle`: `cycle(prompts)` repeats the list forever: p1, p2, ..., pn, p1, p2, ...
 - `ModelServerBackend`, `RequestResult`, `complete_on_new_connection` from the client page; `summarize` from `stats.py`.
 
-### Line 30: `MAX_LAG_S`: when is the load generator too slow?
+### Line 31: `MAX_LAG_S`: when is the load generator too slow?
 
 ```python
 MAX_LAG_S = 0.1   # open loop: if the p95 send delay exceeds this, the generator (not the server) was the bottleneck
@@ -622,7 +624,7 @@ MAX_LAG_S = 0.1   # open loop: if the p95 send delay exceeds this, the generator
 - A module-level constant (upper-case name by Python convention). In an open-loop step, each request should leave at its scheduled time; `lag_s` is how late it actually left (see `open_loop`). If the 95th percentile of that lag is above 0.1 s, the load generator itself could not keep up, so the server did not receive the load the step claims. `step_summary` turns this into a `generator_lagging` flag.
 - Why 0.1 s: it is small next to the gaps between requests at the rates measured on the laptop (several tenths of a second and up), yet far above normal event-loop scheduling noise (around a millisecond). It is a code constant rather than a config value because it judges the measurement tool, not the experiment.
 
-### Lines 33–42: `record`: one request's log line
+### Lines 34–43: `record`: one request's log line
 
 ```python
 def record(res: RequestResult, sent: tuple[float, float], **tags) -> dict:
@@ -639,11 +641,11 @@ def record(res: RequestResult, sent: tuple[float, float], **tags) -> dict:
 
 - `sent: tuple[float, float]`: the send moment, read from two clocks at once (made by `_now()` below).
 - Why two clocks (docstring): the *wall clock* (`time.time()`, seconds since 1970) is the time of day; it is what server logs and Prometheus use, so it lets us line a request up with them. But the operating system may correct it at any moment, and on WSL2 it was seen jumping by about a second (NOTES.md, Stage 3). The *monotonic clock* (`time.monotonic()`) only counts forward at a steady rate from an arbitrary starting point, so its values mean nothing on their own, but the difference between two readings is a correct duration. So: wall time to *locate* a request, monotonic time to *measure* with.
-- `res.to_dict()` turns the `RequestResult` dataclass into a plain dict (`ok`, `ttft_s`, `tpot_s`, `e2e_s`, `prompt_tokens`, `completion_tokens`, `finish_reason`, `text`, `chunk_times_s`, `error`).
+- `res.to_dict()` turns the `RequestResult` dataclass into a plain dict (`ok`, `ttft_s`, `tpot_s`, `e2e_s`, `prompt_tokens`, `completion_tokens`, `finish_reason`, `served_by`, `text`, `chunk_times_s`, `error`). `served_by` (Stage 4) is the replica that answered, so every record says which pod served it.
 - `d.pop("text")`: the generated text is dropped; with outputs of random words it carries no information, and only its length (`completion_tokens`) matters. It would make `requests.jsonl` much larger.
 - `{**tags, "sent_at": sent[0], "sent_mono": sent[1], **d}`: builds one dict from several parts. `**tags` are labels from the caller (e.g. `client=3`, `concurrency=4`, `lag_s=...`), `sent_at` is the wall-clock send time, `sent_mono` the monotonic one, `**d` the measured fields. Later keys win on a name clash, so a tag can never overwrite a measurement.
 
-### Lines 45–46: `_now`: read both clocks
+### Lines 46–47: `_now`: read both clocks
 
 ```python
 def _now() -> tuple[float, float]:
@@ -652,7 +654,7 @@ def _now() -> tuple[float, float]:
 
 - Returns `(wall, monotonic)` as a tuple, the `sent` argument of `record`. One helper means both load generators take the two readings the same way, back to back (they are microseconds apart).
 
-### Lines 49–57: `closed_loop`: signature and the stopping rule
+### Lines 50–58: `closed_loop`: signature and the stopping rule
 
 ```python
 async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
@@ -671,7 +673,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
 - *The stopping rule* (docstring): keep starting requests while the step is younger than `min_s` **or** fewer than `min_requests` have started, but never after `max_s`. Why: a step must be long enough in time (so the server reaches a steady state) and have enough requests (a p95 from 4 requests means nothing, see `stats.py`), but slow configurations must not run forever. Defaults in `configs/base.yaml`: 20 s, 30 requests, 240 s.
 - "Requests still running at the end are allowed to finish": the rule only decides whether to *start* another request. Cutting off running requests would leave half-finished work and records without a result.
 
-### Lines 58–65: `closed_loop`: state and `keep_going`
+### Lines 59–66: `closed_loop`: state and `keep_going`
 
 ```python
     prompt_iter = cycle(prompts)   # reuses prompts if the list runs out (fine with prompt caching off)
@@ -689,7 +691,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
 - `started = 0`: how many requests have been started (not finished). `records: list[dict] = []`: finished requests.
 - `keep_going()` is a nested function (a *closure*: it can read `t0`, `started`, `min_s`, ... from the enclosing function). `elapsed < max_s and (elapsed < min_s or started < min_requests)` is exactly the docstring's rule: the hard limit first, then "too young or too few".
 
-### Lines 67–76: `closed_loop`: the clients and `gather`
+### Lines 68–77: `closed_loop`: the clients and `gather`
 
 ```python
     async def client(i: int) -> None:
@@ -713,7 +715,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
 - `await asyncio.gather(*(client(i) for i in range(concurrency)))`: create N client coroutines and run them concurrently; `gather` finishes when all of them have returned, i.e. when every client has stopped starting requests and its last request is done.
 - `return records`: one record per request, failed ones included (`ok: false`).
 
-### Lines 79–97: `poisson_arrivals`: a random but reproducible schedule
+### Lines 80–98: `poisson_arrivals`: a random but reproducible schedule
 
 ```python
 def poisson_arrivals(rate_per_s: float, seed: int, *, min_s: float, max_s: float,
@@ -747,12 +749,44 @@ def poisson_arrivals(rate_per_s: float, seed: int, *, min_s: float, max_s: float
 - `t += rng.expovariate(rate_per_s)`: draw the next gap. `expovariate(lambd)` takes the rate λ (not the mean) and returns an exponentially distributed number with mean `1/λ`: at 10 requests/s, gaps average 0.1 s.
 - `if t >= max_s or (t >= min_s and len(out) >= min_count): return out`: the stopping rule above, checked before each new arrival is added. Otherwise `out.append(t)`. With only a duration (`min_s = max_s`, no `min_count`), the number of arrivals is itself random, about `rate * duration` (the test expects 1800 to 2200 for 10/s over 200 s).
 
-### Lines 100–107: `open_loop`: signature and the lag check
+### Lines 101–108: `Planned`: one request on the schedule
 
 ```python
-async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
-                    arrivals: list[float], **tags) -> list[dict]:
-    """Send one request at each arrival time (seconds from now), regardless of how the server is doing.
+@dataclass(frozen=True)
+class Planned:
+    """One request to send at a planned time."""
+
+    offset: float                  # seconds from the start of the schedule
+    prompt: str
+    max_tokens: int                # output length to force (ignore_eos)
+    tags: dict = field(default_factory=dict)   # extra fields copied into its record (e.g. trace metadata)
+```
+
+- `Planned` (Stage 4) describes one request of an open-loop schedule: *when* to send it and *what* to send. Before Stage 4, `open_loop` took one list of send times plus one prompt list and one output length for all requests, which was enough for capacity profiling (every request in a step has the same shape) but not for a trace, where every request has its own prompt and output length.
+- `@dataclass(frozen=True)`: `frozen` makes instances read-only after creation (assigning to a field raises an error), so a schedule cannot be changed by accident while it is being sent.
+- `offset: float`: when to send, in seconds from the start of the schedule.
+- `prompt: str`: the prompt text (built with the exact token count by `PromptFactory`).
+- `max_tokens: int`: the output length to force; the server is asked to ignore end-of-sequence tokens, so the answer has exactly this many tokens (see `completion_request` in `backends/base.py`).
+- `tags: dict = field(default_factory=dict)`: extra fields copied into this request's record, e.g. the trace row's original timestamp and token counts, so analysis can relate a measured request back to the trace. `default_factory=dict` creates a new empty dict per instance; a plain `= {}` default would be one dict shared by all instances, the classic mutable-default bug (dataclasses refuse it).
+
+### Lines 111–114: `same_shape`: a schedule for capacity profiling
+
+```python
+def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> list[Planned]:
+    """A schedule where every request has the same shape (capacity profiling), cycling through prompts."""
+    prompt_iter = cycle(prompts)
+    return [Planned(t, next(prompt_iter), max_tokens) for t in arrivals]
+```
+
+- Turns the old style of input (send times from `poisson_arrivals`, a pool of prompts of one length, one output length) into a list of `Planned`, so `capacity.py` keeps working with the new `open_loop`.
+- `prompt_iter = cycle(prompts)` repeats the prompt pool if there are more arrivals than prompts; `next(prompt_iter)` takes the next one. Reusing a prompt is fine because prompt caching is off (`cache_prompt: false`), so a repeated prompt costs the server the same as a new one.
+- The list comprehension makes one `Planned` per arrival time `t`, without tags.
+
+### Lines 117–123: `open_loop`: signature and the lag check
+
+```python
+async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], **tags) -> list[dict]:
+    """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
     `lag_s` records how late each request actually left compared with its
     schedule. Large lags mean the *load generator* couldn't keep up, which
@@ -760,49 +794,49 @@ async def open_loop(url: str, backend: ModelServerBackend, prompts: list[str], m
     """
 ```
 
-- Like `closed_loop`, but instead of a concurrency it takes `arrivals`, the schedule from `poisson_arrivals` (or later from a trace).
+- Like `closed_loop`, but instead of a concurrency it takes `plan`, a list of `Planned` requests in time order: from `same_shape(poisson_arrivals(...), ...)` in capacity profiling, or one per trace request in `replay.py`. `**tags` are labels added to every record of this call (e.g. `replicas=2` in a replay; `capacity.py` passes none here and adds its labels in `run_step` instead).
 - "regardless of how the server is doing": the next request is sent on time even if earlier ones are still running, so the number in flight is not bounded.
 - *Lag of the load generator*: the generator itself is a program on the same laptop. If it is slow (the event loop is busy parsing many streams, or the CPU is saturated by the model server), a request scheduled for t = 10.0 s may leave at 10.3 s. Then the server saw a smoother, lighter load than intended, and the measurement is wrong without the server being at fault. So each record carries `lag_s`, `step_summary` reports its distribution and sets `generator_lagging` when the p95 lag exceeds `MAX_LAG_S`, and `capacity.py` prints a warning on that step's line.
 
-### Lines 108–116: `open_loop`: one scheduled request
+### Lines 124–131: `open_loop`: one scheduled request
 
 ```python
-    prompt_iter = cycle(prompts)
     t0 = time.monotonic()
     records: list[dict] = []
 
-    async def one(offset: float, prompt: str) -> None:
+    async def one(p: Planned) -> None:
         sent = _now()
-        lag = sent[1] - t0 - offset
-        res = await complete_on_new_connection(url, backend, prompt, max_tokens)
-        records.append(record(res, sent, sched_offset_s=offset, lag_s=lag, **tags))
+        lag = sent[1] - t0 - p.offset
+        res = await complete_on_new_connection(url, backend, p.prompt, p.max_tokens)
+        records.append(record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags))
 ```
 
-- `prompt_iter = cycle(prompts)`, `t0 = time.monotonic()`, `records = []`: as in `closed_loop`.
-- `async def one(offset, prompt)`: one request, scheduled for `offset` seconds after `t0`.
+- `t0 = time.monotonic()`, `records = []`: as in `closed_loop`.
+- `async def one(p)`: sends one planned request, scheduled for `p.offset` seconds after `t0`.
 - `sent = _now()`: both clocks at the moment the request actually starts.
-- `lag = sent[1] - t0 - offset`: `sent[1]` is the monotonic reading, the same clock as `t0`, so `sent[1] - t0` is how long after the step's start the request really left; minus its scheduled `offset`, that is how late it is. It is measured when this task actually began running, so it also includes any delay of the event loop in starting it.
-- `res = await complete_on_new_connection(...)`, then `records.append(record(res, sent, sched_offset_s=offset, lag_s=lag, **tags))`: the schedule and the lag are saved with the request.
+- `lag = sent[1] - t0 - p.offset`: `sent[1]` is the monotonic reading, the same clock as `t0`, so `sent[1] - t0` is how long after the start the request really left; minus its scheduled offset, that is how late it is. It is measured when this task actually began running, so it also includes any delay of the event loop in starting it.
+- `res = await complete_on_new_connection(url, backend, p.prompt, p.max_tokens)`: this request's own prompt and output length.
+- `records.append(record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags))`: the schedule, the lag, the call-wide tags and this request's own tags are saved with the measurement. If a call-wide tag and a request tag had the same name, Python would raise `TypeError` (a keyword given twice), so a clash cannot pass silently.
 
-### Lines 118–123: `open_loop`: the scheduler
+### Lines 133–138: `open_loop`: the scheduler
 
 ```python
     tasks = []
-    for offset in arrivals:
-        await asyncio.sleep(max(0.0, t0 + offset - time.monotonic()))
-        tasks.append(asyncio.create_task(one(offset, next(prompt_iter))))
+    for p in plan:
+        await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))
+        tasks.append(asyncio.create_task(one(p)))
     await asyncio.gather(*tasks)
     return records
 ```
 
 - `tasks = []` collects the running requests.
-- `for offset in arrivals:` in time order.
-- `await asyncio.sleep(max(0.0, t0 + offset - time.monotonic()))`: sleep until this arrival's time. Sleeping (instead of a busy loop) gives the event loop to the requests already in flight. If we are already late, `max(0.0, ...)` makes it a zero sleep, which still yields once to the event loop.
-- `tasks.append(asyncio.create_task(one(offset, next(prompt_iter))))`: `create_task` schedules the coroutine to run concurrently and returns at once, *without waiting for the request*. That is the core of the open loop: the scheduler moves on to the next arrival while this request runs. (Contrast with `closed_loop`, where each client `await`s its request before starting the next.) Keeping the task objects in a list also stops Python from garbage-collecting them mid-flight.
+- `for p in plan:` in time order (the plan must be sorted by `offset`; a request listed after a later one would simply be sent late and show up as lag).
+- `await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))`: sleep until this request's time. Sleeping (instead of a busy loop) gives the event loop to the requests already in flight. If we are already late, `max(0.0, ...)` makes it a zero sleep, which still yields once to the event loop.
+- `tasks.append(asyncio.create_task(one(p)))`: `create_task` schedules the coroutine to run concurrently and returns at once, *without waiting for the request*. That is the core of the open loop: the scheduler moves on to the next arrival while this request runs. (Contrast with `closed_loop`, where each client `await`s its request before starting the next.) Keeping the task objects in a list also stops Python from garbage-collecting them mid-flight.
 - `await asyncio.gather(*tasks)`: after the last arrival, wait for all requests still running.
 - `return records`. The records are in completion order, not send order; `sched_offset_s` and `sent_at` give the order if needed.
 
-### Lines 126–135: `step_summary`: elapsed time of the step, and the lag
+### Lines 141–150: `step_summary`: elapsed time of the step, and the lag
 
 ```python
 def step_summary(records: list[dict]) -> dict:
@@ -826,7 +860,7 @@ def step_summary(records: list[dict]) -> dict:
 - *Throughput over elapsed time*: rates below divide by this elapsed time, not by summed request durations. That is what "requests per second" means for a server: how much work it completed per second of real time. It includes the start (clients ramping up) and the end (last requests finishing while other clients are idle), which slightly understates the steady-state rate; longer steps make that edge effect smaller.
 - `lag = summarize(r.get("lag_s") for r in records)`: the open-loop lag distribution. `r.get` returns `None` for closed-loop records, which have no lag, and `summarize` drops `None`, so closed-loop steps get `{"n": 0}` (the comment). It is stored in a variable because it is used twice below.
 
-### Lines 136–149: `step_summary`: throughput, latency distributions and the lag flag
+### Lines 151–164: `step_summary`: throughput, latency distributions and the lag flag
 
 ```python
     return {

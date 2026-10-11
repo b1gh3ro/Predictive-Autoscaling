@@ -6,7 +6,7 @@ This page covers the two modules that turn the config into Kubernetes and monito
 
 **What this file is for.** It generates, from one `Config`, every Kubernetes object the model server needs, plus the configuration for the local kind cluster. "Generate" means it returns plain Python dicts shaped exactly like Kubernetes YAML. Nothing here runs a command. Because the dicts are built from the config and from the backend's `ContainerSpec`, changing one value in `configs/base.yaml` (CPUs per replica, scrape interval, drain timeout, image tag, emulated startup delay) changes every place it is used, and the saved config of a run fully describes what was deployed.
 
-**Where it fits.** It uses `pas.backends.get_backend` to get the backend (`src/pas/backends/llamacpp.py`), and from it the `ContainerSpec` (image, args, port, health and metrics paths, defined in `src/pas/backends/base.py`) and the drain script (`ModelServerBackend.drain_script` in `src/pas/backends/base.py`). It uses `REPO_ROOT` and `Config` from `src/pas/config.py`. It is used by `src/pas/deploy/cluster.py` (`kind_config` when creating the cluster and when checking drift, `llm_manifests` for `kubectl apply`, `scrape_pool_prefix` to find our scrape targets, `APP` for `kubectl scale`) and by `src/pas/deploy/monitoring.py` (`APP` and the NodePort numbers). `tests/test_stage2_manifests.py` checks the output: selectors match pod labels, the container matches the backend spec, requests equal limits, the Namespace comes first, ports bind only to localhost, and so on.
+**Where it fits.** It uses `pas.backends.get_backend` to get the backend (`src/pas/backends/llamacpp.py`), and from it the `ContainerSpec` (image, args, port, health and metrics paths, defined in `src/pas/backends/base.py`) and the drain script (`ModelServerBackend.drain_script` in `src/pas/backends/base.py`). It uses `REPO_ROOT` and `Config` from `src/pas/config.py`, and `POD_NAME_VAR` from `src/pas/backends/base.py`. It is used by `src/pas/deploy/cluster.py` (`kind_config` when creating the cluster and when checking drift, `llm_manifests` for `kubectl apply`, `scrape_pool_prefix` to find our scrape targets, `APP` for `kubectl scale`) and by `src/pas/deploy/monitoring.py` (`APP` and the NodePort numbers). `tests/test_stage2_manifests.py` checks the output: selectors match pod labels, the container matches the backend spec, requests equal limits, the Namespace comes first, ports bind only to localhost, and so on.
 
 ### Lines 1–19: module docstring, Kubernetes in one paragraph
 
@@ -39,7 +39,7 @@ The model-server container comes from the same ContainerSpec that
 - **PodMonitor**: not a built-in Kubernetes kind. It is a *custom resource* added by the Prometheus operator (installed by the Helm chart in `monitoring.py`). It says "scrape `/metrics` on every pod with this label".
 - Last paragraph: the container settings come from the same `ContainerSpec` that `pas serve` uses with plain `docker run`. One source, two consumers, so the laptop docker setup and the cluster setup cannot quietly differ.
 
-### Lines 21–32: imports and constants
+### Lines 21–33: imports and constants
 
 ```python
 from __future__ import annotations
@@ -47,6 +47,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from pas.backends import get_backend
+from pas.backends.base import POD_NAME_VAR
 from pas.config import REPO_ROOT, Config
 
 APP = "llm-server"   # label shared by Deployment, Service and PodMonitor
@@ -58,13 +59,13 @@ K8S_DEFAULT_GRACE_S = 30   # Kubernetes' default terminationGracePeriodSeconds
 
 - `from __future__ import annotations`: makes type hints lazy strings, so hints like `dict | None` cost nothing at runtime. Standard in this repo.
 - `pydantic` provides the small `DrainParams` schema below (`BaseModel` = schema base class, `ConfigDict` = its settings, `Field` = per-field constraints).
-- `get_backend(cfg)` returns the backend object named by `cfg.backend.kind` (here llama.cpp). `REPO_ROOT` is the repo directory, used to build an absolute path to the model folder.
+- `get_backend(cfg)` returns the backend object named by `cfg.backend.kind` (here llama.cpp). `POD_NAME_VAR` (Stage 4) is the name of the environment variable that tells each replica its own name (`"POD_NAME"`, defined in `backends/base.py`). `REPO_ROOT` is the repo directory, used to build an absolute path to the model folder.
 - `APP = "llm-server"`: the name and the label value shared by the Deployment, its pods, the Service and the PodMonitor. In Kubernetes, objects find each other **by labels**, not by direct references. A Service whose selector says `app: llm-server` sends traffic to any pod carrying that label. One constant means one spelling; a typo would make the Service match zero pods, which fails silently (connection refused, no error anywhere). The test file exists largely to catch that.
 - `NODE_MODEL_DIR = "/models"`: where the model folder appears *inside the kind node*. (The kind node is itself a Docker container; see `kind_config`.)
 - `NODE_PORT_LLM, NODE_PORT_PROM, NODE_PORT_GRAFANA = 30080, 30090, 30300`: fixed **NodePort** numbers (explained at the Service below). Kubernetes only allows NodePorts in the range 30000–32767 by default, hence these values. Tuple unpacking assigns three names in one line.
 - `K8S_DEFAULT_GRACE_S = 30`: Kubernetes' default `terminationGracePeriodSeconds`, the time between "please stop" (SIGTERM) and "you are killed" (SIGKILL). Named so the abort path states it reproduces the default on purpose.
 
-### Lines 35–41: `kind_config`, signature and docstring
+### Lines 36–42: `kind_config`, signature and docstring
 
 ```python
 def kind_config(cfg: Config) -> dict:
@@ -80,7 +81,7 @@ def kind_config(cfg: Config) -> dict:
 - The function returns kind's own config format (not a Kubernetes object): `kind create cluster --config <file>` reads it.
 - The docstring explains why there is one node: extra kind "nodes" would all be containers sharing the same 20 laptop CPUs, so they would add overhead without adding capacity. On the GPU cluster later, nodes are real machines and this function does not apply.
 
-### Lines 42–51: the node and its model-folder mount
+### Lines 43–52: the node and its model-folder mount
 
 ```python
     c = cfg.cluster
@@ -102,9 +103,9 @@ def kind_config(cfg: Config) -> dict:
   - `hostPath`: the laptop folder. `REPO_ROOT / cfg.model.local_dir` is the repo's model folder (`data/models`); `.resolve()` makes it absolute, because kind (via Docker) needs an absolute path; `str(...)` because YAML needs a string, not a `Path`.
   - `containerPath`: where it appears inside the node, `/models`.
   - `readOnly: True`: nothing inside the cluster can modify or corrupt the weights.
-- Why mount at all: pods then reuse the GGUF file already on disk instead of downloading it at startup, so cold-start time measures the server starting, not a download. The pod side of this (a `volumeMounts` entry and a `hostPath` volume) is at lines 153 and 156.
+- Why mount at all: pods then reuse the GGUF file already on disk instead of downloading it at startup, so cold-start time measures the server starting, not a download. The pod side of this (a `volumeMounts` entry and a `hostPath` volume) is at lines 184 and 187.
 
-### Lines 52–60: port mappings to the laptop
+### Lines 53–61: port mappings to the laptop
 
 ```python
         # A NodePort service listens on a port of the node container. Forward
@@ -123,7 +124,7 @@ def kind_config(cfg: Config) -> dict:
 - Three mappings: the model-server Service (8000 → 30080), Prometheus (9090 → 30090) and Grafana (3000 → 30300).
 - These are fixed at cluster creation; kind cannot change them later. That is why `cluster.cluster_drift` compares the live node with this function's output and refuses to continue if they differ.
 
-### Lines 61–63: optional node image, and the final object
+### Lines 62–64: optional node image, and the final object
 
 ```python
     if c.node_image:
@@ -134,7 +135,7 @@ def kind_config(cfg: Config) -> dict:
 - `node_image` is the `kindest/node` image (which Kubernetes version the node runs). `null` in the config means "kind's default", so the key is only added when set. Setting it pins the Kubernetes version, which matters for reproducibility.
 - The returned dict is kind's top-level format: `kind: Cluster`, the kind config `apiVersion` (`kind.x-k8s.io/v1alpha4`), the cluster `name` (which also gives the kubectl context `kind-<name>`), and the list with our one node.
 
-### Lines 66–70: `DrainParams`, the schema for drain's settings
+### Lines 67–71: `DrainParams`, the schema for drain's settings
 
 ```python
 class DrainParams(BaseModel):
@@ -149,7 +150,7 @@ class DrainParams(BaseModel):
 - `drain_timeout_s: int = Field(ge=1)`: required, a whole number of seconds, at least 1. It has no default here: the default value (600) lives only in `configs/base.yaml`.
 - `cluster.up()` builds all manifests before creating anything, so a bad value fails at the very start of `pas cluster up`.
 
-### Lines 73–85: `_scale_down_behavior`, what happens to in-flight requests
+### Lines 74–86: `_scale_down_behavior`, what happens to in-flight requests
 
 ```python
 def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
@@ -173,7 +174,7 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
   - **drain**: a preStop hook (below) waits until the server is idle, then Kubernetes sends SIGTERM. Measured: 6/6 requests completed, the removed pods stayed in Terminating about 13 s. While draining, the pod still holds its CPUs (or a GPU later), and those "pinned replica-seconds" are one of the waste categories the Phase 4 study measures.
   - **replay / migrate**: planned for months 5+.
 
-### Lines 86–93: building the grace period and the preStop hook
+### Lines 87–94: building the grace period and the preStop hook
 
 ```python
     action = cfg.request_action.policy
@@ -198,7 +199,7 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
   - `{"preStop": {"exec": {"command": ["sh", "-c", script]}}}`: an **exec** hook runs a command *inside the container* (as opposed to an `httpGet` hook). `sh -c <script>` passes the whole multi-line script to the shell as one argument.
 - Any other policy raises `NotImplementedError` with the offending value. Failing loudly beats quietly deploying a pod that behaves like abort while the run is labelled something else; the test `test_unimplemented_action_fails_loudly` checks this.
 
-### Lines 96–98: `scrape_pool_prefix`
+### Lines 97–99: `scrape_pool_prefix`
 
 ```python
 def scrape_pool_prefix(cfg: Config) -> str:
@@ -209,7 +210,7 @@ def scrape_pool_prefix(cfg: Config) -> str:
 - When the Prometheus operator turns our PodMonitor into Prometheus config, it names the scrape job `podMonitor/<namespace>/<PodMonitor name>/<endpoint index>`, e.g. `podMonitor/llm/llm-server/0`.
 - This returns the prefix up to the index. `cluster.scrape_targets` uses it to pick our model-server targets out of all Prometheus targets, so `pas cluster up` can wait until every ready pod is actually being scraped. It lives here, next to the PodMonitor, so the name is derived from the same `APP` and namespace.
 
-### Line 101: `EMULATED_DELAY_CONTAINER`
+### Line 102: `EMULATED_DELAY_CONTAINER`
 
 ```python
 EMULATED_DELAY_CONTAINER = "emulated-startup-delay"
@@ -217,7 +218,7 @@ EMULATED_DELAY_CONTAINER = "emulated-startup-delay"
 
 - The name of the optional init container defined next (Stage 3). It is a module constant so the generated manifest and the code that looks for the container agree on the spelling: `tests/test_stage3.py` imports it to check that a non-zero delay adds exactly this init container. In `kubectl get pods` the pod shows `Init:0/1` while it runs, and `kubectl logs <pod> -c emulated-startup-delay` would address it by this name.
 
-### Lines 104–123: `_init_containers`: the emulated startup delay
+### Lines 105–124: `_init_containers`: the emulated startup delay
 
 ```python
 def _init_containers(cfg: Config, image: str, resources: dict) -> list[dict]:
@@ -252,7 +253,7 @@ def _init_containers(cfg: Config, image: str, resources: dict) -> list[dict]:
 - `"resources": {"requests": resources, "limits": resources}`: the same CPU and memory as the server container. This matters for a Kubernetes rule: a pod's effective request is the *larger* of (the biggest init container's request) and (the sum of the normal containers' requests). With equal values the pod reserves exactly one replica's worth, and requests == limits on every container keeps the pod in the Guaranteed QoS class (see the next chunk).
 - Results measured with a non-zero delay are emulated, not laptop truth: the startup profiler puts `emulated_<N>s` into its condition name, and `environment.json` records the value.
 
-### Lines 126–140: `llm_manifests` setup, labels and resources
+### Lines 127–141: `llm_manifests` setup, labels and resources
 
 ```python
 def llm_manifests(cfg: Config) -> list[dict]:
@@ -285,7 +286,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
   - `f"{cfg.hardware.cpus_per_replica:g}"`: `cpus_per_replica` is a float; the `:g` format drops a useless `.0` (4.0 → `"4"`, 0.5 → `"0.5"`), which Kubernetes accepts as a CPU quantity.
   - `"memory": cfg.hardware.memory_per_replica`: a Kubernetes quantity string like `1Gi` (gibibytes). Going over the memory limit gets the container killed (OOMKilled).
 
-### Lines 141–150: the Deployment, top half
+### Lines 142–151: the Deployment, top half
 
 ```python
     deployment = {
@@ -305,7 +306,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `"selector": {"matchLabels": {"app": APP}}`: which pods this Deployment owns. It must match the pod template's labels (Kubernetes rejects the Deployment otherwise). It is kept to just `app`. A Deployment's selector cannot be changed after creation, so a minimal selector is also safer: had it included `model`, a later `kubectl apply` with a different model would be rejected.
 - `"template"`: the blueprint every pod is stamped from. `template.metadata.labels` are the labels each pod gets; they contain `app: llm-server`, so the selector, the Service and the PodMonitor all match them (checked by `test_selectors_match_pod_labels`).
 
-### Lines 151–167: the pod spec and the container
+### Lines 152–172: the pod spec and the container
 
 ```python
                     # On scale-down: run the preStop hook (if any), then
@@ -322,23 +323,29 @@ def llm_manifests(cfg: Config) -> list[dict]:
                         # matches the "image pre-pulled" cold-start condition.
                         "imagePullPolicy": "IfNotPresent",
                         "args": spec.args,
-                        "env": [{"name": k, "value": v} for k, v in spec.env.items()],
+                        "env": [
+                            # The downward API: Kubernetes fills in the pod's own name.
+                            {"name": POD_NAME_VAR, "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                            *({"name": k, "value": v} for k, v in spec.env.items()),
+                        ],
                         "ports": [{"name": "http", "containerPort": spec.port}],
                         "resources": {"requests": resources, "limits": resources},
 ```
 
-- The comment and `"terminationGracePeriodSeconds": grace_s`: 30 for abort, 600 for drain (see the "Lines 86–93" chunk above for the full preStop → SIGTERM → SIGKILL sequence). The "FLAG for months 5+" marks where migrate/replay hooks would go.
+- The comment and `"terminationGracePeriodSeconds": grace_s`: 30 for abort, 600 for drain (see the "Lines 87–94" chunk above for the full preStop → SIGTERM → SIGKILL sequence). The "FLAG for months 5+" marks where migrate/replay hooks would go.
 - `"initContainers": _init_containers(cfg, spec.image, resources)` (Stage 3): the emulated-startup sleep from `_init_containers` above, or an empty list when `cluster.emulated_startup_delay_s` is 0. It gets the same image and the same `resources` dict as the server container below.
 - `"containers": [...]`: a pod can hold several containers; ours has one.
 - `"name": "server"`: the container name. The dashboard's CPU and memory queries filter on `container="server"`.
 - `"image": spec.image`: the pinned image tag from config (e.g. `ghcr.io/ggml-org/llama.cpp:server-b11382`). A fixed tag, never `latest`, so every run uses the same server build.
 - `"imagePullPolicy": "IfNotPresent"`: use the image already in the node if it is there, and only download otherwise. `cluster.load_image` copies the image into the node beforehand, so a pod start never includes a registry download. That matches the "image pre-pulled" cold-start condition the study wants. (`Always` would contact the registry on every pod start; `Never` would fail if the image were missing.)
 - `"args": spec.args`: the llama-server command-line flags (model path, port, threads, slots, context size, `--metrics`). In Kubernetes, `args` are appended to the image's own entrypoint.
-- `"env": [...]`: Kubernetes wants environment variables as a list of `{name, value}` objects, so the list comprehension converts the spec's `dict`. llama.cpp sets none, so this renders as `env: []`.
+- `"env": [...]`: the container's environment variables. Kubernetes wants them as a list of objects, each with a `name` and either a fixed `value` or a `valueFrom` (where to get the value).
+- The comment and the first entry (Stage 4) use the *downward API*: Kubernetes' way of passing facts about a pod into the pod itself. `valueFrom.fieldRef.fieldPath: metadata.name` means "set `POD_NAME` to this pod's own name", e.g. `llm-server-6f7c9d8b5-q2xlz`. The name is only known when the pod is created (the Deployment adds a random suffix), so it cannot be written into the manifest directly. Kubernetes then also replaces `$(POD_NAME)` in `args` with that value, which is how llama-server's model alias becomes the pod name and every response says which pod served it (see `llamacpp.py` and `served_by` in `backends/base.py`). That lets a trace replay attribute each request to a replica even though it goes through the Service.
+- `*({"name": k, "value": v} for k, v in spec.env.items())` converts the backend spec's own `dict` of variables into `{name, value}` objects and unpacks them (`*`) after the first entry. llama.cpp sets none, so the list holds only `POD_NAME`.
 - `"ports": [{"name": "http", "containerPort": spec.port}]`: declares port 8080 and gives it a **name**. Later fields refer to `"http"` instead of the number, so the number lives in one place.
-- `"resources": {"requests": resources, "limits": resources}`: requests = limits, so Guaranteed QoS (the comment at lines 131–136).
+- `"resources": {"requests": resources, "limits": resources}`: requests = limits, so Guaranteed QoS (the comment at lines 132–137).
 
-### Lines 168–182: readiness probe, model volume, optional hook
+### Lines 173–187: readiness probe, model volume, optional hook
 
 ```python
                         # Readiness gates traffic: the Service only sends
@@ -366,7 +373,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 - `**({"lifecycle": lifecycle} if lifecycle else {})`: dict unpacking. If there is a lifecycle block (drain), add the key `lifecycle`; if not (abort), add nothing. This keeps the abort pod identical to a default Kubernetes pod instead of carrying `lifecycle: null`.
 - `"volumes"`: the pod-level definition of the `models` volume. A **hostPath** volume exposes a directory of the *node's* filesystem. Here that is `/models` inside the kind node, which is itself the laptop's `data/models` through `extraMounts`. So the chain is laptop folder → node `/models` → container `/models`. `"type": "Directory"` means "this must already exist as a directory", so a missing mount fails the pod at start, clearly, instead of silently creating an empty folder. (hostPath only works because there is one node; on a real multi-node cluster each node would need the files.)
 
-### Lines 183–198: closing the Deployment; the Service
+### Lines 188–203: closing the Deployment; the Service
 
 ```python
                 },
@@ -389,11 +396,11 @@ def llm_manifests(cfg: Config) -> list[dict]:
 
 - The four closing lines end the pod spec, template, Deployment spec and Deployment dict.
 - **Service**: `apiVersion: v1` because Service is a core-group kind. Same name and namespace as the Deployment, which is a convention, not a requirement.
-- `"type": "NodePort"`: besides a cluster-internal virtual IP (which every Service gets), Kubernetes opens the same fixed port on every node and forwards it to the Service. kind then forwards laptop `localhost:8000` to that node port (lines 52–59). So a request goes laptop :8000 → node :30080 → Service → one ready pod's :8080.
+- `"type": "NodePort"`: besides a cluster-internal virtual IP (which every Service gets), Kubernetes opens the same fixed port on every node and forwards it to the Service. kind then forwards laptop `localhost:8000` to that node port (lines 53–61). So a request goes laptop :8000 → node :30080 → Service → one ready pod's :8080.
 - `"selector": {"app": APP}`: a Service selector is a plain label map (no `matchLabels` wrapper, unlike a Deployment). It picks the pods to send traffic to.
 - `"ports"`: `port` is the port of the Service itself inside the cluster (8080), `targetPort: "http"` is the pod's *named* port, and `nodePort` is the fixed node port 30080. Spreading is per *connection*, and kube-proxy picks a pod at random. NOTES.md saw a 3/3/6 split of 12 requests over 3 pods, which is a load-imbalance effect worth remembering.
 
-### Lines 199–213: the PodMonitor, the Namespace, and apply order
+### Lines 204–218: the PodMonitor, the Namespace, and apply order
 
 ```python
     pod_monitor = {
@@ -422,7 +429,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
 ### Design notes
 
 - **One config, all YAML.** No YAML files are checked in. Every object is computed from `Config` + backend, and the run's resolved config is saved, so "what exactly was deployed" is recoverable. `pas cluster render` prints the generated YAML for reading.
-- **One `ContainerSpec`, two runtimes.** `pas serve` (docker) and the Deployment use the same image, args, port and paths, so laptop measurements and cluster measurements describe the same server. `test_container_matches_backend_spec` enforces it.
+- **One `ContainerSpec`, two runtimes.** `pas serve` (docker) and the Deployment use the same image, args, port and paths, so laptop measurements and cluster measurements describe the same server. `test_container_matches_backend_spec` enforces it. The one difference (Stage 4) is the replica's name in `$(POD_NAME)`: Kubernetes fills it in from the downward API, `pas serve` replaces it with the container name.
 - **Backend-neutral.** Nothing here mentions llama.cpp. The drain script comes from `backend.drain_script()`, built from canonical metric names, so swapping in vLLM means writing a backend module, not editing manifests.
 - **Labels are the wiring.** Deployment → pods, Service → pods and PodMonitor → pods are all label matches; a mismatch fails silently. `APP` is the one spelling, and the tests check every selector against the pod labels.
 - **Guaranteed QoS as a capacity model.** requests = limits turns "CPUs per replica" into a hard limit on how many replicas fit, standing in for GPUs. The limit is CPU time (CFS quota), not core pinning, so P-core/E-core placement is still noise (NOTES.md). Stage 3 added `hardware.cpuset` only for the local `pas serve` container; on WSL2 even that cannot reliably pick P-cores, because Linux does not see the CPU topology.

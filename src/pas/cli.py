@@ -17,6 +17,11 @@ Stage 3 commands (measurements; results go to results/, summaries to profiles/):
   pas profile startup   time each phase of a replica's startup, over many runs
   pas profile capacity  load sweep on one replica: throughput and latency vs load
 
+Stage 4 commands (trace replay):
+  pas fetch-trace       download the configured trace (BurstGPT, 52 MB)
+  pas trace stats       describe the configured trace window (rate, burstiness, lengths)
+  pas replay            replay the window against a fixed replica count (autoscaler.params.replicas)
+
 `--target local` (default) talks to the `pas serve` container;
 `--target cluster` talks to the Kubernetes Service.
 
@@ -32,16 +37,18 @@ import asyncio
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import httpx
 import pydantic
 
 from pas.backends import get_backend
-from pas.backends.base import Metric
+from pas.backends.base import POD_NAME_VAR, Metric
 from pas.client import REQUEST_TIMEOUT_S, stream_completion
-from pas.config import Config, dump_config, load_config, server_url
+from pas.config import REPO_ROOT, Config, dump_config, load_config, server_url
 from pas.metrics import parse_prometheus_text
-from pas.util import PasError, run, wait_until
+from pas.stats import fmt_summary
+from pas.util import PasError, download, run, wait_until
 
 CONTAINER = "pas-local"   # name of the single local `pas serve` container
 
@@ -50,22 +57,40 @@ def cmd_config(cfg: Config, args) -> None:
     print(dump_config(cfg), end="")
 
 
-def cmd_fetch_model(cfg: Config, args) -> None:
-    path = cfg.model.local_path
+def _fetch(url: str, path: Path) -> None:
     if path.exists():
         print(f"already present: {path} ({path.stat().st_size / 1e6:.0f} MB)")
+    else:
+        download(url, path)
+
+
+def cmd_fetch_model(cfg: Config, args) -> None:
+    _fetch(f"https://huggingface.co/{cfg.model.hf_repo}/resolve/main/{cfg.model.file}", cfg.model.local_path)
+
+
+def cmd_fetch_trace(cfg: Config, args) -> None:
+    _fetch(cfg.trace.url, REPO_ROOT / cfg.trace.path)
+
+
+def cmd_trace(cfg: Config, args) -> None:
+    """Describe the configured trace window (use --set trace.window_start_s=... to look at others)."""
+    from pas.trace import describe, load_trace
+
+    d = describe(cfg, load_trace(cfg))
+    if not d["requests"]:
+        print(f"no requests in this window ({d['replay_duration_s']:g} s)")
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    url = f"https://huggingface.co/{cfg.model.hf_repo}/resolve/main/{cfg.model.file}"
-    print(f"downloading {url}")
-    tmp = path.with_suffix(".part")
-    with httpx.stream("GET", url, follow_redirects=True, timeout=60) as r:
-        r.raise_for_status()
-        with open(tmp, "wb") as f:
-            for block in r.iter_bytes(1 << 20):   # 1 MiB at a time: never the whole file in RAM
-                f.write(block)
-    tmp.rename(path)   # rename is atomic, so a half-downloaded file never looks complete
-    print(f"saved {path}")
+    print(f"requests          {d['requests']} over {d['replay_duration_s']:g} s of replay")
+    print(f"rate              mean {d['mean_rate_per_s']:.2f} req/s, peak {d['peak_rate_per_s_10s']:.1f} req/s (10 s)")
+    print(f"burstiness        inter-arrival CV {d['interarrival_cv']:.1f} (Poisson = 1)")
+    print(f"prompt tokens     {fmt_summary(d['input_tokens'], unit='')}   ({d['clamped_input']} clamped)")
+    print(f"output tokens     {fmt_summary(d['output_tokens'], unit='')}   ({d['clamped_output']} clamped)")
+
+
+def cmd_replay(cfg: Config, args) -> None:
+    from pas.replay import replay
+
+    replay(cfg, args.target, check=args.session_check)
 
 
 def cmd_serve(cfg: Config, args) -> None:
@@ -81,7 +106,9 @@ def cmd_serve(cfg: Config, args) -> None:
         *([f"--cpuset-cpus={cfg.hardware.cpuset}"] if cfg.hardware.cpuset else []),
         "-v", f"{model_path.parent}:{spec.model_mount}:ro",
         *[f"-e{k}={v}" for k, v in spec.env.items()],
-        spec.image, *spec.args,
+        spec.image,
+        # "$(POD_NAME)" in args is expanded by Kubernetes in a pod; do it here for docker.
+        *(a.replace(f"$({POD_NAME_VAR})", CONTAINER) for a in spec.args),
     ]
     t0 = time.perf_counter()
     run(cmd, capture=True)   # echo the command; hide the container id docker prints
@@ -186,6 +213,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config", parents=[common]).set_defaults(fn=cmd_config)
     sub.add_parser("fetch-model", parents=[common]).set_defaults(fn=cmd_fetch_model)
+    sub.add_parser("fetch-trace", parents=[common]).set_defaults(fn=cmd_fetch_trace)
+    tr = sub.add_parser("trace", parents=[common])
+    tr.add_argument("action", choices=["stats"])
+    tr.set_defaults(fn=cmd_trace)
+    rp = sub.add_parser("replay", parents=[common])
+    rp.add_argument("--session-check", action="store_true",
+                    help="first re-measure the profile's reference point and save it with the results (~1.5 min)")
+    rp.set_defaults(fn=cmd_replay)
     sp = sub.add_parser("serve", parents=[common])
     sp.add_argument("--timeout", type=float, default=120, help="seconds to wait for the model to load")
     sp.set_defaults(fn=cmd_serve)
