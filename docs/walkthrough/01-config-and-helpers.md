@@ -90,14 +90,15 @@ backend:
   params:
     threads: 4
     parallel: 4
-    ctx_size: 8192
+    ctx_size: 10240               # >= parallel x (trace.max_input_tokens + max_output_tokens) = 4 x 2560
     #   cache_prompt - reuse KV of previous prompts (prefix caching). OFF for now:
     #                  synthetic trace prompts would get artificial cache hits.
     cache_prompt: false
 ```
 - Lines 33–36 are documentation for the knobs that follow. `threads` is the CPU threads one replica uses (its share of compute). `parallel` is the number of "slots", meaning how many requests the server decodes together at once (the batch-size cap). `ctx_size` is the total number of tokens the KV cache can hold (the KV cache stores attention keys/values for every token of every active request), shared across all slots.
 - `params:` opens a mapping that the main schema deliberately does not type (see `BackendCfg` in `config.py`). Instead the backend validates it with its own schema, `LlamaCppParams` in `src/pas/backends/llamacpp.py`, because each server has different knobs.
-- `threads: 4`, `parallel: 4`, `ctx_size: 8192`: 4 threads, 4 slots, 8192 KV tokens. `llamacpp.py` turns these into the flags `-t 4 -tb 4 -np 4 -c 8192`.
+- `threads: 4`, `parallel: 4`, `ctx_size: 10240`: 4 threads, 4 slots, 10240 KV tokens. `llamacpp.py` turns these into the flags `-t 4 -tb 4 -np 4 -c 10240`.
+- Why 10240 (the comment on the line): during a trace replay up to 4 requests (one per slot) can run at once, and each can hold up to `trace.max_input_tokens + trace.max_output_tokens` = 2048 + 512 = 2560 tokens in the KV cache. 4 x 2560 = 10240, so even the worst case fits. With the earlier 8192, four maximum-size requests at once would run out of KV space and the server would fail or cut short a request, which is a capacity artifact rather than the behaviour we want to measure. The replayer checks this inequality before it starts, through the backend's `kv_capacity_tokens` (page 02), so a later config change that breaks it fails loudly.
 - Lines 41–42 explain `cache_prompt` (reusing the KV entries of an earlier prompt that shares a prefix, often called prefix caching) and why it is off: the synthetic prompts used later would share text artificially and get cache hits that real traffic would not.
 - `cache_prompt: false` is a YAML boolean; when false, `llamacpp.py` adds `--no-cache-prompt`.
 
@@ -168,7 +169,7 @@ cluster:
 - Lines 71–75 explain an *emulation*, a deliberate, labelled deviation from reality. On GPUs, a new replica of a 7B model needs ~50 s or more to start (mostly loading weights onto the GPU), and the GPU is already reserved, and paid for, during that time. On this laptop a replica starts in ~2 s, so "the new replica arrived too late for the burst" (scale-up lateness, one of the effects this project studies) would almost never happen. NOTES.md (Plan adjustments, item 3) proposed this option, and Stage 3 adopted it.
 - `emulated_startup_delay_s: 0` is that delay in seconds; 0 means off. When it is non-zero, `manifests.py` adds an *init container* to each model-server pod: a container Kubernetes runs to completion before the real containers start. It just sleeps. Because the pod's CPUs are already reserved while it sleeps, the replica costs CPU-time without serving, like a GPU replica loading weights. The startup profiler and `environment.json` record the value, and the comment's rule applies: any result with a non-zero value must be labelled as emulated, because it no longer shows the laptop as it is.
 
-### Lines 78–94: trace: which recorded traffic to replay (Stage 4)
+### Lines 78–98: trace: which recorded traffic to replay (Stage 4)
 
 ```yaml
 trace:                          # which recorded traffic to replay (Stage 4); see src/pas/trace.py
@@ -185,6 +186,10 @@ trace:                          # which recorded traffic to replay (Stage 4); se
   rate_scale: 1.0               # <1 drops requests at random, >1 adds jittered copies
   duplicate_jitter_s: 1.0       # copies from rate_scale > 1 are shifted by up to this much
   skip_failed: true             # drop rows with 0 response tokens (1.8% of BurstGPT: failed upstream)
+  # BurstGPT timestamps are whole seconds: ~half of a window's requests share a second
+  # with others. true = spread each uniformly within its second (seeded) instead of
+  # sending them at the identical instant, an artifact of rounding, not user behaviour.
+  spread_within_second: true
   models: []                    # e.g. [ChatGPT] to keep one model's traffic; [] = all
   max_input_tokens: 2048        # clamp (BurstGPT p99 is ~3400 tokens; 2048 takes ~9.5 s to prefill here)
   max_output_tokens: 512        # clamp (BurstGPT p99 ~1500)
@@ -198,10 +203,12 @@ trace:                          # which recorded traffic to replay (Stage 4); se
 - `rate_scale: 1.0` changes the load while keeping its timing pattern. Below 1, each request is kept with that probability (0.5 keeps about half). Above 1, extra copies are added (2.4 means two copies always and a third with probability 0.4).
 - `duplicate_jitter_s: 1.0`: each added copy is shifted by a random 0–1 s, so copies do not arrive at exactly the same instant as the original, which would be an artificial burst no real user creates.
 - `skip_failed: true` drops rows whose answer had 0 tokens. These are requests that failed at the original service (1.8 % of BurstGPT); replaying them would ask our server for answers nobody got.
+- Lines 92–94 explain the next setting. BurstGPT records arrival times rounded to whole seconds, and in a typical window about half the requests share their second with at least one other request. Replayed literally, those requests would leave at exactly the same instant, a perfectly synchronised burst that no real users produced; it only exists because the timestamps were rounded.
+- `spread_within_second: true` moves each request to a uniformly random point inside its recorded second (for example 17 becomes 17.42). The random generator is *seeded* (started from a fixed number, the experiment seed), so the same config always produces the same spread and runs stay repeatable. The arrival pattern at the scale of seconds is unchanged; only the artificial sub-second synchrony is removed.
 - `models: []` can keep only some models' traffic (BurstGPT mixes ChatGPT and GPT-4 requests); an empty list keeps all.
 - `max_input_tokens: 2048` and `max_output_tokens: 512` *clamp* request sizes: longer requests are cut down to these values (and lengths are at least 1). The comments say why: BurstGPT's 99th-percentile prompt is ~3400 tokens, and a 2048-token prompt already takes ~9.5 s to prefill on this laptop CPU (~200 prompt tokens/s). The replay statistics count how many requests were clamped.
 
-### Lines 96–104: slo: latency targets
+### Lines 100–108: slo: latency targets
 
 ```yaml
 slo:
@@ -215,7 +222,7 @@ slo:
   tpot_ms: 100                  # time between output tokens; ~5x the unloaded ~21 ms on the laptop
 ```
 - `slo:` groups the service-level objectives, meaning the latency targets a request must meet to count as "good". `src/pas/slo.py` turns these settings into a limit per request (page 08); the capacity profiler and the replay both use it.
-- TTFT (time to first token) is the time from sending a request to receiving the first generated token. Lines 97–100 explain the two ways to set its limit:
+- TTFT (time to first token) is the time from sending a request to receiving the first generated token. Lines 101–104 explain the two ways to set its limit:
   - `scaled`: the limit is `ttft_scale` times what the same prompt length takes on an idle replica. The idle numbers come from the capacity profile (concurrency 1). This was the user's decision on 2026-10-09 after Stage 3 showed that a 1024-token prompt takes ~4.7 s on this CPU with no other load, so the old fixed 2 s target was violated by every long request no matter what an autoscaler did. A limit relative to the unloaded time measures only what an autoscaler can influence: waiting in queues and interference between requests. Serving papers use the same idea ("SLO scale", for example DistServe).
   - `fixed`: one limit, `ttft_ms`, for every request.
 - `mode: scaled` picks the scaled rule; `config.py` accepts only the two words `scaled` and `fixed`.
@@ -223,7 +230,7 @@ slo:
 - `ttft_ms: 2000` is used only in fixed mode.
 - `tpot_ms: 100` is the time-per-output-token limit (the average gap between generated tokens after the first), the same in both modes. One stream on an idle laptop replica needs ~21 ms per token, so 100 ms is about 5 times that, matching the TTFT rule.
 
-### Lines 106–125: profiling: settings for `pas profile startup|capacity` (Stage 3)
+### Lines 110–129: profiling: settings for `pas profile startup|capacity` (Stage 3)
 
 ```yaml
 profiling:                      # `pas profile startup|capacity` (Stage 3)
@@ -256,12 +263,12 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
 - `capacity:` configures `pas profile capacity`, which loads one running replica with more and more requests and records latency and throughput.
   - `mixes` is a list of request shapes, each written as a two-element list `[input tokens, output tokens]`. Short prompts with long answers stress decode; long prompts stress prefill (reading the prompt), which is slow on CPU. YAML's `[a, b]` is an inline list, so this is a list of lists.
   - `concurrency: [1, 2, 4, 8]`: the *closed-loop* part. With concurrency N, N clients each send a request, wait for its answer and immediately send the next, so exactly N requests are in flight. This finds the best throughput (requests per second) of a replica. 8 is above the 4 slots (`parallel: 4`), to show what queueing does.
-  - Lines 116–117 introduce the *open-loop* part. Real users do not wait for each other: requests arrive at random times whether or not the server keeps up. A *Poisson* arrival process (random, independent arrivals at a given average rate) models that. The open-loop test is needed because a closed loop can never overload the server (clients slow down with it), so it cannot show where latency blows up.
+  - Lines 120–121 introduce the *open-loop* part. Real users do not wait for each other: requests arrive at random times whether or not the server keeps up. A *Poisson* arrival process (random, independent arrivals at a given average rate) models that. The open-loop test is needed because a closed loop can never overload the server (clients slow down with it), so it cannot show where latency blows up.
   - `rate_fractions` are those arrival rates, as fractions of the best closed-loop rate: 50 % up to 120 %. The highest rate at which p95 TTFT and TPOT still meet the `slo:` limits above is the replica's usable capacity.
-  - Lines 119–121 explain how long each load step lasts. A p95 (the value 95 % of requests stay below) computed from 4 requests is meaningless, so each step runs until `min_requests_per_step: 30` requests are done, but never shorter than `min_step_s: 20` seconds and never longer than `max_step_s: 360` seconds (the comment explains the number: 30 requests at 0.1 requests/s, the slowest shapes at half load, take about 300 s). A step stopped by the cap is flagged as low-count in the results instead of being trusted silently.
+  - Lines 123–125 explain how long each load step lasts. A p95 (the value 95 % of requests stay below) computed from 4 requests is meaningless, so each step runs until `min_requests_per_step: 30` requests are done, but never shorter than `min_step_s: 20` seconds and never longer than `max_step_s: 360` seconds (the comment explains the number: 30 requests at 0.1 requests/s, the slowest shapes at half load, take about 300 s). A step stopped by the cap is flagged as low-count in the results instead of being trusted silently.
   - `settle_s: 3` is a pause with no load between steps, so requests still queued from one step cannot slow down the start of the next one.
 
-### Lines 127–138: pluggable policies: autoscaler, victim selection, routing
+### Lines 131–142: pluggable policies: autoscaler, victim selection, routing
 
 ```yaml
 autoscaler:                     # how many replicas to run (Stage 4: static; Stage 5-6: autoscalers)
@@ -284,7 +291,7 @@ routing:                        # which replica gets a request (Stage 4+)
 - `routing:` decides which replica gets each request. `kube_service` means the plain Kubernetes Service, which picks a pod at random per connection (NOTES.md Stage 2 shows this produced a 3/3/6 imbalance across 3 pods).
 - Of these three, only `autoscaler:` is read by code so far (by `pas replay`); the other two reserve the schema shape (README design rule 3).
 
-### Lines 140–147: request_action: what happens to in-flight requests on scale-down
+### Lines 144–151: request_action: what happens to in-flight requests on scale-down
 
 ```yaml
 request_action:                 # what happens to in-flight requests on a removed replica
@@ -297,7 +304,7 @@ request_action:                 # what happens to in-flight requests on a remove
     drain_timeout_s: 600        # after this, the pod is killed even if requests are still running
 ```
 - `request_action:` is the third scale-down choice: what to do with requests still running on a replica that is being removed.
-- Lines 141–144 document the options. `drain` waits until the replica is idle, then stops it (you keep paying for the replica while it drains). `abort` is the Kubernetes default: the pod gets SIGTERM (a "please stop" signal). llama.cpp then stops generating but keeps its connections open until Kubernetes force-kills it (SIGKILL) 30 s later, so running requests are lost after a 30 s freeze (measured in Stage 2). `replay` / `migrate` are placeholders for later months.
+- Lines 145–148 document the options. `drain` waits until the replica is idle, then stops it (you keep paying for the replica while it drains). `abort` is the Kubernetes default: the pod gets SIGTERM (a "please stop" signal). llama.cpp then stops generating but keeps its connections open until Kubernetes force-kills it (SIGKILL) 30 s later, so running requests are lost after a 30 s freeze (measured in Stage 2). `replay` / `migrate` are placeholders for later months.
 - `policy: drain` is the default. `manifests.py` reads it: `drain` adds a preStop hook (a script Kubernetes runs before stopping a container) that waits until the server reports no running or queued requests; `abort` adds nothing; anything else raises `NotImplementedError`.
 - `params:` with `drain_timeout_s: 600`: `manifests.py` uses this as the pod's `terminationGracePeriodSeconds`. After 600 s, Kubernetes kills the pod even if requests are still running, so a stuck drain cannot hold a replica forever.
 
@@ -606,7 +613,7 @@ class ClusterCfg(_Strict):
 - The docstring explains the safety rule: the context name is passed explicitly to every `kubectl` call (see `kubectl()` in `deploy/cluster.py`, which builds `["kubectl", "--context", cfg.cluster.context, ...]`) and to `helm --kube-context`. A kubectl "context" selects which cluster a command talks to. If `pas` relied on your current default context, it could act on some other cluster you happen to have selected.
 - `return f"kind-{self.name}"` follows kind's naming rule: cluster `pas` gets context `kind-pas`.
 
-### Lines 112–124: TraceCfg
+### Lines 112–125: TraceCfg
 
 ```python
 class TraceCfg(_Strict):
@@ -619,6 +626,7 @@ class TraceCfg(_Strict):
     rate_scale: float = Field(gt=0)
     duplicate_jitter_s: float = Field(ge=0)
     skip_failed: bool
+    spread_within_second: bool
     models: list[str]
     max_input_tokens: int = Field(ge=1)
     max_output_tokens: int = Field(ge=1)
@@ -626,10 +634,10 @@ class TraceCfg(_Strict):
 - `class TraceCfg(_Strict):` is the schema for `trace:` (read by `src/pas/trace.py` in Stage 4). All fields are required; the values live in `base.yaml`.
 - `name`, `url` and `path` are plain strings: which trace, where to download it, where it is stored.
 - `Field(ge=0)` / `Field(gt=0)` are constraints, not defaults: `ge` = "greater than or equal", `gt` = "strictly greater than". The window may start at second 0 but must have a positive length; `time_compression` and `rate_scale` must be positive because the code divides by the first and a scale of 0 would replay nothing; the jitter may be 0 (copies at the same instant). A wrong value fails when the config is loaded, not halfway through a 20-minute replay.
-- `skip_failed: bool` accepts YAML `true`/`false`; `models: list[str]` must be a list of strings (an empty list means "all models").
+- `skip_failed: bool` and `spread_within_second: bool` accept YAML `true`/`false`; `models: list[str]` must be a list of strings (an empty list means "all models").
 - `max_input_tokens` and `max_output_tokens` must be at least 1: a request needs a prompt, and a 0-token answer measures nothing.
 
-### Lines 127–131: SloCfg
+### Lines 128–132: SloCfg
 
 ```python
 class SloCfg(_Strict):
@@ -642,7 +650,7 @@ class SloCfg(_Strict):
 - `mode: Literal["scaled", "fixed"]`: only these two words are accepted, so a typo like `scaling` fails at load time instead of silently picking one of the modes.
 - `ttft_scale` (the multiplier of the idle TTFT in scaled mode), `ttft_ms` (the fixed-mode TTFT limit) and `tpot_ms` (the TPOT limit in both modes) must all be positive. All four are required even though each mode uses only some of them, so switching mode with `--set slo.mode=fixed` never finds a missing value. `src/pas/slo.py` turns them into per-request limits.
 
-### Lines 134–137: StartupProfilingCfg: settings of the startup profiler
+### Lines 135–138: StartupProfilingCfg: settings of the startup profiler
 
 ```python
 class StartupProfilingCfg(_Strict):
@@ -655,7 +663,7 @@ class StartupProfilingCfg(_Strict):
 - `drop_page_cache: bool`: whether to empty Linux's file cache before each start (see `base.yaml`).
 - `probe_output_tokens: int = Field(ge=2)`: the comment explains the lower bound. TPOT is the time *between* output tokens, so a request with one output token has no TPOT at all; requiring at least 2 turns a would-be confusing empty result into a load-time error.
 
-### Lines 140–147: CapacityProfilingCfg: settings of the capacity profiler
+### Lines 141–148: CapacityProfilingCfg: settings of the capacity profiler
 
 ```python
 class CapacityProfilingCfg(_Strict):
@@ -673,7 +681,7 @@ class CapacityProfilingCfg(_Strict):
 - `min_requests_per_step: int = Field(ge=1)`: the number of requests a step should collect before its percentiles are trusted.
 - `min_step_s` and `max_step_s` (`gt=0`, strictly positive) bound a step's length in seconds; `settle_s` (`ge=0`) may be 0 to skip the pause between steps. Nothing here checks that `min_step_s <= max_step_s`; with the opposite order, the profiler's `min(max(...), max_step_s)` simply uses `max_step_s`.
 
-### Lines 150–153: ProfilingCfg: the `profiling:` section
+### Lines 151–154: ProfilingCfg: the `profiling:` section
 
 ```python
 class ProfilingCfg(_Strict):
@@ -684,7 +692,7 @@ class ProfilingCfg(_Strict):
 - `class ProfilingCfg(_Strict):` is the schema for the whole `profiling:` section. It nests the two classes above, just as `Config` nests the section classes, so `cfg.profiling.capacity.mixes` is fully typed.
 - `profiles_dir: str` is the folder for the committed profile summaries.
 
-### Lines 156–160: PluginCfg: one schema for every pluggable choice
+### Lines 157–161: PluginCfg: one schema for every pluggable choice
 
 ```python
 class PluginCfg(_Strict):
@@ -697,7 +705,7 @@ class PluginCfg(_Strict):
 - The docstring says what it is: which implementation to use, plus its settings.
 - `policy: str` names the implementation; `params: dict[str, Any]` is a free-form bag of knobs. Unlike `backend.params`, these are not checked by `load_config()`. The one that is used today, `request_action.params` with `policy: drain`, is validated later by `DrainParams` in `manifests.py` (unknown keys forbidden) when the Kubernetes objects are generated (`pas cluster up` / `pas cluster render`), so a typo such as `drain_timeot_s` fails there, not in `pas config` (see Design notes). The other three sections' params are not validated at all yet.
 
-### Lines 163–175: Config: the root of the tree
+### Lines 164–176: Config: the root of the tree
 
 ```python
 class Config(_Strict):
@@ -719,7 +727,7 @@ class Config(_Strict):
 - The same `PluginCfg` type is reused for the last four fields.
 - Field order here is also the order in which `dump_config()` prints sections, and it matches `base.yaml` (`profiling` sits between `slo` and `autoscaler` in both).
 
-### Lines 178–185: server_url: which server a command talks to
+### Lines 179–186: server_url: which server a command talks to
 
 ```python
 def server_url(cfg: Config, target: str) -> str:
@@ -737,7 +745,7 @@ def server_url(cfg: Config, target: str) -> str:
 - `return f"http://localhost:{port}"` returns the base URL, e.g. `http://localhost:18080`; callers append paths like `/health`.
 - Why a function in `config.py`: `pas smoke`, `pas serve`, `pas profile capacity` and the startup profiler all need this URL. Before Stage 3, `cli.py` had a private `_base_url()` helper and a `--host-port` option where you typed the port number yourself; naming the target instead (`--target cluster`) and keeping the ports in the config means there is one source of truth for each port.
 
-### Lines 188–196: deep_merge: layering one dict onto another
+### Lines 189–197: deep_merge: layering one dict onto another
 
 ```python
 def deep_merge(base: dict, override: dict) -> dict:
@@ -759,7 +767,7 @@ def deep_merge(base: dict, override: dict) -> dict:
 - `out[k] = copy.deepcopy(v)` replaces the value (copied, so later merges cannot modify the override's own data). Lists are replaced whole, not appended to: merging `{"l": [3]}` onto `{"l": [1, 2]}` gives `[3]`.
 - `return out` returns the merged copy.
 
-### Lines 199–207: parse_set: turning --set into a nested dict
+### Lines 200–208: parse_set: turning --set into a nested dict
 
 ```python
 def parse_set(expr: str) -> dict:
@@ -781,7 +789,7 @@ def parse_set(expr: str) -> dict:
 - `value = {key: value}` wraps the value one level each time: `3` → `{"c": 3}` → `{"b": {"c": 3}}` → `{"a": {"b": {"c": 3}}}`.
 - `return value` returns the nested dict, ready for `deep_merge`.
 
-### Lines 210–217: load_config: base, files, sets, validate
+### Lines 211–218: load_config: base, files, sets, validate
 
 ```python
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
@@ -801,7 +809,7 @@ def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
 - `for s in sets:` then applies each `--set`, after all files, so the command line wins over files.
 - `cfg = Config.model_validate(data)` validates the merged dict against the schema and builds the typed `Config` object. On any problem it raises `pydantic.ValidationError` listing all errors at once.
 
-### Lines 218–223: load_config: validate backend params early
+### Lines 219–224: load_config: validate backend params early
 
 ```python
     # Also validate backend.params against the chosen backend's schema, so a
@@ -816,7 +824,7 @@ def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
 - `get_backend(cfg)` creates the backend object and throws it away; it is called only for its checks. It raises `PasError` for an unknown `backend.kind`, and the backend's constructor (`ModelServerBackend.__init__` in `backends/base.py`) runs `self.Params.model_validate(cfg.backend.params)`, which raises `pydantic.ValidationError` for an unknown or mistyped knob (tested by `test_backend_params_typo_is_rejected_at_load`).
 - `return cfg` returns the fully validated config.
 
-### Lines 226–228: dump_config: the resolved config as YAML
+### Lines 227–229: dump_config: the resolved config as YAML
 
 ```python
 def dump_config(cfg: Config) -> str:

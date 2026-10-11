@@ -280,3 +280,18 @@ def test_replay_summary_counts_timeouts_in_the_ttft_tail():
     assert s["timeouts"] == 1
     assert s["ttft_s"]["n"] == 1 and s["ttft_s"]["max"] == pytest.approx(0.1)        # successes only
     assert s["ttft_incl_failures_s"]["n"] == 2 and s["ttft_incl_failures_s"]["max"] == 300.0
+
+
+def test_wait_idle_treats_missing_data_as_busy(monkeypatch):
+    from pas.deploy import cluster
+
+    values = iter([None, None, 0, 0, 0, 0, 0, 0, 0, 0])   # no data at first, then idle
+    monkeypatch.setattr(cluster.Prometheus, "query_scalar", lambda self, q: next(values))
+    monkeypatch.setattr(cluster.time, "monotonic", iter(range(100)).__next__)
+    monkeypatch.setattr("pas.util.time.sleep", lambda s: None)
+    cfg = load_config(sets=["cluster.scrape_interval_s=2"])
+    assert cluster.wait_idle(cfg, timeout_s=1000)
+    always_missing = load_config()
+    monkeypatch.setattr(cluster.Prometheus, "query_scalar", lambda self, q: None)
+    monkeypatch.setattr("pas.util.time.monotonic", iter(range(0, 10_000, 100)).__next__)
+    assert not cluster.wait_idle(always_missing, timeout_s=500)   # never idle without data

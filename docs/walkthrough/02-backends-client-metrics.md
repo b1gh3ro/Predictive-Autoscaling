@@ -271,7 +271,21 @@ class ModelServerBackend(ABC):
 - `@property` then `@abstractmethod` on `max_concurrency`: `@property` makes a method read like an attribute (`backend.max_concurrency`, no parentheses). Stacking `@abstractmethod` under it makes the property mandatory. The order matters: `@property` must be outermost.
 - `max_concurrency` is the most requests one replica processes at once (its batch limit); anything beyond is queued. `deploy/monitoring.py` uses it to draw the "slots" line on the dashboard.
 
-### Lines 121–127: the tokenizer pair (Stage 3)
+### Lines 121–124: `kv_capacity_tokens`
+
+```python
+    @property
+    @abstractmethod
+    def kv_capacity_tokens(self) -> int:
+        """Token positions in one replica's KV cache, shared by all its running requests."""
+```
+
+- A third required property, read like an attribute (`backend.kv_capacity_tokens`), with the same `@property` over `@abstractmethod` stacking as `max_concurrency`.
+- It answers: how many tokens fit in one replica's KV cache in total? Every running request occupies one KV position per token (its prompt plus the tokens generated so far), and all running requests share this pool.
+- Why it exists: the trace replayer (`src/pas/replay.py`, page 08) checks before it starts that `max_concurrency x (max_input_tokens + max_output_tokens)` fits into it. If it did not, a burst of long requests could run out of KV space and fail or get cut short, and those failures would be a configuration mistake, not an autoscaling effect. The check makes that mistake fail loudly at the start instead of hiding in the results.
+- It is abstract (every backend must answer) because each server sizes its cache differently: llama.cpp from `ctx_size`, vLLM from the GPU memory left after loading the weights.
+
+### Lines 126–132: the tokenizer pair (Stage 3)
 
 ```python
     @abstractmethod
@@ -288,7 +302,7 @@ class ModelServerBackend(ABC):
 - `token_count(response)` reads the token count out of the server's JSON answer, because each server's answer looks different.
 - They are `@abstractmethod` without a shared default because there is no standard endpoint: llama.cpp has `/tokenize`, vLLM has its own. A backend that forgets them cannot be instantiated at all, so the gap shows up at config load (`load_config` creates the backend once), not halfway through a profile.
 
-### Lines 129–145: `completion_request`
+### Lines 134–150: `completion_request`
 
 ```python
     def completion_request(self, prompt: str, max_tokens: int, ignore_eos: bool = True) -> tuple[str, dict]:
@@ -321,7 +335,7 @@ class ModelServerBackend(ABC):
 - `"ignore_eos": ignore_eos`: not part of the OpenAI spec, but llama.cpp and vLLM both accept it.
 - `return "/v1/completions", body`: a tuple without parentheses. With the default config, `completion_request("hi", 4)` returns `('/v1/completions', {'model': 'qwen2.5-0.5b-instruct', 'prompt': 'hi', 'max_tokens': 4, 'temperature': 0.0, 'stream': True, 'stream_options': {'include_usage': True}, 'ignore_eos': True})`.
 
-### Lines 147–159: `parse_sse_line`, first half
+### Lines 152–164: `parse_sse_line`, first half
 
 ```python
     def parse_sse_line(self, line: str) -> StreamChunk | None:
@@ -349,7 +363,7 @@ class ModelServerBackend(ABC):
 - `c = obj["choices"][0]`: one prompt per request, so only the first choice matters.
 - `chunk.text = c.get("text", "")` and `chunk.finish_reason = c.get("finish_reason")`: copy the fields, tolerating their absence.
 
-### Lines 160–168: `parse_sse_line`, deciding "is this a token?"
+### Lines 165–173: `parse_sse_line`, deciding "is this a token?"
 
 ```python
             # The text can be "" for a real token (part of a multi-byte UTF-8
@@ -368,7 +382,7 @@ class ModelServerBackend(ABC):
 - `if obj.get("usage"):` the final chunk carries `{"usage": {"completion_tokens": N, "prompt_tokens": M}}`; copy both counts.
 - `return chunk`.
 
-### Lines 170–192: `drain_script` signature and docstring
+### Lines 175–197: `drain_script` signature and docstring
 
 ```python
     def drain_script(self, settle_s: float = 3, poll_s: float = 1) -> str:
@@ -401,7 +415,7 @@ class ModelServerBackend(ABC):
 - `settle_s`: when a pod starts terminating it is removed from the Service, but kube-proxy (the node component that routes Service traffic) needs a moment to stop sending it new connections. Sleeping first avoids declaring "idle" just before a late request arrives.
 - Fail-safe rules: ending a drain early silently turns it into an abort while results are still labelled "drain", corrupting the study. So: only curl exit code 7 ("connection refused") means the server is gone; any other failure is retried. A missing metric counts as BUSY: a renamed metric makes the drain wait until Kubernetes kills the pod at the grace period, which is visible in events, rather than ending instantly. Labelled series (vLLM style `name{model_name="..."} 3`) are summed. These rules came from the code review recorded in NOTES.md (findings 1 and 2).
 
-### Lines 193–203: metric names and the awk program
+### Lines 198–208: metric names and the awk program
 
 ```python
         spec = self.container_spec()
@@ -428,7 +442,7 @@ class ModelServerBackend(ABC):
 - Rule 3, `END { if (f) print int(s) }`: runs after the last line. Print only if the metric was found; otherwise print nothing (that empty output is how "missing" reaches the shell). `int(s)` truncates to an integer because the shell test `[ "$r" -eq 0 ]` only compares integers and would error on `0.0`.
 - The awk program is wrapped in single quotes in the shell so `$0` and `$1` inside it are not expanded by the shell.
 
-### Lines 204–216: the shell script itself
+### Lines 209–221: the shell script itself
 
 ```python
         return f"""\
@@ -459,7 +473,7 @@ done
 - The closing `"""` ends the string with a final newline.
 - `tests/test_drain_script.py` runs exactly this script with `sh -c`, putting a fake `curl` first on `PATH` that replays scripted exit codes and bodies, to check waiting, retries on 22/28, exit on 7, label summing, float formats, and missing-metric-is-busy. NOTES.md records that the server image uses `mawk`, and the script parses correctly there too.
 
-### Lines 218–224: `served_by`, which replica answered
+### Lines 223–229: `served_by`, which replica answered
 
 ```python
     def served_by(self, chunk: StreamChunk) -> str | None:
@@ -475,7 +489,7 @@ done
 - The docstring says why this is a per-backend method. A Kubernetes Service forwards each connection to some pod, and the HTTP response carries no standard field naming that pod. Each server needs its own trick: llama.cpp reports a configurable model alias (see `llamacpp.py`); vLLM in Phase 2 may need another one (for example a response header).
 - The default `return None` is honest: unknown, rather than a guess. Analysis code must accept `None`.
 
-### Lines 226–228: `canonical_metrics`
+### Lines 231–233: `canonical_metrics`
 
 ```python
     def canonical_metrics(self, samples: dict[str, float]) -> dict[Metric, float]:
@@ -624,7 +638,18 @@ class LlamaCppBackend(ModelServerBackend):
 
 - Overrides the base class's "unknown" default. For llama.cpp the replica's name is simply the chunk's `"model"` field, because `container_spec()` below makes the pod name the alias llama-server reports in every response.
 
-### Lines 69–73: `tokenize_request` and `token_count`
+### Lines 69–71: `kv_capacity_tokens`
+
+```python
+    @property
+    def kv_capacity_tokens(self) -> int:
+        return self.params.ctx_size   # with --kv-unified, one pool of ctx_size positions for all slots
+```
+
+- Implements the abstract property: one llama-server's KV cache holds `ctx_size` token positions (10240 in `base.yaml`).
+- The comment says why the whole `ctx_size` counts as one pool: `container_spec()` below passes `--kv-unified`, so all slots share it. Without that flag each slot would get only `ctx_size / parallel` positions, and the right answer here would be per slot, not the total.
+
+### Lines 73–77: `tokenize_request` and `token_count`
 
 ```python
     def tokenize_request(self, text: str) -> tuple[str, dict]:
@@ -637,7 +662,7 @@ class LlamaCppBackend(ModelServerBackend):
 - Implements the two abstract tokenizer methods (Stage 3). llama-server has a `/tokenize` endpoint: you POST `{"content": "some text"}` and it answers `{"tokens": [id, id, ...]}`, the list of token IDs the model's tokenizer produced. It is the same tokenizer the server uses for prompts, so a count from here matches what the server will actually process.
 - `tokenize_request` returns that path and body; `token_count` returns the length of the `"tokens"` list. A missing key raises `KeyError`, which would mean the server answered something unexpected, so failing loudly is right.
 
-### Lines 75–95: `container_spec`, the command line
+### Lines 79–99: `container_spec`, the command line
 
 ```python
     def container_spec(self) -> ContainerSpec:
@@ -676,7 +701,7 @@ class LlamaCppBackend(ModelServerBackend):
 - `"--no-webui"`: skip the built-in chat web page.
 - `"--cache-ram", "0"`: disable the host-RAM prompt cache, whose default 8 GiB would exceed the pod memory limit.
 
-### Lines 96–105: optional flag and the returned spec
+### Lines 100–109: optional flag and the returned spec
 
 ```python
         if not p.cache_prompt:
@@ -707,7 +732,7 @@ class LlamaCppBackend(ModelServerBackend):
 
 **What this file is for.** Sends one streaming completion request and measures its latency from the client side: TTFT, TPOT and end-to-end time, plus the arrival time of every token chunk. It records partial results for failed requests, because "how much was received before it broke" is data.
 
-**Where it fits.** `cli.py` (`pas smoke`) calls `stream_completion` on a single shared connection. `scripts/stage2/load_spread.py` and `scripts/stage2/scaledown_inflight.py` call `complete_on_new_connection` for many concurrent requests. The Stage 4 replayer uses it for every request, through `loadgen.open_loop`. It calls the backend's `served_by()` on each chunk. It uses the backend's `completion_request` and `parse_sse_line` from `base.py`, and the `httpx` HTTP library.
+**Where it fits.** `cli.py` (`pas smoke`) calls `stream_completion` on a single shared connection. `scripts/stage2/load_spread.py`, `scripts/stage2/scaledown_inflight.py` and `src/pas/loadgen.py` (the profilers and the Stage 4 replayer) create one `no_reuse_client()` per load run and call `stream_completion` on it for many concurrent requests, each over its own new connection. It calls the backend's `served_by()` on each chunk. It uses the backend's `completion_request` and `parse_sse_line` from `base.py`, and the `httpx` HTTP library.
 
 ### Lines 1–12: module docstring (latency definitions)
 
@@ -857,7 +882,7 @@ async def stream_completion(
 ### Lines 79–86: network failure mid-request
 
 ```python
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ValueError) as e:   # ValueError: a malformed JSON event from the server
         # Keep the partial timing: when a request broke, and how many tokens
         # it had received, is data (e.g. work lost to an aborted scale-down).
         res.error = f"{type(e).__name__}: {e}"
@@ -867,7 +892,8 @@ async def stream_completion(
         return res
 ```
 
-- `except httpx.HTTPError as e:` the base class of httpx's errors: connection refused, timeouts, "peer closed connection" when a pod dies mid-stream.
+- `except (httpx.HTTPError, ValueError) as e:` a tuple after `except` catches any of the listed exception types. `httpx.HTTPError` is the base class of httpx's errors: connection refused, timeouts, "peer closed connection" when a pod dies mid-stream.
+- `ValueError` (the comment on the line) covers a server that sends a broken event: `parse_sse_line` decodes each `data:` line with `json.loads`, and invalid JSON raises `json.JSONDecodeError`, a subclass of `ValueError`. Without this, one garbled line would raise out of `stream_completion` and crash the whole load run (hundreds of other requests in flight would be lost). Now it becomes one failed request with its partial timing, which is counted and reported like any other failure.
 - The comment: partial timing is data. On an aborted scale-down, when the request broke and how many tokens arrived measures the work that was lost.
 - `res.error = f"{type(e).__name__}: {e}"`: the exception class name plus its message, e.g. `RemoteProtocolError: ...`.
 - `res.e2e_s = ...`: elapsed time until the failure. NOTES.md's corrected abort result (connections closing at t = 34.3 s = 4 s + 30 s grace) came from this field.
@@ -898,32 +924,36 @@ async def stream_completion(
 - `if n > 1: res.tpot_s = (res.chunk_times_s[-1] - res.chunk_times_s[0]) / (n - 1)`: TPOT needs at least two tokens. `[-1]` is the last element.
 - `res.ok = True` and `return res`: success only if the server sent a finish reason.
 
-### Lines 102–111: `complete_on_new_connection`
+### Lines 102–113: `no_reuse_client`
 
 ```python
-async def complete_on_new_connection(base_url: str, backend: ModelServerBackend,
-                                     prompt: str, max_tokens: int) -> RequestResult:
-    """stream_completion over a brand-new TCP connection.
+def no_reuse_client() -> httpx.AsyncClient:
+    """An HTTP client that opens a NEW connection for every request.
 
     Behind a Kubernetes Service, kube-proxy chooses a pod per *connection*, so
-    a new connection per request lets the Service balance every request. (The
-    opposite of `pas smoke`, which deliberately reuses one connection.)
+    a new connection per request lets the Service balance every request (the
+    opposite of `pas smoke`, which deliberately reuses one connection).
+    max_keepalive_connections=0 closes each connection after its response.
+    Build one client per load run and share it: constructing a client costs
+    ~20 ms of CPU, which used to block every other request in flight.
     """
-    async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)) as client:
-        return await stream_completion(client, base_url, backend, prompt, max_tokens)
+    return httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5),
+                             limits=httpx.Limits(max_keepalive_connections=0))
 ```
 
-- A wrapper that creates a fresh `httpx.AsyncClient` (and thus a fresh TCP connection) for one request.
-- The docstring explains why: behind a Kubernetes Service, kube-proxy picks a pod per *connection*, not per request. Reusing a keep-alive connection would send every request to the same pod. NOTES.md adds a second reason: a kept-alive connection to a draining pod could still receive new requests.
+- `def no_reuse_client() -> httpx.AsyncClient:` a plain (not `async`) function that only builds and returns a client; the caller uses it as `async with no_reuse_client() as client:` and passes `client` to `stream_completion` for every request of one load run.
+- The first docstring paragraph explains the goal: behind a Kubernetes Service, kube-proxy picks a pod per *connection*, not per request. Reusing a keep-alive connection would send every request to the same pod. A new connection per request lets the Service spread requests over all pods. NOTES.md adds a second reason: a kept-alive connection to a draining pod could still receive new requests.
+- `httpx.Limits(max_keepalive_connections=0)`: *keep-alive* means keeping a TCP connection open after a response so the next request can reuse it. Allowing zero kept-alive connections makes the client close each connection when its response ends, so the next request must open a new one. Several requests can still run at the same time, each on its own connection.
+- Why one shared client instead of one client per request (the last docstring sentences): this replaced an older helper that built a fresh `httpx.AsyncClient` for every request. Building a client costs about 20 ms of CPU (it sets up TLS/SSL settings and connection-pool objects). The load generator runs all requests in one Python *event loop* (a single thread that switches between waiting tasks), and while that thread is busy building a client, no other task runs: tokens that arrived are not timestamped and scheduled requests are not sent. The review measured this *loop lag* (how late a scheduled send actually happened) at up to 150 ms during bursts with the old helper, and 4 ms with one shared client. 150 ms would have shown up as fake TTFT in the results.
 - `httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)`: 300 s for reading/writing, but only 5 s to establish the connection, so a dead address fails quickly.
-- `async with ... as client:` closes the client when done; `return await stream_completion(...)` runs the actual request.
 
 ### Design notes
 
 - Timing is measured on the client because llama.cpp has no server-side latency histograms, and because the client's view includes queueing and network time, which is what users experience.
 - Chunk times are kept raw (`chunk_times_s`) so later analysis can compute other statistics (e.g. stalls) without re-running.
 - `ok` is strict: a request is OK only with a finish reason. Failed requests keep partial data instead of being dropped, so lost work is measurable.
-- Pitfall: TTFT here includes connection setup when using `complete_on_new_connection`. On localhost that is small, but it is part of the number.
+- Pitfall: TTFT here includes connection setup when using `no_reuse_client()`, since every request opens a new connection. On localhost that is small, but it is part of the number.
+- Pitfall: anything CPU-heavy done inside the event loop delays every request in flight and inflates their measured latencies. That is why the client is built once per run (see `no_reuse_client`).
 - Pitfall noted in NOTES.md: an aborted request can hang for the whole grace period before erroring, so the replayer will need a stall timeout.
 
 ## `src/pas/metrics.py`
@@ -1014,7 +1044,7 @@ def parse_prometheus_text(text: str) -> dict[str, float]:
 
 **What this file is for.** A small client for the Prometheus HTTP API: run a PromQL query "now", and list the scrape targets with their health.
 
-**Where it fits.** `deploy/cluster.py` uses `targets()` (with `scrape_pool_prefix` from `deploy/manifests.py`) to wait until every ready pod is being scraped (`pas cluster up` step 6/6). `scripts/stage2/load_spread.py` uses `query_by` for per-pod token counts; `scripts/stage2/scaledown_inflight.py` uses `query_scalar` to watch scheduled and draining pods. It reads `cluster.prometheus_host_port` (9090) from the config.
+**Where it fits.** `deploy/cluster.py` uses `targets()` (with `scrape_pool_prefix` from `deploy/manifests.py`) to wait until every ready pod is being scraped (`pas cluster up` step 6/6). `deploy/cluster.py`'s `wait_idle` uses `query_scalar` to wait until no replica runs or queues requests. `scripts/stage2/load_spread.py` uses `query_by` for per-pod token counts; `scripts/stage2/scaledown_inflight.py` uses `query_scalar` to watch scheduled and draining pods. `namespace_selector` is shared by all of these and by the dashboard (`deploy/monitoring.py`). It reads `cluster.prometheus_host_port` (9090) from the config.
 
 ### Lines 1–15: docstring and imports
 
@@ -1040,7 +1070,19 @@ from pas.config import Config
 - The note distinguishes this from `metrics.py`, which reads one server's page directly.
 - Imports: `httpx` for HTTP, `Config` for the port.
 
-### Lines 18–29: constructor and `_get`
+### Lines 18–20: `namespace_selector`
+
+```python
+def namespace_selector(cfg: Config) -> str:
+    """PromQL label matcher for series from the model-server namespace, e.g. namespace="llm"."""
+    return f'namespace="{cfg.cluster.namespace}"'
+```
+
+- In PromQL, a metric name can be followed by *label matchers* in braces to keep only some series: `llamacpp:requests_processing{namespace="llm"}` keeps the series scraped from pods in the `llm` Kubernetes namespace. This function returns the part inside the braces, built from `cluster.namespace` in the config.
+- Why a function for one line: the same matcher used to be typed by hand in five places (the dashboard, `wait_idle` in `deploy/cluster.py`, the Stage 2 scripts). Under the one-source-of-truth rule, if the label or its format ever changes (for example a second filter), it changes here only.
+- Callers write `f"sum({name}{{{namespace_selector(cfg)}}})"`. In an f-string `{{` and `}}` are literal braces, and the inner `{...}` inserts the matcher, giving `sum(name{namespace="llm"})`.
+
+### Lines 23–34: constructor and `_get`
 
 ```python
 class Prometheus:
@@ -1065,7 +1107,7 @@ class Prometheus:
 - If the status is not `"success"`, raise `httpx.HTTPError` with Prometheus's message, so callers handle one exception family.
 - `return body["data"]`: the useful part.
 
-### Lines 31–43: `query`, `query_by`, `query_scalar`
+### Lines 36–48: `query`, `query_by`, `query_scalar`
 
 ```python
     def query(self, promql: str) -> list[tuple[dict[str, str], float]]:
@@ -1087,7 +1129,7 @@ class Prometheus:
 - `query_by` turns that into a dict keyed by one label, e.g. `{pod_name: value}` for `sum by (pod) (...)`. A series without that label gets the key `""`.
 - `query_scalar` returns the value of the first series, or `None` if there is none. Returning `None` instead of 0 keeps "no data" distinguishable from "zero". `result[0][1]` is the value of the first `(labels, value)` pair.
 
-### Lines 45–49: `targets`
+### Lines 50–54: `targets`
 
 ```python
     def targets(self, scrape_pool_prefix: str) -> dict[str, str]:

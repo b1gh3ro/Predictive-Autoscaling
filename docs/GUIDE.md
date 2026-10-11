@@ -304,6 +304,7 @@ schema (as `DrainParams` does) so typos fail.
     profiles/                measured startup and capacity profiles (committed, machine-readable)
     docs/GUIDE.md            this document
     docs/walkthrough/        line-by-line explanations
+    docs/design/             proposals: Stage 5 autoscalers + experiment runner; Phase 2 GPU checklist
     NOTES.md                 lab notebook
     data/                    model, logs, later traces (not in git)
     results/                 raw measurement data, one folder per run (not in git)

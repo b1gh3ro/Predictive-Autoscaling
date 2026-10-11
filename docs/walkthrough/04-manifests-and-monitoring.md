@@ -469,7 +469,7 @@ YAML objects, and "values" fill in the template's settings.
 - **kubelet/cAdvisor**: the kubelet (the agent on each node) contains cAdvisor, which measures each container's CPU and memory use.
 - **Helm**: a package manager for Kubernetes. A *chart* is a set of templated YAML objects; *values* are the settings that fill in the templates. `helm_values` below is that values file.
 
-### Lines 16–29: imports and constants
+### Lines 16–30: imports and constants
 
 ```python
 from __future__ import annotations
@@ -480,6 +480,7 @@ from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.config import Config
 from pas.deploy.manifests import APP, NODE_PORT_GRAFANA, NODE_PORT_PROM
+from pas.prom import namespace_selector
 
 RELEASE = "kps"
 NAMESPACE = "monitoring"
@@ -491,13 +492,14 @@ DASHBOARD_UID = "pas-llm-serving"   # fixed id -> stable URL: /d/pas-llm-serving
 - `json` is needed because Grafana stores dashboards as JSON text.
 - `Metric` is the enum of canonical metric names; the backend's `metric_map` translates them to server-specific names (`Metric.RUNNING` → `llamacpp:requests_processing`).
 - Imports from `manifests`: `APP` (to filter on our Deployment) and two NodePorts, so the port numbers in the kind config and in the Helm values come from one place.
+- `namespace_selector` (from `src/pas/prom.py`) returns the PromQL matcher `namespace="llm"`. Every place that filters Prometheus series to the model-server namespace calls it, so the matcher is written once (the repo's one-source-of-truth rule) instead of being typed by hand in five files.
 - `RELEASE = "kps"`: the Helm *release* name, our name for this installed copy of the chart. Helm prefixes object names with it.
 - `NAMESPACE = "monitoring"`: the monitoring stack lives apart from the model server's `llm` namespace.
 - `DATASOURCE`: how a Grafana panel names its data source. The chart creates a Prometheus datasource with uid `prometheus` (as the comment says); referencing it by uid ties every panel to it explicitly.
 - `KUBELET_SCRAPE_S = 10`: how often cAdvisor's container CPU/memory numbers are scraped. Slower than the 5 s model-server scrape, which matters for the CPU panel's rate window (line 108).
 - `DASHBOARD_UID`: a fixed dashboard id gives a stable URL, `/d/pas-llm-serving`, which `cluster up` prints.
 
-### Lines 32–45: Helm values, disabled components and scrape intervals
+### Lines 33–46: Helm values, disabled components and scrape intervals
 
 ```python
 def helm_values(cfg: Config) -> dict:
@@ -525,7 +527,7 @@ def helm_values(cfg: Config) -> dict:
 - `"kubelet": {"serviceMonitor": {"interval": "10s"}}`: keep kubelet/cAdvisor scraping (the source of `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes`), every 10 s.
 - `"kube-state-metrics": {"prometheus": {"monitor": {"interval": fast}}}`: scrape KSM at the same 5 s as the model servers, so replica counts and server load line up in time. `test_scrape_interval_flows_to_podmonitor_and_ksm` checks this.
 
-### Lines 46–58: Prometheus settings
+### Lines 47–59: Prometheus settings
 
 ```python
         "prometheus": {
@@ -550,7 +552,7 @@ def helm_values(cfg: Config) -> dict:
 - `podMonitorSelectorNilUsesHelmValues: False` (and the same for ServiceMonitors): by default, this chart's Prometheus only picks up monitor objects carrying the Helm release's label. Our PodMonitor does not carry it, so it would be silently ignored and no model-server metrics would ever be recorded. Setting these to `False` means "with no selector given, select all monitors".
 - `resources`: Prometheus asks the scheduler for 400 MiB and 0.2 CPU (`200m` = 200 millicores) and may use at most 1500 MiB of memory. No CPU limit is set, so it can burst on idle CPUs. requests ≠ limits makes it "Burstable", which is fine for infrastructure.
 
-### Lines 59–67: Grafana settings
+### Lines 60–68: Grafana settings
 
 ```python
         "grafana": {
@@ -569,7 +571,7 @@ def helm_values(cfg: Config) -> dict:
 - `"grafana.ini"`: settings written into Grafana's config file. `auth.anonymous` with `enabled: True` and `org_role: "Admin"` means no login page: anyone who reaches the port is an admin. Safe only because the port is bound to 127.0.0.1 (manifests lines 52–59).
 - `"sidecar"`: a small helper container next to Grafana that watches for ConfigMaps with a given label (`grafana_dashboard: "1"`) and loads their JSON as dashboards. This is how our dashboard gets in without clicking "import" (see `dashboard_configmap`). `labelValue` is the string `"1"`, because Kubernetes label values are strings.
 
-### Lines 70–86: `_ts`, one Grafana time-series panel
+### Lines 71–87: `_ts`, one Grafana time-series panel
 
 ```python
 # ---------------------------------------------------------------- dashboard
@@ -602,7 +604,7 @@ def _ts(title: str, exprs: list[tuple[str, str]], unit: str, x: int, y: int, w: 
   - `options.legend`: show the legend as a table on the right, with the last non-null value and the max of each series as columns. `tooltip.mode: "multi"`: hovering shows every series at that time, not just the nearest.
   - `targets`: the queries. `refId` is Grafana's name for each query; `chr(65 + i)` gives `A`, `B`, `C`... (65 is the character code of `A`). `expr` is the PromQL. `legendFormat` names each line; `{{pod}}` is Grafana template syntax meaning "the value of this series' `pod` label".
 
-### Lines 89–91: `_row`, a section header
+### Lines 90–92: `_row`, a section header
 
 ```python
 def _row(title: str, y: int) -> dict:
@@ -612,7 +614,7 @@ def _row(title: str, y: int) -> dict:
 
 - A **row** panel is a full-width header (`w: 24`, `h: 1`) that groups the panels below it. `collapsed: False` means it starts open; when a row is not collapsed, its panels are listed at the top level of the dashboard (as here), so `panels: []` stays empty.
 
-### Lines 94–111: `dashboard` setup, metric names and rate windows
+### Lines 95–111: `dashboard` setup, metric names and rate windows
 
 ```python
 def dashboard(cfg: Config) -> dict:
@@ -623,8 +625,7 @@ def dashboard(cfg: Config) -> dict:
     """
     backend = get_backend(cfg)
     m = backend.metric_map
-    ns = cfg.cluster.namespace
-    sel = f'namespace="{ns}"'
+    sel = namespace_selector(cfg)
     # rate() window: needs >= 2 scrapes inside it; 6 scrapes smooths noise without hiding bursts.
     win = f"{cfg.cluster.scrape_interval_s * 6}s"
     # cAdvisor is scraped on its own (slower) interval; its rate() window must
@@ -636,8 +637,8 @@ def dashboard(cfg: Config) -> dict:
 ```
 
 - The docstring states the key design choice: server metric names are looked up in the backend's `metric_map`, so a vLLM backend gets the same dashboard.
-- `m = backend.metric_map`, `ns`: `llm`.
-- `sel = f'namespace="{ns}"'`: a PromQL **label matcher**, `namespace="llm"`, reused in every query so the dashboard only shows our model-server namespace.
+- `m = backend.metric_map`: a short name for the canonical-to-server name table.
+- `sel = namespace_selector(cfg)`: a PromQL **label matcher**, `namespace="llm"` (built from `cluster.namespace` in the config), reused in every query so the dashboard only shows our model-server namespace. It comes from the shared helper rather than being built here, so the dashboard, the Stage 2 scripts and the profilers can never disagree on how the namespace filter is spelled.
 - `win`: the window for `rate()`. `rate(x[30s])` computes the average per-second increase of a counter over the last 30 s. It needs at least 2 samples inside the window, and a window of exactly 1–2 scrape intervals often holds fewer and draws gaps. 6 scrapes (5 s × 6 = `30s`) smooths noise while keeping bursts visible. The trade-off: a sudden change shows up as a ramp over about 30 s, on top of the up-to-5 s scrape lag.
 - `cpu_win`: cAdvisor CPU is scraped every 10 s, not 5 s, so a 30 s window would hold only about 3 cAdvisor samples and the CPU panel went blank at times. `max(5 × 6, 10 × 4)` = `40s` guarantees about 4 cAdvisor samples (NOTES.md review finding 5).
 - `slots = backend.max_concurrency`: max requests one replica decodes at once (llama.cpp `-np`, 4).

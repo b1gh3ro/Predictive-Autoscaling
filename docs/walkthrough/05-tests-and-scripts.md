@@ -1010,7 +1010,7 @@ def test_line_numbers_in_headings_are_right(path):
 
 **What this file is for.** It reproduces the Stage 2 load-balancing finding: send N requests at once through the Kubernetes Service and see how they are spread over the pods. Client-side it reports TTFT and TPOT; server-side it reads per-pod generated-token counters from Prometheus and converts them to "requests per pod". In NOTES.md, 12 requests over 3 pods split **3 / 3 / 6**: kube-proxy picks a pod at random per connection, so one pod got 6 requests for its 4 slots, 2 had to queue, and max TTFT was 4.6 s against a p50 of 0.5 s. Run against a single pod, the same script gives the TPOT-vs-concurrency table (N = 1, 2, 4: 16.6, 23.2, 33.5 ms).
 
-**Where it fits.** It uses `src/pas/client.py` (`complete_on_new_connection`, which times one streaming request), `src/pas/prom.py` (`Prometheus.query_by`), `src/pas/backends/` (metric names) and `src/pas/config.py`. It needs the cluster from `uv run pas cluster up`. Run with `uv run python scripts/stage2/load_spread.py` (12 requests) or `uv run python scripts/stage2/load_spread.py 4`. It takes about half a minute, most of it waiting for Prometheus. It only sends requests; it doesn't change the cluster.
+**Where it fits.** It uses `src/pas/client.py` (`no_reuse_client`, an HTTP client that opens a new connection per request, and `stream_completion`, which times one streaming request), `src/pas/prom.py` (`Prometheus.query_by`, `namespace_selector`), `src/pas/backends/` (metric names) and `src/pas/config.py` (`load_config`, `server_url`). It needs the cluster from `uv run pas cluster up`. Run with `uv run python scripts/stage2/load_spread.py` (12 requests) or `uv run python scripts/stage2/load_spread.py 4`. It takes about half a minute, most of it waiting for Prometheus. It only sends requests; it doesn't change the cluster.
 
 ### Lines 1–9: Docstring
 
@@ -1038,9 +1038,9 @@ import time
 
 from pas.backends import get_backend
 from pas.backends.base import Metric
-from pas.client import complete_on_new_connection
-from pas.config import load_config
-from pas.prom import Prometheus
+from pas.client import no_reuse_client, stream_completion
+from pas.config import load_config, server_url
+from pas.prom import Prometheus, namespace_selector
 ```
 
 - `asyncio`: Python's built-in framework for running many waiting tasks (like network requests) concurrently in one thread. While one request waits for the next token, the event loop runs the others.
@@ -1048,9 +1048,10 @@ from pas.prom import Prometheus
 - `sys`: for `sys.argv` (command-line arguments) and `sys.exit`.
 - `time`: for `time.perf_counter()`, a monotonic clock for measuring durations.
 - `get_backend`, `Metric`: to look up the backend's name for the generated-tokens counter.
-- `complete_on_new_connection`: sends one streaming completion over a brand-new HTTP client and returns a `RequestResult` (ok, ttft_s, tpot_s, ...).
-- `load_config`: the same `base.yaml` the cluster was built from, so ports and namespace match.
-- `Prometheus`: a small wrapper around Prometheus's HTTP query API on `localhost:9090`.
+- `no_reuse_client`: builds one `httpx.AsyncClient` with keep-alive switched off, so every request it sends opens a new TCP connection (why that matters is explained under "Send all requests at once" below).
+- `stream_completion`: sends one streaming completion through a given client and returns a `RequestResult` (ok, ttft_s, tpot_s, ...).
+- `load_config`: the same `base.yaml` the cluster was built from, so ports and namespace match. `server_url(cfg, "cluster")` turns the config into the address of the Kubernetes Service, so the URL is built in one place for every script.
+- `Prometheus`: a small wrapper around Prometheus's HTTP query API on `localhost:9090`. `namespace_selector(cfg)` returns the PromQL matcher `namespace="llm"`, also defined in one place.
 
 ### Lines 22–23: Settings
 
@@ -1070,14 +1071,14 @@ async def main() -> None:
     backend = get_backend(cfg)
     prom = Prometheus(cfg)
     gen = backend.metric_map[Metric.GENERATION_TOKENS_TOTAL]
-    per_pod = f'sum by (pod) ({gen}{{namespace="{cfg.cluster.namespace}"}})'
-    url = f"http://localhost:{cfg.cluster.llm_host_port}"
+    per_pod = f"sum by (pod) ({gen}{{{namespace_selector(cfg)}}})"
+    url = server_url(cfg, "cluster")
 ```
 
 - `async def main()` defines a coroutine: a function that can pause at `await` points while other work runs.
 - `gen` is the backend's name for the canonical generated-tokens counter, here `llamacpp:tokens_predicted_total`. Using `metric_map` keeps the script backend-independent.
-- `per_pod` is a PromQL query. In the f-string, `{{` and `}}` are literal braces, so the result is `sum by (pod) (llamacpp:tokens_predicted_total{namespace="llm"})`: take that counter for every series in our namespace, and add them up per `pod` label. The result is one number per pod: the total tokens it has generated since it started.
-- `url` is the Service as seen from the laptop: `http://localhost:8000` (kind forwards it to the NodePort, which forwards to a pod).
+- `per_pod` is a PromQL query. In the f-string, `{{` gives a literal `{`, `{namespace_selector(cfg)}` inserts `namespace="llm"`, and `}}` gives a literal `}`, so the result is `sum by (pod) (llamacpp:tokens_predicted_total{namespace="llm"})`: take that counter for every series in our namespace, and add them up per `pod` label. The result is one number per pod: the total tokens it has generated since it started.
+- `url = server_url(cfg, "cluster")` is the Service as seen from the laptop: `http://localhost:8000` (kind forwards it to the NodePort, which forwards to a pod). The `"cluster"` target picks `cluster.llm_host_port`; `"local"` would pick the single `pas serve` container instead.
 
 ### Lines 34–39: Wait for Prometheus, then take the "before" snapshot
 
@@ -1096,21 +1097,24 @@ async def main() -> None:
 - `prom.query_by(per_pod, "pod")` runs the query and returns `{pod name: tokens so far}`.
 - `t0` marks the start for the wall-clock total.
 
-### Lines 40–43: Send all requests at once
+### Lines 40–44: Send all requests at once
 
 ```python
     t0 = time.perf_counter()
-    res = await asyncio.gather(*(complete_on_new_connection(url, backend, f"Request {i}: tell me a story.", TOKENS)
-                                 for i in range(N)))
+    async with no_reuse_client() as client:   # new connection per request: the Service picks a pod for each
+        res = await asyncio.gather(*(stream_completion(client, url, backend, f"Request {i}: tell me a story.", TOKENS)
+                                     for i in range(N)))
     wall = time.perf_counter() - t0
 ```
 
-- The generator `(complete_on_new_connection(...) for i in range(N))` creates N coroutine objects, one per request, each with a slightly different prompt (`Request 0: tell me a story.`, ...). Creating a coroutine doesn't run it yet.
+- `async with no_reuse_client() as client:` creates one HTTP client for the whole run and closes it (and any open sockets) when the indented block ends, even if an error happens. `async with` is the asynchronous form of `with`: opening and closing may involve network work, so they are awaited.
+- The generator `(stream_completion(client, ...) for i in range(N))` creates N coroutine objects, one per request, each with a slightly different prompt (`Request 0: tell me a story.`, ...). Creating a coroutine doesn't run it yet.
 - `asyncio.gather(*...)` starts them all concurrently and waits until every one has finished. It returns their results in the same order as the inputs, regardless of finishing order.
-- Why a new connection per request: kube-proxy (which implements the Service) chooses a pod when a TCP connection is opened, not per HTTP request. If all requests shared one keep-alive connection, they would all land on the same pod and there would be no spread to measure. `complete_on_new_connection` creates a fresh `httpx.AsyncClient` per call, so every request gets its own connection and its own random pod choice.
+- Why a new connection per request: kube-proxy (which implements the Service) chooses a pod when a TCP connection is opened, not per HTTP request. If all requests shared one keep-alive connection, they would all land on the same pod and there would be no spread to measure. `no_reuse_client` sets `max_keepalive_connections=0`, so the client closes each connection after its response and every request opens its own, with its own random pod choice.
+- Why one shared client instead of a new client per request (the earlier design): building an `httpx.AsyncClient` costs about 20 ms of CPU, and that work runs on the event loop, so while one request's client was being built, every other request in flight was paused. One client with keep-alive off gives the same "new connection per request" behaviour without that per-request stall.
 - `wall` is the total time for all N.
 
-### Lines 44–49: Client-side summary
+### Lines 45–50: Client-side summary
 
 ```python
     ok = [r for r in res if r.ok]
@@ -1126,7 +1130,7 @@ async def main() -> None:
 - The print shows how many succeeded, total wall time, TTFT median (`statistics.median`, the middle value: half the requests were faster, half slower; it isn't pulled up by a few outliers the way an average is) and TTFT max, converted from seconds to ms, and TPOT median.
 - How to read it: if TTFT max is much larger than TTFT p50, some requests waited in a queue (a pod got more requests than it has slots). In NOTES.md: p50 0.5 s, max 4.6 s. TPOT p50 was 64 ms with 3 busy pods, worse than the 16.6 ms of a single idle pod, because 3 pods × 4 threads compete for the laptop's P and E cores.
 
-### Lines 51–55: Per-pod result from Prometheus
+### Lines 52–56: Per-pod result from Prometheus
 
 ```python
     await asyncio.sleep(settle_s)   # let Prometheus scrape the final counters
@@ -1142,7 +1146,7 @@ async def main() -> None:
 - `d / TOKENS` converts tokens to requests (each request is exactly 64 tokens). With the default 12 requests, the NOTES.md 3 / 3 / 6 split corresponds to lines like `+192 tokens = 3 requests`, `+192 tokens = 3 requests`, `+384 tokens = 6 requests`. A perfectly balanced spread would be 4 / 4 / 4. Random choice makes uneven splits common at this size; run it a few times and the split will vary.
 - Honest caveat: a token count that is not a multiple of 64 (or tokens on a pod that should have received nothing) means something else generated tokens during the window, or the settle wait was too short. Look at the token count, not the requests figure: `:.0f` rounds the requests to a whole number, which hides a fractional result.
 
-### Line 58: Run it
+### Line 59: Run it
 
 ```python
 asyncio.run(main())
@@ -1160,7 +1164,7 @@ asyncio.run(main())
 
 **What this file is for.** It reproduces the key Stage 2 finding: what happens to requests that are in progress when the Deployment scales down. It starts 6 long requests (400 tokens each) spread over 3 pods, scales to 1 replica 4 seconds later, prints what Prometheus reports during the drain, and finally which requests completed and which broke. NOTES.md results: with `request_action: abort` (Kubernetes' default), **4/6 requests were cut off** after about 100 of 400 tokens, and the connections stayed open, frozen, until about t = 34 s (4 s + the 30 s grace period, then SIGKILL). With `drain` (the default in `base.yaml`), **6/6 completed**, and the 2 removed pods stayed Terminating about 13 s while they finished.
 
-**Where it fits.** It uses `src/pas/deploy/cluster.py` (`scale`, `wait_rollout`, `wait_for_scrape_targets`, which call `kubectl` and Prometheus), `src/pas/client.py` (`complete_on_new_connection`), `src/pas/prom.py` (`query_scalar`), the drain hook generated by `src/pas/backends/base.py`, and `src/pas/config.py`. Unlike `load_spread.py`, it *changes the cluster*: it scales the Deployment to 3 and then to 1. Run with `uv run python scripts/stage2/scaledown_inflight.py`. For the abort comparison, redeploy with `uv run pas cluster up --set request_action.policy=abort` and rerun (then redeploy without the `--set` to get drain back).
+**Where it fits.** It uses `src/pas/deploy/cluster.py` (`scale`, `wait_rollout`, `wait_for_scrape_targets`, which call `kubectl` and Prometheus), `src/pas/client.py` (`no_reuse_client`, `stream_completion`), `src/pas/prom.py` (`query_scalar`, `namespace_selector`), the drain hook generated by `src/pas/backends/base.py`, and `src/pas/config.py`. Unlike `load_spread.py`, it *changes the cluster*: it scales the Deployment to 3 and then to 1. Run with `uv run python scripts/stage2/scaledown_inflight.py`. For the abort comparison, redeploy with `uv run pas cluster up --set request_action.policy=abort` and rerun (then redeploy without the `--set` to get drain back).
 
 ### Lines 1–11: Docstring
 
@@ -1188,13 +1192,14 @@ import asyncio
 import time
 
 from pas.backends import get_backend
-from pas.client import complete_on_new_connection
-from pas.config import load_config
+from pas.client import no_reuse_client, stream_completion
+from pas.config import load_config, server_url
 from pas.deploy.cluster import scale, wait_for_scrape_targets, wait_rollout
-from pas.prom import Prometheus
+from pas.prom import Prometheus, namespace_selector
 ```
 
 - `asyncio` for concurrent requests, `time` for the `t=` timestamps.
+- `no_reuse_client`, `stream_completion`, `server_url`, `namespace_selector`: the same helpers as in `load_spread.py` (a client that opens a new connection per request, one timed streaming request, the Service URL, and the `namespace="llm"` matcher).
 - `scale` runs `kubectl scale deployment/llm-server --replicas=N` (with the explicit `kind-pas` context). `wait_rollout` runs `kubectl rollout status`, which blocks until all desired replicas are ready. `wait_for_scrape_targets` polls until every ready pod is a healthy Prometheus target.
 
 ### Lines 22–24: Experiment parameters
@@ -1216,12 +1221,12 @@ async def main() -> None:
     cfg = load_config()
     backend = get_backend(cfg)
     prom = Prometheus(cfg)
-    sel = f'namespace="{cfg.cluster.namespace}"'
-    url = f"http://localhost:{cfg.cluster.llm_host_port}"
+    sel = namespace_selector(cfg)
+    url = server_url(cfg, "cluster")
 ```
 
-- Same setup as `load_spread.py`: config, backend, Prometheus client, Service URL.
-- `sel` is a PromQL label filter `namespace="llm"`, reused in the three queries below.
+- Same setup as `load_spread.py`: config, backend, Prometheus client, Service URL (`server_url(cfg, "cluster")`, i.e. `http://localhost:8000`).
+- `sel = namespace_selector(cfg)` is the PromQL label filter `namespace="llm"`, reused in the three queries below.
 
 ### Lines 34–37: Get to a known starting point
 
@@ -1235,40 +1240,43 @@ async def main() -> None:
 - Scale to 3 replicas and wait until they are all ready (`wait_rollout`) and all scraped by Prometheus (`wait_for_scrape_targets`). Otherwise requests might all go to the one pod that was already there, or Prometheus might not see the new pods.
 - Honest caveat: `wait_for_scrape_targets` returns False after its 300 s timeout instead of raising, and the script ignores the return value. In practice new pods under an existing PodMonitor are scraped within seconds (NOTES.md), but if it ever timed out, the Prometheus columns below could be incomplete.
 
-### Lines 39–42: Start the requests, then wait 4 s
+### Lines 39–43: Start the requests, then wait 4 s
 
 ```python
     t0 = time.perf_counter()
-    tasks = [asyncio.create_task(complete_on_new_connection(url, backend, f"Request {i}: a long story.", TOKENS))
-             for i in range(N)]
-    await asyncio.sleep(SCALE_AT_S)
+    async with no_reuse_client() as client:   # new connection per request: spread over the pods
+        tasks = [asyncio.create_task(stream_completion(client, url, backend, f"Request {i}: a long story.", TOKENS))
+                 for i in range(N)]
+        await asyncio.sleep(SCALE_AT_S)
 ```
 
+- `async with no_reuse_client() as client:` opens one HTTP client that stays open for the whole experiment: everything indented under it (starting the requests, scaling, watching Prometheus, collecting the results) runs while the client exists. The client must not close while requests are still streaming through it, which is why the results are collected inside the block (the `gather` at the end of the next-but-one chunk).
 - `asyncio.create_task(...)` schedules each request to start running *now*, in the background, and returns a `Task` handle. This is different from `gather` in `load_spread.py`: here the script must do other things (scale, print) while the requests run, then collect the results later.
-- Each request uses a new connection, so the Service spreads them over the 3 pods (randomly, so not necessarily 2/2/2).
+- Each request uses a new connection (the client has keep-alive off), so the Service spreads them over the 3 pods (randomly, so not necessarily 2/2/2).
 - `await asyncio.sleep(SCALE_AT_S)` lets them stream for 4 s.
 
-### Lines 43–45: Scale down mid-flight
+### Lines 44–46: Scale down mid-flight
 
 ```python
-    print(f"t={time.perf_counter() - t0:.1f}s scaling {START} -> {END} with {N} requests in flight "
-          f"(request_action={cfg.request_action.policy})")
-    scale(cfg, END)
+        print(f"t={time.perf_counter() - t0:.1f}s scaling {START} -> {END} with {N} requests in flight "
+              f"(request_action={cfg.request_action.policy})")
+        scale(cfg, END)
 ```
 
 - Prints the time, what is happening, and which request action this cluster was deployed with, so the output records whether this run was drain or abort.
 - `scale(cfg, END)` sets replicas to 1. Kubernetes picks two pods to remove. With `drain`, each runs the preStop hook (waits until its requests finish) before getting SIGTERM; with `abort`, they get SIGTERM immediately.
 - Note: `scale` is a normal (blocking) function called from async code. While `kubectl` runs (a fraction of a second), the event loop is blocked, so token reads pause briefly. The tokens are buffered by the network, not lost, so this doesn't change the outcome.
 
-### Lines 46–51: Watch Prometheus during the drain
+### Lines 47–53: Watch Prometheus during the drain, then collect the results
 
 ```python
-    for _ in range(3):
-        await asyncio.sleep(3)
-        print(f"t={time.perf_counter() - t0:.0f}s"
-              f"  holding resources={prom.query_scalar(f'sum(kube_pod_status_scheduled{{{sel},condition=\"true\"}})')}"
-              f"  draining={prom.query_scalar(f'count(kube_pod_deletion_timestamp{{{sel}}}) or vector(0)')}"
-              f"  deployment status.replicas={prom.query_scalar(f'kube_deployment_status_replicas{{{sel}}}')}")
+        for _ in range(3):
+            await asyncio.sleep(3)
+            print(f"t={time.perf_counter() - t0:.0f}s"
+                  f"  holding resources={prom.query_scalar(f'sum(kube_pod_status_scheduled{{{sel},condition=\"true\"}})')}"
+                  f"  draining={prom.query_scalar(f'count(kube_pod_deletion_timestamp{{{sel}}}) or vector(0)')}"
+                  f"  deployment status.replicas={prom.query_scalar(f'kube_deployment_status_replicas{{{sel}}}')}")
+        results = await asyncio.gather(*tasks)
 ```
 
 - Three times, every 3 s (so at about t = 7, 10, 13 s), print three Prometheus numbers. The f-strings use `{{{sel}}}`: `{{` is a literal brace, `{sel}` inserts the filter, `}}` closes, giving for example `kube_pod_deletion_timestamp{namespace="llm"}`. Python 3.12 allows the `\"` quotes inside the f-string expression.
@@ -1277,11 +1285,12 @@ async def main() -> None:
 - `deployment status.replicas`: `kube_deployment_status_replicas`, what the Deployment reports. This number drops to 1 right away, because the Deployment stops counting terminating pods.
 - What to expect with drain: holding resources 3 while the deployment status already says 1, and draining 2 → 1 → 0 as each removed pod's requests finish. This gap is Stage 2 review finding 3: a cost panel based on Deployment status would hide the draining pods, which are exactly the "pinned replica-seconds" the Phase 4 study measures. With abort: holding resources stays 3 until about t = 34 s, when the grace-period SIGKILL removes the frozen pods.
 - Prometheus lag applies here too: values can be up to one scrape interval (5 s) old. NOTES.md saw `draining=0` at 3 s after the scale-down because Prometheus hadn't scraped kube-state-metrics yet. Read these as "about right, a few seconds late".
+- `results = await asyncio.gather(*tasks)` waits for all six tasks and returns their results in order. It is the last line inside the `async with` block, so the client closes only after every request has finished streaming.
 
-### Lines 53–58: Collect and classify the results
+### Lines 55–60: Classify and print the results
 
 ```python
-    for i, r in enumerate(await asyncio.gather(*tasks)):
+    for i, r in enumerate(results):
         if r.ok and r.completion_tokens == TOKENS:
             print(f"  req {i}: COMPLETED {TOKENS} tokens, e2e {r.e2e_s:.1f}s")
         else:
@@ -1289,12 +1298,12 @@ async def main() -> None:
                   f"err={r.error}")
 ```
 
-- `await asyncio.gather(*tasks)` waits for all six tasks and returns their results in order; `enumerate` numbers them 0–5.
+- This loop runs after the `async with` block, so the HTTP client is already closed; it only prints the collected `results`. `enumerate` numbers them 0–5.
 - A request counts as COMPLETED only if it ended normally *and* received all 400 tokens. Checking the count too guards against a stream that ended "cleanly" but early.
 - Otherwise it's BROKEN: the print shows how many tokens arrived (`len(r.chunk_times_s)`, one chunk per token for llama.cpp), the elapsed time (`r.e2e_s or 0` avoids a formatting crash if it's `None`), and the error text.
 - Expected output with drain: six `COMPLETED 400 tokens` lines, because a draining pod keeps serving the requests it already has. Expected with abort (NOTES.md): about four lines like `BROKEN after` roughly 100`/400 tokens, e2e` about 34 s, with an error mentioning "peer closed connection". The e2e of about 34 s is the tell-tale sign: 4 s until the scale-down plus the 30 s grace period. The 2 completed ones were on the pod that survived. The exact number broken depends on how many requests the random spread put on the removed pods.
 
-### Line 61: Run it
+### Line 62: Run it
 
 ```python
 asyncio.run(main())
@@ -1314,7 +1323,7 @@ asyncio.run(main())
 
 **Where it fits.** It reads the same `docs/walkthrough/*.md` format that `tests/test_docs_walkthrough.py` checks. Workflow after a code change: `uv run python scripts/docs_sync.py`, update the chunks it lists, run it again until it prints no `UPDATE BY HAND` line, then `uv run pytest -q tests/test_docs_walkthrough.py`.
 
-### Lines 1–12: Docstring
+### Lines 1–14: Docstring
 
 ```python
 """Keep docs/walkthrough/ in step with the code after you edit a file.
@@ -1327,13 +1336,15 @@ What it does, for every "## `path`" section of every walkthrough page:
      that section and prints the first line that differs. Then you update
      that code block and its explanation by hand, and run it again.
 
-Usage:  uv run python scripts/docs_sync.py          (then: uv run pytest -q tests/test_docs_walkthrough.py)
+Usage:  uv run python scripts/docs_sync.py [PAGE ...]   (then: uv run pytest -q tests/test_docs_walkthrough.py)
+        PAGE = page file names (e.g. 03-cli-and-cluster.md) to limit it to those pages,
+        so several people (or agents) can each keep their own pages in sync at once.
 """
 ```
 
-- Explains the three things the script does and how to run it. The key promise: where code and docs disagree, it changes nothing in that section and tells you where, so it can never "fix" docs into a wrong state.
+- Explains the three things the script does and how to run it. `[PAGE ...]` in the usage line means "zero or more page names" (square brackets mark an optional argument, `...` that it can repeat). With no names it checks every page; with names, only those pages. Why that exists: the script reads and rewrites whole page files, so if two people (or two agents) each ran it over all pages while editing different pages, one run could write back a stale copy of a page the other had just edited. Each limiting it to their own pages avoids that. The key promise: where code and docs disagree, it changes nothing in that section and tells you where, so it can never "fix" docs into a wrong state.
 
-### Lines 14–23: Imports and patterns
+### Lines 16–25: Imports and patterns
 
 ```python
 import re
@@ -1355,7 +1366,7 @@ CODE = re.compile(r"^```[^\n]*\n(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
 - `ANY_HEADING` matches any `### ` heading. A chunk's body ends at the next one, whether it's another chunk or `### Design notes`. (A bug where single-line headings like `### Line 19:` weren't recognised, and got merged into the chunk above, was found and fixed this way.)
 - `CODE` matches one fenced code block and captures its contents (`DOTALL` lets `.` match newlines; `.*?` is non-greedy so each block is matched separately). It is the same pattern the test uses.
 
-### Lines 26–35: Walking a section, chunk by chunk
+### Lines 28–37: Walking a section, chunk by chunk
 
 ```python
 def sync_section(rel: str, text: str) -> tuple[str, str | None]:
@@ -1375,7 +1386,7 @@ def sync_section(rel: str, text: str) -> tuple[str, str | None]:
 - `out` collects the pieces of the rewritten text; `last` is how far the original text has been copied.
 - For each chunk heading `h`: find where its body ends (`nxt`), then collect its code lines (`shown`), skipping blank lines.
 
-### Lines 36–45: Matching the chunk's code against the file
+### Lines 38–47: Matching the chunk's code against the file
 
 ```python
         for want in shown:
@@ -1394,7 +1405,7 @@ def sync_section(rel: str, text: str) -> tuple[str, str | None]:
 - On the first mismatch, return the section **unchanged** with a message naming the chunk, what the docs show, what the code has, and the line number. That message is what you act on.
 - `first` remembers where this chunk's code starts in the file. A chunk without any code block (rare) keeps its heading as it is.
 
-### Lines 46–54: Rewriting the heading and checking the end of the file
+### Lines 48–56: Rewriting the heading and checking the end of the file
 
 ```python
         out.append(text[last:h.start()])
@@ -1412,12 +1423,14 @@ def sync_section(rel: str, text: str) -> tuple[str, str | None]:
 - After the last chunk, copy the rest of the section.
 - `rest` lists non-blank source lines that no chunk covered, i.e. code added at the end of the file. If there are any, the section is returned unchanged with a message, because new code needs new explanations, which only a person can write.
 
-### Lines 57–77: Doing every page
+### Lines 59–81: Doing every page
 
 ```python
-def main() -> int:
+def main(pages: list[str]) -> int:
     problems = []
     for md in sorted(DOCS.glob("*.md")):
+        if pages and md.name not in pages:
+            continue
         text = md.read_text()
         heads = list(SECTION.finditer(text))
         parts, last = [], 0
@@ -1438,18 +1451,19 @@ def main() -> int:
     return 1 if problems else 0
 ```
 
-- For every walkthrough page and every file section in it, run `sync_section` and stitch the page back together from the untouched text between sections and the (possibly renumbered) sections.
+- `main(pages)` takes the page names given on the command line. `if pages and md.name not in pages: continue` skips a page when a list was given and this page (`md.name` is the bare file name, e.g. `05-tests-and-scripts.md`) is not on it. An empty list is "falsy", so with no arguments nothing is skipped.
+- For every remaining walkthrough page and every file section in it, run `sync_section` and stitch the page back together from the untouched text between sections and the (possibly renumbered) sections.
 - Write the page only if something changed, and say so.
 - Print every problem with the prefix `UPDATE BY HAND:`, and exit with status 1 if there were any (0 if all is in sync), so it can also be used in scripts.
 
-### Lines 80–81: Entry point
+### Lines 84–85: Entry point
 
 ```python
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
 ```
 
-- Runs `main()` only when the file is executed as a script (not when imported), and passes its return value to the shell as the exit status.
+- Runs `main()` only when the file is executed as a script (not when imported), and passes its return value to the shell as the exit status. `sys.argv[1:]` is the list of command-line arguments without the script name (`sys.argv[0]`), i.e. the page names, or `[]` if none were given.
 
 ### Design notes
 

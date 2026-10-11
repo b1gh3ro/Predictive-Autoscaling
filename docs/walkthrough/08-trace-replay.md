@@ -125,7 +125,7 @@ class SloModel:
 ```
 
 - A `@classmethod` is a second constructor: `SloModel.from_profile(cfg)` builds the model from the profile file instead of from points passed in.
-- `load_profile` is imported inside the function. That avoids an import cycle: `profiling/capacity.py` imports `slo.py`, and importing `profiling` from the top of this file could load the two in a circle.
+- `load_profile` is imported inside the function (a *lazy import*: it runs only when `from_profile` is called). Today a top-level import would also work, because `profiling/store.py` imports only `pas.config` (and `profiling/__init__.py` is empty), so there is no import cycle to avoid. The lazy import is a precaution: `profiling/capacity.py` imports `slo.py`, so if `store.py` ever imported `capacity.py`, a top-level import here would create a circle. It also means fixed mode never touches the profiling package.
 - Fixed mode needs no measurements, so return `cls(cfg)` right away (and don't require a profile to exist).
 - `load_profile(cfg).get("capacity", {}).get("mixes", {})`: the `capacity` section, then its request shapes ("mixes"). The `.get(..., {})` chain means a missing profile gives an empty dict, so `__init__` raises the clear "run: uv run pas profile capacity" error instead of a `KeyError`.
 - The comprehension collects one point per mix: `m["input_tokens"]` (the shape's prompt length) and the `ttft_p50_s` (median TTFT) of the closed-loop step with `concurrency == 1`. Concurrency 1 means one client sending back to back, so no request ever waits behind another: that is "idle". The `"ttft_p50_s" in c` guard skips a step where every request failed (it has no percentiles).
@@ -206,7 +206,7 @@ class SloModel:
 
 ## `src/pas/trace.py`
 
-**What this file is for.** It turns a recorded production trace into a replay schedule: a sorted list of requests, each with a send time (seconds from the start of the replay), a prompt length and an output length. It reads the BurstGPT CSV, keeps one time window, drops failed requests and optionally other models, clamps the lengths to what the laptop can serve, and can speed the replay up (compression) or make it heavier or lighter (rate scaling). `describe` summarizes a schedule: rate, peak rate, burstiness, and length distributions.
+**What this file is for.** It turns a recorded production trace into a replay schedule: a sorted list of requests, each with a send time (seconds from the start of the replay), a prompt length and an output length. It reads the BurstGPT CSV, keeps one time window, spreads requests that share a (whole-second) timestamp across that second, drops failed requests and optionally other models, clamps the lengths to what the laptop can serve, and can speed the replay up (compression) or make it heavier or lighter (rate scaling). `describe` summarizes a schedule: rate, peak rate, burstiness, and length distributions.
 
 **Where it fits.** `pas fetch-trace` (`cli.py`) downloads the file configured in `trace.url` to `trace.path`. `pas trace stats` prints `describe(cfg, load_trace(cfg))` for the configured window, which is how windows are inspected and chosen. `replay.py` calls both: `load_trace` for the schedule, `describe` for `trace_window.json`. All settings live in the `trace:` block of `configs/base.yaml`; the seed is `experiment.seed`. Its output feeds `loadgen.Planned` and `loadgen.open_loop`.
 
@@ -231,11 +231,12 @@ Poisson process has 1; NOTES.md, Stage 4).
 - BurstGPT (Wang et al., 2024) is 61 days of an Azure OpenAI GPT service, 1.43 million requests. Columns: `Timestamp` (seconds since the start of the trace), `Model` (`ChatGPT` or `GPT-4`), `Request tokens` (prompt length), `Response tokens` (output length), `Total tokens`, and `Log Type` (`API log` or `Conversation log`). It records sizes only, no text: we generate prompts of the recorded lengths ourselves.
 - **Inter-arrival coefficient of variation (CV)**: take the gaps between consecutive arrivals and divide their standard deviation by their mean. For a Poisson process (independent random arrivals at a constant rate) the gaps are exponentially distributed and the CV is exactly 1. A CV much larger than 1 means most gaps are short (bursts) with occasional very long quiet periods. BurstGPT as a whole has CV ~13 (NOTES.md, Stage 4); the default 20-minute window has 3.0. So Poisson tests would badly understate how hard this traffic is to serve.
 
-### Lines 14–21: Docstring: the transformations, in order
+### Lines 14–22: Docstring: the transformations, in order
 
 ```python
 Transformations, applied in this order (all in `load_trace`):
   window        keep rows with window_start_s <= Timestamp < window_start_s + window_duration_s
+  sub-second    spread each request uniformly within its (whole-second) timestamp
   filters       skip failed requests (0 response tokens) and, optionally, other models
   lengths       clamp to [1, max_input_tokens] and [1, max_output_tokens]
   compression   replay time = trace time / time_compression (2 = twice as fast, same burst shape)
@@ -246,12 +247,13 @@ Transformations, applied in this order (all in `load_trace`):
 
 - The order matters, and it is fixed in one function (`load_trace`):
 - **window**: keep one time slice, `[window_start_s, window_start_s + window_duration_s)` (start included, end excluded). The default is day 28, 20 minutes, 603 requests, chosen so the mean rate (0.5 req/s) suits a few laptop replicas and the length distribution is as close to the whole trace as any window gets ("none is close": NOTES.md, Stage 4, "Choosing a replay window").
+- **sub-second**: BurstGPT's timestamps are whole seconds. In the default window, 293 of the 603 requests share their second with 1 to 3 others, so replaying the timestamps as written sends those requests at the identical instant. Real users never arrive in perfect sync; it is an artifact of the trace being rounded to seconds, and it adds queueing at every replica count. With `trace.spread_within_second: true` (the default) each request is moved to a random moment inside its second instead. (In the code this happens after the filters, but filters only drop rows, so the order doesn't change the result.) Found by a code review during the first Stage 4 run, which was aborted and re-run (NOTES.md, Stage 4).
 - **filters**: drop failed requests (0 response tokens: 1.8% of BurstGPT) and optionally keep only some models.
 - **lengths**: clamp prompt and output lengths into `[1, max]`. BurstGPT's p99 prompt is ~3400 tokens; on this CPU a 2048-token prompt already takes ~9.5 s to prefill, so the tail is cut at 2048 (and outputs at 512). Clamping changes the workload, so `describe` counts how many requests were clamped.
 - **compression**: divide times by a factor; `2` replays a 20-minute window in 10 minutes with the same burst *shape* but twice the rate. Useful to raise the load without changing which requests arrive together.
 - **rate scaling**: `rate_scale < 1` thins (drops requests at random), `> 1` adds copies. Each copy is shifted by a random 0 to `duplicate_jitter_s` seconds, because identical copies arriving at the very same instant would create an artificial burst that never happened.
 
-### Lines 23–32: Imports
+### Lines 24–33: Imports
 
 ```python
 from __future__ import annotations
@@ -271,7 +273,7 @@ from pas.util import PasError
 - `REPO_ROOT` resolves `trace.path` relative to the repo, whatever the current directory. The tests replace it (monkeypatch) to point at a temporary folder.
 - `summarize` (`pas/stats.py`) returns n, mean, std and percentiles; `PasError` for user-facing errors.
 
-### Lines 35–46: `TraceRequest`: one request of the replay
+### Lines 36–47: `TraceRequest`: one request of the replay
 
 ```python
 @dataclass(frozen=True)
@@ -296,7 +298,7 @@ class TraceRequest:
 - `copy`: 0 for the original row, 1, 2, ... for copies made by `rate_scale > 1`. Tells originals from duplicates in the analysis.
 - `to_dict`: `asdict` turns the dataclass into a plain dict (for JSON).
 
-### Lines 49–59: `load_trace`: setup
+### Lines 50–60: `load_trace`: setup
 
 ```python
 def load_trace(cfg: Config) -> list[TraceRequest]:
@@ -315,11 +317,11 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
 - `tc = cfg.trace`: short name for the trace settings.
 - Only BurstGPT is implemented; any other name is a user error that says what is available. Other traces (e.g. Azure LLM inference traces) would add a branch, each with its own column names.
 - `path = REPO_ROOT / tc.path`; a missing file gives a message with the command that fetches it (`pas fetch-trace`) instead of a `FileNotFoundError` traceback.
-- `rng = random.Random(cfg.experiment.seed)`: a private random-number generator with a fixed seed. "Random" choices (which requests to drop, how much jitter) then come out the same on every run with the same config, so a replay is **reproducible** and two policies can be compared on exactly the same requests. A private generator (not the global `random` module) means no other code can consume numbers from it and change the sequence.
+- `rng = random.Random(cfg.experiment.seed)`: a private random-number generator with a fixed seed. "Random" choices (where in its second a request is sent, which requests to drop, how much jitter) then come out the same on every run with the same config, so a replay is **reproducible** and two policies can be compared on exactly the same requests. A private generator (not the global `random` module) means no other code can consume numbers from it and change the sequence.
 - `start, end`: the window boundaries in trace seconds.
 - `out`: the requests collected so far.
 
-### Lines 60–70: `load_trace`: read rows, keep the window, apply filters
+### Lines 61–71: `load_trace`: read rows, keep the window, apply filters
 
 ```python
     with open(path, newline="") as f:
@@ -342,11 +344,15 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
 - `skip_failed`: a row with 0 response tokens was a request that failed upstream (at Azure), not one a user wanted. Replaying it would mean forcing a 1-token output (after clamping) for something that never produced output. Dropped by default.
 - `tc.models`: if the list is non-empty, keep only those models (e.g. `[ChatGPT]`); an empty list means all.
 
-### Lines 71–82: `load_trace`: build the request, thin or copy it, sort
+### Lines 72–87: `load_trace`: build the request, thin or copy it, sort
 
 ```python
+            # BurstGPT timestamps are whole seconds, so about half the requests of a window
+            # share their second with others. Sent as recorded, they'd arrive in perfect
+            # sync, which no real users do; spread each one uniformly within its second.
+            sent_at = ts + rng.random() if tc.spread_within_second else ts
             base = TraceRequest(
-                t=(ts - start) / tc.time_compression,
+                t=(sent_at - start) / tc.time_compression,
                 input_tokens=min(max(int(row["Request tokens"]), 1), tc.max_input_tokens),
                 output_tokens=min(max(int(row["Response tokens"]), 1), tc.max_output_tokens),
                 trace_t=ts, model=row["Model"], log_type=row["Log Type"])
@@ -359,16 +365,17 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
     return out
 ```
 
-- `t=(ts - start) / tc.time_compression`: time relative to the window start, then compressed. With compression 2 a request 40 s into the window is sent 20 s into the replay.
+- The comment explains the sub-second spread (module docstring). `sent_at = ts + rng.random() if tc.spread_within_second else ts`: `rng.random()` is uniform in [0, 1), so a request stamped 40 is sent somewhere in [40, 41), the second it was really sent in. Spreading *uniformly* is the simplest assumption when nothing is known about where in the second it arrived. The seeded `rng` keeps it reproducible. With the setting off (the tests do that for exact times), the timestamp is used as is.
+- `t=(sent_at - start) / tc.time_compression`: time relative to the window start, then compressed. With compression 2 a request 40 s into the window is sent 20 s into the replay. `trace_t` below still stores the original whole-second `ts`, so every request can be matched to its CSV row.
 - `min(max(x, 1), max_tokens)`: **clamping**. `max(x, 1)` lifts 0 to 1 (a prompt must have at least one token; an output of 0 tokens can't be forced and has no TTFT), `min(..., max)` caps long requests at what this laptop can serve.
 - The rest of the fields copy the trace metadata.
 - `copies = floor(rate_scale) + (rng.random() < rate_scale % 1)`: the number of times this row is sent. `rate_scale % 1` is the fractional part; `rng.random()` is uniform in [0, 1), so the comparison is `True` (counted as 1) with exactly that probability. Examples from the comment: 2.4 gives 2 copies always plus a third 40% of the time (2.4 on average); 0.3 gives 0 copies 70% of the time, i.e. the row is dropped. This is **thinning**: a random subset of a point process keeps its burst pattern but scales its rate.
-- A random number is drawn for every row, even when `rate_scale` is a whole number. That keeps the sequence of draws, and therefore the result, identical for a given config.
+- A random number is drawn for every row, even when `rate_scale` is a whole number (and one more for the spread, when it is on). That keeps the sequence of draws, and therefore the result, identical for a given config.
 - `for k in range(copies)`: the original (`k = 0`) gets no jitter; each extra copy is shifted by `rng.uniform(0, duplicate_jitter_s)`, so copies arrive close to the original but not at the identical instant.
 - `TraceRequest(**{**asdict(base), "t": ..., "copy": k})`: copy all fields of `base`, override `t` and `copy`. (The frozen dataclass can't be modified, so a new one is built.)
 - `out.sort(key=lambda r: r.t)`: jitter can move a copy past later rows, and the load generator needs the schedule in time order.
 
-### Lines 85–96: `describe`: rate, gaps, and requests per 10 seconds
+### Lines 90–101: `describe`: rate, gaps, and requests per 10 seconds
 
 ```python
 def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
@@ -392,7 +399,7 @@ def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
 - The comment explains how many buckets there are: enough for the *last arrival* (`max(times)`), not for the window length. A copy made by rate scaling is shifted later by up to `duplicate_jitter_s`, so a copy of a request near the end of the window can land just past the window's end. An earlier version sized the list from `duration` and then crashed with `IndexError` (an index past the end of a list) on such a copy. `test_describe_handles_copies_past_the_window_end` checks the fix. The peak rate is unaffected: an extra, nearly empty bucket at the end never holds the maximum unless the trace is almost empty.
 - `mean_gap`: the average gap, or NaN ("not a number") if there is only one request and hence no gaps.
 
-### Lines 97–109: `describe`: the summary dict
+### Lines 102–114: `describe`: the summary dict
 
 ```python
     return {
@@ -420,16 +427,17 @@ def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
 
 - **Real traffic, not synthetic.** Burstiness (CV 3 in the default window, 13 over the whole trace) is the property autoscalers struggle with, and it is lost in a Poisson model.
 - **A window is not a sample.** The mix of request lengths shifts over the 61 days; the first chosen window turned out to be a templated batch job. Every result must name its window (`trace_window.json`), and Phase 3 should use several windows.
-- **Reproducible randomness.** Thinning and jitter use a generator seeded from `experiment.seed`, so the same config always produces the same schedule (tested).
+- **Rounded timestamps are an artifact, not a burst.** Requests sharing a whole-second timestamp are spread within it, so the replay keeps the trace's real bursts without adding perfectly synchronized ones that only the rounding created. It is a setting (`spread_within_second`), so its effect can be measured.
+- **Reproducible randomness.** The sub-second spread, thinning and jitter use a generator seeded from `experiment.seed`, so the same config always produces the same schedule (tested).
 - **Clamping changes the workload, visibly.** It is needed on a CPU, and `describe` counts it so it can be reported.
 - **Compression vs rate scaling.** Compression keeps every request but squeezes time (heavier load, same arrival pattern, shorter experiment). Rate scaling keeps time but changes how many requests arrive. Both are standard ways to adapt a trace to a cluster of a different size.
 - **Lengths only.** BurstGPT has no prompt text, so prompt caching or content effects can't be studied with it; prompts are unique random words (`prompts.py`).
 
 ## `src/pas/replay.py`
 
-**What this file is for.** It implements `pas replay`: send one trace window, open loop, to a fixed number of model-server replicas, and record how every request fared. It deploys the config, scales to N replicas, waits until they are Ready and scraped, prepares a prompt of the exact recorded length for every trace request, replays the schedule, judges every request against the SLO, and writes a results folder with the per-request records and a summary (SLO attainment, latency percentiles, requests per pod, replica-seconds and goodput). This is the **static baseline**: what a fixed deployment of N replicas achieves on this traffic, which the autoscalers of Stage 5 must beat.
+**What this file is for.** It implements `pas replay`: send one trace window, open loop, to a fixed number of model-server replicas, and record how every request fared. It checks that each replica's KV cache can hold the largest requests the trace may send, deploys the config, scales to N replicas, waits until they are Ready, scraped and idle, prepares a prompt of the exact recorded length for every trace request, replays the schedule, judges every request against the SLO, and writes a results folder with the per-request records and a summary (SLO attainment, latency percentiles, requests per pod, replica-seconds and goodput). This is the **static baseline**: what a fixed deployment of N replicas achieves on this traffic, which the autoscalers of Stage 5 must beat.
 
-**Where it fits.** `cli.py` (`cmd_replay`) calls `replay(cfg, target, check=...)` (`check` is the `--session-check` flag); `scripts/stage4/replay_fixed.py` calls it with `check=True` for each replay. It uses `profiling/capacity.py` (`session_check`), `trace.py` (`load_trace`, `describe`), `slo.py` (`SloModel`), `loadgen.py` (`Planned`, `open_loop`, `step_summary`), `prompts.py` (`PromptFactory`), `results.py` (`RunDir`, `require_ac_power`), `deploy/cluster.py` (`apply_model_server`, `wait_settled`, `wait_for_scrape_targets`, `cluster_exists`) and the backend (`get_backend`, `container_spec().health_path`). `StaticParams` is the first settings schema of the `autoscaler:` block in `configs/base.yaml`.
+**Where it fits.** `cli.py` (`cmd_replay`) calls `replay(cfg, target, check=...)` (`check` is the `--session-check` flag); `scripts/stage4/replay_fixed.py` calls it with `check=True` for each replay. It uses `profiling/capacity.py` (`session_check`), `trace.py` (`load_trace`, `describe`), `slo.py` (`SloModel`), `loadgen.py` (`Planned`, `open_loop`, `step_summary`), `prompts.py` (`PromptFactory`), `results.py` (`RunDir`, `require_ac_power`), `stats.py` (`summarize`, `fmt_summary`), `deploy/cluster.py` (`apply_model_server`, `wait_settled`, `wait_for_scrape_targets`, `wait_idle`, `cluster_exists`) and the backend (`get_backend`, `container_spec().health_path`). `StaticParams` is the first settings schema of the `autoscaler:` block in `configs/base.yaml`.
 
 ### Lines 1–16: Docstring: the five steps of a replay, and how cost is counted
 
@@ -472,13 +480,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pas.backends import get_backend
 from pas.config import Config, server_url
-from pas.deploy.cluster import apply_model_server, cluster_exists, wait_for_scrape_targets, wait_settled
+from pas.deploy.cluster import apply_model_server, cluster_exists, wait_for_scrape_targets, wait_idle, wait_settled
 from pas.loadgen import Planned, open_loop, step_summary
 from pas.profiling.capacity import session_check
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.slo import SloModel
-from pas.stats import fmt_summary
+from pas.stats import fmt_summary, summarize
 from pas.trace import describe, load_trace
 from pas.util import PasError
 ```
@@ -486,10 +494,10 @@ from pas.util import PasError
 - `asyncio` runs the async load generator; `Counter` counts requests per pod.
 - `httpx` for the local health check; pydantic `BaseModel`, `ConfigDict`, `Field` for the strict `StaticParams` schema.
 - `get_backend` picks the model-server backend from the config (llama.cpp here); `server_url` gives the URL of the target (`local` container or the `cluster` Service).
-- From `deploy/cluster.py`: `apply_model_server` (kubectl apply the config's manifests and wait for the rollout), `cluster_exists`, `wait_for_scrape_targets` (every ready pod is an "up" Prometheus target), `wait_settled` (scale and wait until exactly N pods exist, all ready, none terminating).
+- From `deploy/cluster.py`: `apply_model_server` (kubectl apply the config's manifests and wait for the rollout), `cluster_exists`, `wait_for_scrape_targets` (every ready pod is an "up" Prometheus target), `wait_settled` (scale and wait until exactly N pods exist, all ready, none terminating), `wait_idle` (wait until Prometheus shows no replica running or queueing a request).
 - From `loadgen.py`: `Planned` (one request at a planned time), `open_loop` (send a plan), `step_summary` (throughput and latency percentiles of a set of records).
 - `session_check` (from `profiling/capacity.py`, page 07) re-measures the capacity profile's reference point (one request shape, one request at a time) and returns how today's speed compares with the profile's (`ratio`).
-- `PromptFactory` makes prompts of exact token lengths; `RunDir` is a results folder; `require_ac_power` refuses to measure on battery; `SloModel`; `fmt_summary` for printing; `describe, load_trace` from `trace.py`; `PasError`.
+- `PromptFactory` makes prompts of exact token lengths; `RunDir` is a results folder; `require_ac_power` refuses to measure on battery; `SloModel`; `fmt_summary` for printing and `summarize` (a percentile summary of any list of numbers) for the TTFT tail that includes failures; `describe, load_trace` from `trace.py`; `PasError`.
 
 ### Lines 39–43: `StaticParams`: the settings of the static policy
 
@@ -518,7 +526,7 @@ def replicas_for(cfg: Config) -> int:
 - Stage 4 only knows `static`. Any other policy name (e.g. `hpa`, `keda`) raises a `PasError` that explains autoscalers come in Stage 5, rather than replaying with a count the user didn't intend.
 - `StaticParams.model_validate(cfg.autoscaler.params)` checks the params dict against the schema and returns a typed object; `.replicas` is the count.
 
-### Lines 53–77: `replay_summary`: one dict with everything a replay produced
+### Lines 53–82: `replay_summary`: one dict with everything a replay produced
 
 ```python
 def replay_summary(records: list[dict], replicas: int) -> dict:
@@ -538,6 +546,11 @@ def replay_summary(records: list[dict], replicas: int) -> dict:
         "ttft_attainment": sum(r["ttft_ok"] for r in records) / n if n else 0.0,
         "tpot_attainment": sum(r["tpot_ok"] for r in records) / n if n else 0.0,
         "requests_per_pod": dict(sorted(served.items())),
+        "timeouts": sum("Timeout" in (r.get("error") or "") for r in records),
+        # TTFT percentiles above cover successful requests only, so they look best exactly when
+        # overload is worst. Here a failed request counts with the time it was given up at: a
+        # lower bound on its TTFT (it would have been at least that slow).
+        "ttft_incl_failures_s": summarize(r["ttft_s"] if r["ok"] else r.get("e2e_s") for r in records),
     }
     if makespan > 0:
         summary["makespan_s"] = makespan
@@ -555,12 +568,14 @@ def replay_summary(records: list[dict], replicas: int) -> dict:
 - `**base` copies all of `step_summary`'s keys, then the replay-specific ones are added.
 - **SLO attainment** = requests that met the SLO / *all* requests sent. The denominator includes failed requests (they have `slo_ok=False`). Dividing by successful requests only would make an overloaded deployment look better the more requests it drops. `ttft_attainment` and `tpot_attainment` split it by target, to show which one fails. A failed request counts as a violation in all three (see `judge` in `slo.py`). `sum` of booleans counts the `True`s; `if n else 0.0` avoids dividing by zero.
 - `requests_per_pod`: sorted for stable output. With a working Service, load spreads roughly evenly (the functional replay saw 51/51 on two pods).
+- `timeouts`: how many requests failed because the client gave up waiting (300 s, `REQUEST_TIMEOUT_S` in `client.py`). httpx names its timeout errors `ReadTimeout`, `ConnectTimeout` and so on, and the record's `error` starts with that class name, so `"Timeout" in error` counts them all. `r.get("error") or ""` turns a missing or `None` error (a successful request) into an empty string, so `in` doesn't fail. Separating timeouts from other errors shows whether failures came from overload or from something broken.
+- `ttft_incl_failures_s`, and why (the comment): `ttft_s` from `step_summary` covers successful requests only. Under overload the slowest requests are exactly the ones that time out, so they vanish from the percentiles, and the TTFT tail looks *better* the worse the overload gets (a survivorship bias). This second summary keeps every request: a successful one with its real TTFT, a failed one with `e2e_s`, the time at which it was given up. For a timeout that had no first token yet, the real TTFT would have been at least that long, so the value is a **lower bound** and the true tail is at least this bad. (A request that failed *after* its first token is also counted at its give-up time, which overstates its TTFT; such failures are rare next to timeouts.)
 - Only if the makespan is positive (some request was sent and ended) are the cost fields added:
 - `makespan_s` is stored so the cost can be checked by hand.
 - `replica_seconds = replicas x makespan`: the cost of the static deployment, N replicas held for the whole replay. As the comment says, the time spent deploying and settling before the clock starts is not counted: with a fixed count it is the same overhead for every N, so leaving it out doesn't change comparisons. (For autoscalers in Stage 5, startup time *during* the replay will count, since that is part of the waste being studied.)
 - `goodput_req_per_s`: requests per second **that met the SLO**, over the same makespan. Throughput counts every completed request, even ones that were far too slow to be useful; goodput counts only useful work. It is the standard metric of LLM-serving papers (e.g. DistServe) and the one autoscalers should maximize per unit of cost.
 
-### Lines 80–95: `replay`: check everything that can fail cheaply, first
+### Lines 85–107: `replay`: check everything that can fail cheaply, first
 
 ```python
 def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
@@ -579,16 +594,24 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     if not trace:
         raise PasError("the configured trace window holds no requests; check trace.window_start_s")
     slo = SloModel.from_profile(cfg)
+    # Each replica must fit max_concurrency requests of the largest allowed size at once;
+    # otherwise long requests fail or stall because of the KV-cache size, not the load.
+    need = backend.max_concurrency * (cfg.trace.max_input_tokens + cfg.trace.max_output_tokens)
+    if backend.kv_capacity_tokens < need:
+        raise PasError(f"KV cache too small: {backend.kv_capacity_tokens} token positions per replica, but "
+                       f"{backend.max_concurrency} requests x ({cfg.trace.max_input_tokens} + "
+                       f"{cfg.trace.max_output_tokens}) tokens may run at once ({need})")
 ```
 
-- `check`: whether to run a **session check** first: re-measure the capacity profile's reference request shape now, one request at a time, and compare its speed with the profile's (the `ratio`). It is off by default so a quick `pas replay` doesn't pay the ~1.5 minutes; `pas replay --session-check` and the Stage 4 script turn it on. Why it matters: this laptop varies ~30% between sessions, so two replays can only be compared if the machine performed alike during both.
+- `check`: whether to run a **session check** first: re-measure the capacity profile's reference request shape now, one request at a time, and compare its speed with the profile's (the `ratio`). It is off by default so a quick `pas replay` doesn't pay its cost of about 2 minutes (30 one-at-a-time requests of the 128/128 reference shape at ~3.5 s each, plus preparing their prompts); `pas replay --session-check` and the Stage 4 script turn it on. Why it matters: this laptop varies ~30% between sessions, so two replays can only be compared if the machine performed alike during both.
 - The docstring's last sentence answers an obvious worry: the profile was measured on one replica, but a replay may have four. The check sends one request at a time through the Service to replicas that are otherwise idle, so whichever replica answers, it sees the same conditions the single profiled replica did.
 - `power = require_ac_power(cfg)`: on battery the CPU is throttled, so measuring is refused (unless the config allows it, for functional tests); the power source is recorded.
 - `backend`, `url`: the server type and the address to send to.
 - `trace = load_trace(cfg)`; an empty window is a user error with a hint (most likely a `window_start_s` in a quiet period or beyond the end).
 - `slo = SloModel.from_profile(cfg)`: fails right here, before anything is deployed, if scaled mode has no capacity profile to fit.
+- The **KV-cache check** (the comment and the lines after it). The *KV cache* is the server's memory for the attention keys and values of every token of every running request: one "token position" per prompt or output token. With llama.cpp, `ctx_size` is the total number of positions one replica has, shared by all its slots (`backend.kv_capacity_tokens`), and `parallel` is how many requests run at once (`backend.max_concurrency`). The largest request the trace can send is `max_input_tokens + max_output_tokens` = 2048 + 512 = 2560 positions, so in the worst case 4 of them need 4 x 2560 = 10240. With the old `ctx_size` of 8192 such requests would have failed or stalled for lack of KV space, and the replay would have blamed the load. So `ctx_size` was raised to 10240 (`configs/base.yaml`), and any config where the worst case doesn't fit is refused here, before anything is deployed. The numbers come from the backend's properties, not from llama.cpp names, so another backend only has to say what its capacity and batch limit are (`tests/test_stage4.py` checks the refusal).
 
-### Lines 96–109: `replay`: bring the deployment to the right state
+### Lines 108–123: `replay`: bring the deployment to the right state
 
 ```python
     if target == "cluster":
@@ -599,6 +622,8 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
         wait_settled(cfg, replicas)
         if not wait_for_scrape_targets(cfg):
             raise PasError("Prometheus is not scraping every replica; the replay would go unrecorded")
+        if not wait_idle(cfg):
+            raise PasError("replicas are still busy with earlier requests after 15 minutes")
     else:
         replicas = 1
         try:
@@ -608,10 +633,11 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 ```
 
 - On the cluster: there must be one; get the static replica count (validating `params`); `apply_model_server(cfg)` makes the Deployment match exactly this config (image, resources, arguments), so the measured replicas are the ones described by the saved config; `wait_settled(cfg, replicas)` scales and waits until exactly N pods exist and are Ready, with none still terminating; then `wait_for_scrape_targets` waits until Prometheus scrapes every pod. If that times out, the replay is refused: its server-side metrics would be missing.
-- These three steps are the **apply / settle / scrape** sequence every measurement starts with: never measure a deployment that is still changing.
+- `wait_idle(cfg)`: wait (up to 15 minutes, its default) until Prometheus shows no request running or queued on any replica. Why: a previous replay may have left work behind, e.g. requests whose client already timed out, if the server keeps processing them. Pods that survive between replays (same Deployment, only the count changes) would still be busy with that work, and the next replay would start on slower replicas. If they are still busy after 15 minutes, something is wrong, and the replay is refused rather than measured.
+- These four steps are the **apply / settle / scrape / idle** sequence every measurement starts with: never measure a deployment that is still changing or still busy.
 - Locally (`target == "local"`, the single `pas serve` container): one replica by definition. A quick `GET` on the backend's health path (5 s timeout) confirms a server is up; `raise_for_status()` turns an HTTP error status into an exception. Any `httpx.HTTPError` becomes a `PasError` that says to run `pas serve`. `from e` keeps the original error attached for debugging.
 
-### Lines 111–120: `replay`: open the results folder and save the context first
+### Lines 125–134: `replay`: open the results folder and save the context first
 
 ```python
     session = session_check(cfg, url) if check else None
@@ -631,10 +657,10 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 - `trace_window.json`: `describe` of the schedule (rate, peak, CV, lengths, clamped counts), so every result says which traffic it saw.
 - `slo.json`: the SLO in effect, including the fitted idle-TTFT line.
 - `session_check.json`: the session check, if one was run.
-- These are written *before* the replay, so even a replay that crashes leaves a folder that says what was attempted.
+- These are written *before* the replay, so even a replay that crashes leaves a folder that says what was attempted (and, since each request's record is written as it ends, everything measured up to the crash).
 - The print gives the request count, duration, mean and peak rate, replica count, target, power source and the results path. `:g` prints a number without trailing zeros (1200, not 1200.0).
 
-### Lines 122–127: `replay`: prepare every prompt before the clock starts
+### Lines 136–141: `replay`: prepare every prompt before the clock starts
 
 ```python
     print("preparing prompts of exact token lengths ...")
@@ -650,25 +676,26 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 - `tags`: extra fields copied into the request's record: where it came from in the trace (`trace_t`, model, log type, copy number) and its intended lengths. `input_tokens` is needed later to compute the request's own TTFT limit.
 - For 603 requests this takes a while (a few tokenizer calls per prompt), which is exactly why it happens here and not during the timed replay.
 
-### Lines 129–134: `replay`: send the trace, judge every request
+### Lines 143–149: `replay`: send the trace, judge and save every request as it ends
 
 ```python
     print("replaying ...")
-    records = asyncio.run(open_loop(url, backend, plan, replicas=replicas))
-    records.sort(key=lambda r: r["sched_offset_s"])
-    for r in records:
+    def judge_and_save(r: dict) -> None:
+        # Called as each request ends: a crash mid-replay keeps everything measured so far.
         r.update(slo.judge(r["input_tokens"], r["ttft_s"], r["tpot_s"], completed=r["ok"]))
         out.append_jsonl("requests.jsonl", r)
+
+    records = asyncio.run(open_loop(url, backend, plan, on_record=judge_and_save, replicas=replicas))
 ```
 
-- `completed=r["ok"]`: tells the judge whether the request finished; a request that broke after its first token is still a violation.
-- `asyncio.run(open_loop(...))` sends each planned request at its offset from now, each on a new connection, and returns one record per request when all have finished or failed. `replicas=replicas` is an extra tag stored in every record.
-- Requests complete out of order, so the records are sorted back into schedule order (`sched_offset_s`).
-- `r.update(slo.judge(...))` adds `ttft_ok`, `tpot_ok`, `slo_ok` to each record, using its intended prompt length. A failed request has `ttft_s=None` and is judged a violation.
-- `append_jsonl("requests.jsonl", r)`: one JSON line per request with everything (timing, verdicts, pod, trace metadata). Any metric can be recomputed later from this file without re-running the replay.
+- `def judge_and_save(r)`: a small function defined inside `replay`, so it can use `slo` and `out` from there. It is handed to `open_loop` as `on_record`, which calls it with each record the moment that request ends (page 06).
+- Why (the comment): a replay lasts about 20 minutes. Records used to be judged and written only after the whole replay returned, so a crash at minute 19 lost all 19 minutes. Now each request is on disk as soon as it is done.
+- `r.update(slo.judge(...))` adds `ttft_ok`, `tpot_ok`, `slo_ok` to the record, using its intended prompt length. `completed=r["ok"]` tells the judge whether the request finished; a failed request (`ttft_s=None`, or one that broke after its first token) is judged a violation. Because `r` is the same dict object `open_loop` keeps in its list, the verdicts are also in `records` afterwards, which `replay_summary` needs.
+- `append_jsonl("requests.jsonl", r)`: one JSON line per request with everything (timing, verdicts, pod, trace metadata). Any metric can be recomputed later from this file without re-running the replay. The lines are in **completion order**, not schedule order (they used to be sorted before writing); analysis sorts by `sched_offset_s` or `sent_at` when order matters.
+- `asyncio.run(open_loop(...))` sends each planned request at its offset from now, each on a new connection, and returns all records once every request has finished or failed. `replicas=replicas` is an extra tag stored in every record. An unexpected error inside one request becomes a failed record (page 06) instead of ending the replay.
 - Client timeouts: `client.py` gives up on a request after `REQUEST_TIMEOUT_S` = 300 s. Such a request is recorded as an error, and so counts as an SLO violation. But the server may keep processing the abandoned request after the client left (whether llama.cpp stops is an open question in NOTES.md). If it doesn't, that is wasted work that still slows down other requests: a candidate waste category for Phase 4.
 
-### Lines 136–152: `replay`: write and print the summary
+### Lines 151–170: `replay`: write and print the summary
 
 ```python
     summary = replay_summary(records, replicas)
@@ -680,7 +707,10 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     if session:
         print(f"  machine         {session['ratio']:.0%} of the profile's reference throughput")
     if summary.get("ok"):
-        print(f"  TTFT            {fmt_summary(summary['ttft_s'], 1000, 'ms')}   p99 {summary['ttft_s']['p99'] * 1000:.0f}ms")
+        print(f"  TTFT            {fmt_summary(summary['ttft_s'], 1000, 'ms')}   p99 {summary['ttft_s']['p99'] * 1000:.0f}ms"
+              "  (successful requests)")
+        print(f"  TTFT, all       {fmt_summary(summary['ttft_incl_failures_s'], 1000, 'ms')}  "
+              f"(failures counted at give-up time; {summary['timeouts']} timeouts)")
         print(f"  TPOT            {fmt_summary(summary['tpot_s'], 1000, 'ms')}")
         print(f"  cost            {summary['replica_seconds']:.0f} replica-seconds; "
               f"goodput {summary['goodput_req_per_s']:.2f} req/s")
@@ -691,7 +721,7 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 ```
 
 - `summary.json` holds `replay_summary`.
-- The printout: successful/total requests (and errors if any); SLO attainment overall and per target, as percentages (`:.1%` multiplies by 100 and adds `%`); if a session check ran, the machine's speed relative to the profile (e.g. `92%` means 8% slower than when the profile was measured; `:.0%` prints a percentage without decimals); TTFT and TPOT percentiles in ms (`fmt_summary(s, 1000, "ms")` scales seconds to milliseconds) plus TTFT p99, the tail users notice; cost in replica-seconds and goodput; requests per pod.
+- The printout: successful/total requests (and errors if any); SLO attainment overall and per target, as percentages (`:.1%` multiplies by 100 and adds `%`); if a session check ran, the machine's speed relative to the profile (e.g. `92%` means 8% slower than when the profile was measured; `:.0%` prints a percentage without decimals); TTFT and TPOT percentiles in ms (`fmt_summary(s, 1000, "ms")` scales seconds to milliseconds) plus TTFT p99, the tail users notice; the first TTFT line is labelled "(successful requests)" and is followed by a second, `TTFT, all`, which counts failed requests at their give-up time and gives the number of timeouts, so a tail that only looks good because the worst requests timed out is visible right in the printout (two adjacent string literals, as in the first `print`, are joined by Python into one); cost in replica-seconds and goodput; requests per pod.
 - The latency and cost lines only print if at least one request succeeded (otherwise those keys don't exist).
 - `generator_lagging`: if the load generator itself sent requests late (p95 lag above `MAX_LAG_S`, 0.1 s), the trace was not replayed as recorded and the result describes a different load. This is flagged loudly so a slow client isn't mistaken for a slow server.
 - Returns the results folder.
@@ -701,7 +731,9 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 - **Static first.** A fixed replica count is the simplest policy and the baseline for every comparison: "N replicas always on" is what you do without autoscaling. Plotting SLO attainment against replica-seconds for N = 1..4 gives the static trade-off curve that Stage 5 policies must improve on.
 - **Settings schema per policy.** `StaticParams` (strict) is the template for every autoscaler's params; a typo can't silently change an experiment.
 - **Nothing unmeasured.** Apply, settle and scrape before the first request; prompts prepared before the clock; generator lag checked; config, window, SLO and session saved with the result.
-- **Failures count.** SLO attainment and goodput use all requests sent, so dropping requests can't make a policy look better. Timed-out requests (300 s) count as violations; whether the server keeps working on them is an open question.
+- **Failures count.** SLO attainment and goodput use all requests sent, so dropping requests can't make a policy look better. Timed-out requests (300 s) count as violations, are counted separately (`timeouts`), and appear in the TTFT tail at their give-up time (`ttft_incl_failures_s`). Whether the server keeps working on them is an open question; `wait_idle` makes sure such leftover work is finished before the next replay starts.
+- **A crash keeps its data.** Each record is judged and written as its request ends, and one request's unexpected error is recorded instead of ending the replay.
+- **The worst case must fit.** The replay refuses a config whose KV cache can't hold `max_concurrency` requests of the largest allowed size, so failures measure load, not a too-small cache.
 - **Per-request placement.** `served_by` in every record shows how the Service spread load. This matters for scale-down: victim selection and drain/migrate decisions need to know which requests are on which replica.
 - **Cost covers the whole replay.** Replica-seconds use the makespan, from the first send to the last request's end, including requests that timed out. Deploy and settle time before the clock starts is not included; with static replicas it is the same overhead for every N, so comparisons hold.
 
@@ -709,7 +741,7 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 
 **What this file is for.** It runs the Stage 4 measurement in one go: the default trace window replayed against 1, 2, 3 and 4 fixed replicas, each count twice, in the order 1, 2, 3, 4, 4, 3, 2, 1, with a session check before every replay; finally it puts the cluster back into the state the base config describes. Like `scripts/stage3/measure_all.py` it is a plain script (no functions to import, no `main`), meant to be started once (overnight) and left alone for about 3 hours.
 
-**Where it fits.** It calls `replay.replay(cfg, "cluster", check=True)` eight times; `replay` itself deploys and settles each replica count and runs `profiling.capacity.session_check` before replaying. At the end it calls `deploy.cluster.apply_model_server` to restore the base config. Each replay writes its own results folder under `results/` (named `..._replay_stage4`) with its own session check inside. The findings go into NOTES.md, Stage 4.
+**Where it fits.** It calls `replay.replay(cfg, "cluster", check=True)` eight times; `replay` itself deploys and settles each replica count and runs `profiling.capacity.session_check` before replaying. At the end it calls `deploy.cluster.restore_base_config` to restore the base config, replica count included. Each replay writes its own results folder under `results/` (named `..._replay_stage4`) with its own session check inside. The findings go into NOTES.md, Stage 4.
 
 ### Lines 1–14: Docstring: the order, the checks, and the conditions
 
@@ -742,12 +774,12 @@ Usage (cluster up):  uv run python scripts/stage4/replay_fixed.py
 import sys
 
 from pas.config import load_config
-from pas.deploy.cluster import apply_model_server
+from pas.deploy.cluster import restore_base_config
 from pas.replay import replay
 ```
 
 - `sys` to change how output is buffered.
-- `load_config` builds each replay's config; `apply_model_server` restores the base config at the end; `replay` does everything else (deploy, settle, session check, replay, results). The script no longer needs `server_url`, `wait_settled` or `session_check` itself, because `replay(..., check=True)` does those steps.
+- `load_config` builds each replay's config; `restore_base_config` (`cluster.py`, page 03) restores the base config at the end; `replay` does everything else (deploy, settle, session check, replay, results). The script no longer needs `server_url`, `wait_settled` or `session_check` itself, because `replay(..., check=True)` does those steps.
 
 ### Lines 22–26: Line-buffered output, and the replay order
 
@@ -760,7 +792,7 @@ ORDER = COUNTS + COUNTS[::-1]       # ABBA: 1, 2, 3, 4, 4, 3, 2, 1
 ```
 
 - When Python's output goes to a file or pipe (e.g. `... > log.txt`), it is buffered in large blocks, so a log of a 3-hour run would show nothing for minutes and could lose its tail on a crash. `reconfigure(line_buffering=True)` writes every line as soon as it is complete.
-- `COUNTS = [1, 2, 3, 4]`: each replica gets 4 CPUs (`hardware.cpus_per_replica`), and 4 x 4 = 16 CPUs is all the laptop has for the cluster. With 0.5 req/s mean and ~1.6 req/s peaks, one replica (~0.3-0.5 req/s usable, depending on lengths) should be overloaded and four should mostly cope, so the range spans the interesting part of the trade-off.
+- `COUNTS = [1, 2, 3, 4]`: each replica gets 4 CPUs (`hardware.cpus_per_replica`), and 4 x 4 = 16 of the laptop's 20 logical CPUs is the most the cluster can host; the other 4 are left for Kubernetes, monitoring and the replayer itself (`cluster.max_replicas: 4` in `configs/base.yaml`). With 0.5 req/s mean and ~1.6 req/s peaks, one replica (usable rate 0.47 req/s for short 128/128 requests, 0.26 or less for longer ones, NOTES.md Stage 4) should be overloaded and four should mostly cope, so the range spans the interesting part of the trade-off.
 - `ORDER = COUNTS + COUNTS[::-1]`: `[::-1]` is a slice with step -1, i.e. the list reversed (`[4, 3, 2, 1]`); `+` joins two lists. The result is the ABBA order from the docstring.
 
 ### Lines 28–35: The measurement, and always restoring the base configuration
@@ -772,7 +804,7 @@ try:
         cfg = load_config(sets=["experiment.name=stage4", f"autoscaler.params.replicas={n}"])
         replay(cfg, "cluster", check=True)
 finally:
-    apply_model_server(load_config())   # leave the cluster as the base config describes it
+    restore_base_config()   # leave the cluster as the base config describes it, replica count included
     print("cluster restored to the base config")
 ```
 
@@ -781,20 +813,20 @@ finally:
 - `load_config(sets=[...])` loads `configs/base.yaml` plus overrides, like `--set` on the command line. `experiment.name=stage4` names the results folders; `autoscaler.params.replicas=N` sets the static replica count. Building each config from the base (rather than mutating one object) means every replay's saved config is complete and differs from the others only in the replica count.
 - `replay(cfg, "cluster", check=True)`: deploys the config, scales to `n` replicas and waits until they are settled and scraped, runs the session check against those idle replicas, then replays the whole window and writes the results folder, with `session_check.json` inside. Because every replay carries its own check, nothing has to be copied from the log by hand.
 - `finally:` runs whether the `try` block succeeded, raised, or was interrupted.
-- `apply_model_server(load_config())`: re-apply the base config's manifests, so the cluster ends in the state `configs/base.yaml` describes (its initial replica count), not stuck at 4 replicas holding all the CPUs. Later commands then start from a known state.
+- `restore_base_config()`: re-apply the base config's manifests *and* scale back to its `initial_replicas`, so the cluster ends in the state `configs/base.yaml` describes, not stuck at 4 replicas holding 16 CPUs. Later commands then start from a known state. The explicit scale matters: this used to be `apply_model_server(load_config())` alone, but `kubectl apply` leaves a replica count set with `kubectl scale` untouched when the manifest's own count hasn't changed, so the restore didn't actually restore the count. The same helper is used by `scripts/stage3/measure_all.py`.
 
 ### Design notes
 
 - **Same session, a check per replay.** The laptop's day-to-day variation (~30%) is bigger than many effects worth measuring, so all replica counts are compared within one session, and each result records the machine's speed right before it.
 - **One window, four counts.** Every replay sees the identical schedule (same seed), so differences come from the replica count alone.
 - **ABBA order.** Each count runs once early and once late, so a slow steady drift affects all counts alike, and the two runs per count show the spread. A drift that is not steady (e.g. a sudden slowdown in the middle) is not cancelled; the per-replay session checks are there to reveal it. Stage 5 will interleave policies the same way.
-- **Clean exit.** `finally` restores the base config even after a failure, so a crash can't leave the cluster in an unexpected state for the next experiment.
+- **Clean exit.** `finally` restores the base config, replica count included, even after a failure, so a crash can't leave the cluster in an unexpected state for the next experiment.
 
 ## `tests/test_stage4.py`
 
-**What this file is for.** Unit tests for everything Stage 4 added that can be checked without Docker or a cluster: the line fit and the SLO model, the re-judging of stored capacity results, trace loading (window, filters, clamping, compression, rate scaling, seeding), `describe`, the replay summary, the static policy's params, and the chain that lets each response reveal which pod served it. Each test pins down one rule, so breaking the rule fails one clearly named test.
+**What this file is for.** Unit tests for everything Stage 4 added that can be checked without Docker or a cluster: the line fit and the SLO model, the re-judging of stored capacity results, trace loading (window, filters, clamping, compression, rate scaling, seeding, the sub-second spread), `describe`, the replay summary (including timeouts in the TTFT tail), the static policy's params, the chain that lets each response reveal which pod served it, `open_loop` saving each record as it ends and surviving errors, and the KV-cache check. Each test pins down one rule, so breaking the rule fails one clearly named test.
 
-**Where it fits.** Run with `uv run pytest -q` (part of the "after changing code" checklist in CLAUDE.md). It imports `pas.slo`, `pas.trace`, `pas.replay`, `pas.profiling.capacity`, `pas.backends`, `pas.deploy.manifests` and `pas.cli`. Trace tests write a tiny synthetic CSV in BurstGPT format into pytest's temporary folder, so the 52 MB real trace is not needed.
+**Where it fits.** Run with `uv run pytest -q` (part of the "after changing code" checklist in CLAUDE.md). It imports `pas.config`, `pas.slo`, `pas.trace`, `pas.replay`, `pas.loadgen`, `pas.client`, `pas.profiling.capacity`, `pas.backends`, `pas.deploy.manifests`, `pas.cli` and `pas.util` (for `PasError`). Trace tests write a tiny synthetic CSV in BurstGPT format into pytest's temporary folder, so the 52 MB real trace is not needed.
 
 ### Lines 1–9: Docstring and imports
 
@@ -917,7 +949,7 @@ def test_usable_rate_never_exceeds_the_closed_loop_maximum():
 - The usable rate must be capped at 0.25. Above the closed-loop maximum the queue grows without bound; a ~30-request step under a generous limit just ends before it shows (seen for 512-token prompts, NOTES.md Stage 4).
 - Catches: removing the `min(max_ok, max_req_per_s)` cap, which would overstate capacity per replica and make autoscalers that use the profile provision too few replicas.
 
-### Lines 72–82: Trace tests: `_trace_cfg` writes a synthetic BurstGPT file
+### Lines 72–83: Trace tests: `_trace_cfg` writes a synthetic BurstGPT file
 
 ```python
 # ---------------------------------------------------------------- trace loading
@@ -930,14 +962,16 @@ def _trace_cfg(tmp_path, monkeypatch, rows, **sets):
     path.write_text("Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n"
                     + "".join(f"{t},{m},{i},{o},{i + o},API log\n" for t, m, i, o in rows))
     monkeypatch.setattr(trace, "REPO_ROOT", tmp_path)
+    sets.setdefault("spread_within_second", "false")   # exact times, unless a test asks for the spread
     return load_config(sets=["trace.path=t.csv", *[f"trace.{k}={v}" for k, v in sets.items()]])
 ```
 
 - A helper, not a test (no `test_` prefix). It writes a CSV with BurstGPT's exact header, one line per `(timestamp, model, prompt tokens, output tokens)` tuple, with `Total tokens` and `Log Type` filled in.
 - `tmp_path` is a pytest fixture: a fresh temporary folder per test. `monkeypatch` is a fixture that changes something for one test and undoes it afterwards; here it points `trace.REPO_ROOT` at the temporary folder, so `trace.path=t.csv` resolves to the synthetic file.
+- `sets.setdefault("spread_within_second", "false")`: `setdefault` adds the key only if the caller didn't pass it. With the spread off, a request stamped 40 is sent at exactly 40 (minus the window start), so the other trace tests can assert exact times; the test of the spread itself passes `spread_within_second="true"`.
 - `**sets` turns keyword arguments into `--set trace.<key>=<value>` overrides, e.g. `window_start_s=10` becomes `trace.window_start_s=10`.
 
-### Lines 85–86: `ROWS`: six requests that exercise every rule
+### Lines 86–87: `ROWS`: six requests that exercise every rule
 
 ```python
 ROWS = [(5, "ChatGPT", 100, 10), (10, "GPT-4", 200, 0), (20, "ChatGPT", 5000, 2000), (30, "ChatGPT", 0, 5),
@@ -946,7 +980,7 @@ ROWS = [(5, "ChatGPT", 100, 10), (10, "GPT-4", 200, 0), (20, "ChatGPT", 5000, 20
 
 - t=5: before most windows. t=10: 0 response tokens (failed upstream). t=20: 5000/2000 tokens, longer than the clamps. t=30: 0 prompt tokens. t=40: a GPT-4 request. t=60: after a 40-second window starting at 10.
 
-### Lines 89–99: `test_window_filters_and_clamps`
+### Lines 90–100: `test_window_filters_and_clamps`
 
 ```python
 def test_window_filters_and_clamps(tmp_path, monkeypatch):
@@ -968,7 +1002,7 @@ def test_window_filters_and_clamps(tmp_path, monkeypatch):
 - The 5000/2000 request is clamped to 2048/512, and the 0-token prompt is raised to 1.
 - Catches: an off-by-one at the window edges, absolute instead of relative times, a missing clamp (the laptop would try a 5000-token prompt), and a 0-token prompt that the server would reject.
 
-### Lines 102–108: `test_model_filter_and_compression`
+### Lines 103–109: `test_model_filter_and_compression`
 
 ```python
 def test_model_filter_and_compression(tmp_path, monkeypatch):
@@ -985,7 +1019,7 @@ def test_model_filter_and_compression(tmp_path, monkeypatch):
 - `models="[GPT-4]"`: `--set` values are parsed as YAML, so this becomes a one-element list.
 - Catches: a model filter that does nothing, compression applied the wrong way (multiplying), and `skip_failed=false` being ignored.
 
-### Lines 111–124: `test_rate_scale_thins_and_copies_reproducibly`
+### Lines 112–125: `test_rate_scale_thins_and_copies_reproducibly`
 
 ```python
 def test_rate_scale_thins_and_copies_reproducibly(tmp_path, monkeypatch):
@@ -1012,7 +1046,7 @@ def test_rate_scale_thins_and_copies_reproducibly(tmp_path, monkeypatch):
 - The result is sorted by `t`.
 - Catches: an unseeded generator (two loads would differ), wrong rounding of fractional rates, copies at the identical instant or shifted by more than the jitter, and an unsorted schedule (which would make the load generator send late requests early).
 
-### Lines 127–133: `test_missing_trace_file_is_a_user_error`
+### Lines 128–134: `test_missing_trace_file_is_a_user_error`
 
 ```python
 def test_missing_trace_file_is_a_user_error(tmp_path, monkeypatch):
@@ -1026,7 +1060,7 @@ def test_missing_trace_file_is_a_user_error(tmp_path, monkeypatch):
 
 - With `REPO_ROOT` pointing at an empty temporary folder, a missing `nope.csv` must raise `PasError` (whose message says to run `pas fetch-trace`), not a raw `FileNotFoundError`.
 
-### Lines 136–144: `test_describe_window`
+### Lines 137–145: `test_describe_window`
 
 ```python
 def test_describe_window(tmp_path, monkeypatch):
@@ -1043,7 +1077,7 @@ def test_describe_window(tmp_path, monkeypatch):
 - 50 requests exactly 2 s apart over a 100 s window: mean rate 0.5 req/s; every gap equal, so the inter-arrival CV is 0; every 10-second bucket has 5 requests, so the peak rate is also 0.5 req/s.
 - Catches: a wrong rate denominator, a CV formula that isn't 0 for regular arrivals, and a peak computed over the wrong bucket size.
 
-### Lines 147–152: Replay tests: `_rec`, a fake request record
+### Lines 148–153: Replay tests: `_rec`, a fake request record
 
 ```python
 # ---------------------------------------------------------------- replay
@@ -1057,7 +1091,7 @@ def _rec(ok=True, slo_ok=True, pod="p1", sent=0.0, e2e=1.0):
 - Builds a record with the fields `step_summary` and `replay_summary` read: `ok`, the three SLO verdicts, the pod (`None` when failed), send times, end-to-end latency (1 s by default), token counts, TTFT/TPOT (`None` when failed, like a real failed request) and `lag_s`.
 - Keeps the next test short and makes clear which inputs matter.
 
-### Lines 155–162: `test_replay_summary`
+### Lines 156–163: `test_replay_summary`
 
 ```python
 def test_replay_summary():
@@ -1076,7 +1110,7 @@ def test_replay_summary():
 - Goodput = 2 requests that met the SLO / 4 s = 0.5 req/s.
 - Catches: attainment computed over successful requests only (would give 2/3), failed requests attributed to a pod, and cost or goodput computed from the wrong duration.
 
-### Lines 165–170: `test_replay_cost_includes_a_trailing_timeout`
+### Lines 166–171: `test_replay_cost_includes_a_trailing_timeout`
 
 ```python
 def test_replay_cost_includes_a_trailing_timeout():
@@ -1091,7 +1125,7 @@ def test_replay_cost_includes_a_trailing_timeout():
 - The replica was held until 301 s, so `makespan_s` and (with one replica) `replica_seconds` must both be 301. Counting only up to the last *successful* request would give 1 s, a cost 300 times too small.
 - Catches: going back to `wall_s` (last success) for the cost, the bug that made overloaded replays look cheap.
 
-### Lines 173–181: `test_static_policy_params`
+### Lines 174–182: `test_static_policy_params`
 
 ```python
 def test_static_policy_params():
@@ -1109,7 +1143,7 @@ def test_static_policy_params():
 - `autoscaler.policy=keda` must raise `PasError`: Stage 4 refuses to replay with an autoscaler it doesn't have.
 - A typo, `replica=3`, must raise. The overrides are merged into the base params, so the dict becomes `{replicas: 2, replica: 3}`; the strict schema rejects the unknown key with a `pydantic.ValidationError`, and the test expects exactly that type. (`pytest.raises(Exception)` would also pass for any unrelated crash, e.g. a `NameError` from a typo in the code, so the test would prove nothing; the linter flags that pattern as rule B017.) Without `extra="forbid"` this would silently replay with 2 replicas.
 
-### Lines 184–193: `test_llamacpp_reports_the_serving_pod`
+### Lines 185–194: `test_llamacpp_reports_the_serving_pod`
 
 ```python
 # ---------------------------------------------------------------- pod identity
@@ -1128,7 +1162,7 @@ def test_llamacpp_reports_the_serving_pod():
 - The container arguments must give the alias list `<model name>,$(POD_NAME)`, with the pod name **last**. `args.index("-a") + 1` finds the value after the `-a` flag.
 - Catches: someone reordering the aliases (every response would then report the model name, and per-pod placement would be lost), or `served_by` reading the wrong field.
 
-### Lines 196–201: `test_pod_name_reaches_the_container`
+### Lines 197–202: `test_pod_name_reaches_the_container`
 
 ```python
 def test_pod_name_reaches_the_container():
@@ -1143,7 +1177,7 @@ def test_pod_name_reaches_the_container():
 - `next(...)` picks the Deployment among the generated manifests; the env list of its first container must contain exactly that entry.
 - Catches: the env entry missing or misspelled. Kubernetes would then leave the literal text `$(POD_NAME)` in the argument, and every pod would report the same alias.
 
-### Lines 204–212: `test_local_serve_substitutes_the_pod_name`
+### Lines 205–213: `test_local_serve_substitutes_the_pod_name`
 
 ```python
 def test_local_serve_substitutes_the_pod_name(monkeypatch):
@@ -1162,7 +1196,7 @@ def test_local_serve_substitutes_the_pod_name(monkeypatch):
 - Finds the `docker run` command and checks it contains `<model name>,pas-local` and no unexpanded `$(` anywhere.
 - Catches: passing the literal `$(POD_NAME)` to llama-server locally, where nothing would ever replace it.
 
-### Lines 215–221: `test_describe_handles_copies_past_the_window_end`
+### Lines 216–222: `test_describe_handles_copies_past_the_window_end`
 
 ```python
 def test_describe_handles_copies_past_the_window_end(tmp_path, monkeypatch):
@@ -1174,11 +1208,11 @@ def test_describe_handles_copies_past_the_window_end(tmp_path, monkeypatch):
     assert d["requests"] == 3
 ```
 
-- One request at 99 s in a 100 s window, tripled (`rate_scale=3`) with a large jitter of up to 30 s, so the two copies land somewhere between 99 and 129 s, likely past the window's end.
+- One request at 99 s in a 100 s window, tripled (`rate_scale=3`) with a large jitter of up to 30 s, so the two copies land somewhere between 99 and 129 s. With the fixed seed (`experiment.seed` 0) they land at about 121.7 s and 111.6 s, both past the window's end.
 - `describe` must not crash and must count all three requests. Before the fix it sized its 10-second buckets from the window length (11 buckets, up to 110 s) and raised `IndexError` for a copy at, say, 115 s.
-- Catches: sizing the buckets from the window again. The large jitter makes the edge case very likely, so the test fails reliably on the old code.
+- Catches: sizing the buckets from the window again. Because the seed is fixed, the copies' times are the same on every run, so the test fails deterministically on the old code (both copies fall past the 11th bucket).
 
-### Lines 224–228: `test_idle_ttft_is_scaled_mode_only`
+### Lines 225–229: `test_idle_ttft_is_scaled_mode_only`
 
 ```python
 def test_idle_ttft_is_scaled_mode_only():
@@ -1191,9 +1225,121 @@ def test_idle_ttft_is_scaled_mode_only():
 - In fixed mode there is no idle-TTFT line, so asking for one must raise the project's clear `PasError`.
 - Catches: removing the mode check, which would bring back a confusing `AttributeError` about `idle_a`.
 
+### Lines 232–240: `test_requests_sharing_a_second_are_spread_within_it`
+
+```python
+def test_requests_sharing_a_second_are_spread_within_it(tmp_path, monkeypatch):
+    from pas.trace import load_trace
+
+    rows = [(10, "ChatGPT", 100, 10)] * 4 + [(11, "ChatGPT", 100, 10)]   # 4 requests stamped the same second
+    reqs = load_trace(_trace_cfg(tmp_path, monkeypatch, rows, window_start_s=10, window_duration_s=5,
+                                 spread_within_second="true"))
+    first_second = [r.t for r in reqs if r.trace_t == 10]
+    assert len(set(first_second)) == 4 and all(0 <= t < 1 for t in first_second)   # distinct, inside [10, 11)
+    assert all(1 <= r.t < 2 for r in reqs if r.trace_t == 11)
+```
+
+- Four requests stamped at second 10 (`[row] * 4` repeats the tuple four times) and one at second 11, with the spread switched on.
+- `first_second`: the replay times of the four requests from second 10 (`trace_t` keeps the original stamp). `len(set(...)) == 4`: a `set` drops duplicates, so four distinct values means no two of them are sent at the same instant. `0 <= t < 1`: each stays inside its own second (the window starts at 10, so second 10 is replay time [0, 1)).
+- The request from second 11 must land in [1, 2): spreading never moves a request into another second, so the trace's per-second rate is unchanged.
+- Catches: the spread being lost (four identical times), or a spread wider than one second, which would reshape the trace's bursts.
+
+### Lines 243–261: `test_open_loop_saves_each_record_as_it_ends_and_survives_errors`
+
+```python
+def test_open_loop_saves_each_record_as_it_ends_and_survives_errors(monkeypatch):
+    import asyncio
+
+    from pas import loadgen
+    from pas.client import RequestResult
+
+    async def fake(client, url, backend, prompt, max_tokens):
+        if prompt == "boom":
+            raise RuntimeError("unexpected")          # not an HTTP error: used to end the whole replay
+        await asyncio.sleep(0.01 if prompt == "fast" else 0.05)
+        return RequestResult(ok=True, ttft_s=0.001, e2e_s=0.01, prompt_tokens=1, completion_tokens=2)
+
+    monkeypatch.setattr(loadgen, "stream_completion", fake)
+    seen = []
+    plan = [loadgen.Planned(0.0, "slow", 2), loadgen.Planned(0.0, "fast", 2), loadgen.Planned(0.0, "boom", 2)]
+    recs = asyncio.run(loadgen.open_loop("u", None, plan, on_record=lambda r: seen.append(r)))
+    assert len(recs) == 3 and len(seen) == 3
+    assert [r["ok"] for r in seen] == [False, True, True]   # saved in the order they ended: boom, fast, slow
+    assert "RuntimeError" in seen[0]["error"]
+```
+
+- `fake` replaces `loadgen.stream_completion` (same arguments, so no server is needed). The prompt text decides its behaviour: `"boom"` raises a `RuntimeError` at once, an error `stream_completion` would never turn into a failed result itself, which is exactly the kind that used to end the whole replay (the comment); `"fast"` succeeds after 10 ms, anything else (`"slow"`) after 50 ms.
+- The plan sends all three at time 0, in the order slow, fast, boom. `on_record=lambda r: seen.append(r)` is the callback: a one-line anonymous function that collects every record handed out.
+- `len(recs) == 3 and len(seen) == 3`: the run finished despite the error, and every request, the failed one included, produced a record and was handed to the callback.
+- `[False, True, True]`: records arrive in the order the requests *ended* (boom at once, then fast, then slow), not the order they were planned, which shows each one is handed out as it ends rather than all at the end.
+- `"RuntimeError" in seen[0]["error"]`: the failed record says what went wrong.
+- Catches: removing the per-request `try`/`except` (the error would propagate out of `gather`), or calling `on_record` only after the run.
+
+### Lines 264–272: `test_replay_refuses_a_kv_cache_too_small_for_the_trace`
+
+```python
+def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):
+    from pas.replay import replay
+    from pas.util import PasError
+
+    cfg = load_config(sets=["backend.params.ctx_size=4096", "experiment.require_ac_power=false"])
+    monkeypatch.setattr("pas.replay.load_trace", lambda cfg: [object()])
+    monkeypatch.setattr("pas.replay.SloModel.from_profile", lambda cfg: None)
+    with pytest.raises(PasError, match="KV cache too small"):
+        replay(cfg, "local")
+```
+
+- A config with `ctx_size=4096`: far less than 4 slots x (2048 + 512) = 10240. `experiment.require_ac_power=false` lets the test run on battery, since the power check comes first in `replay`.
+- The two `monkeypatch.setattr` calls replace what `replay` would do before the check: `load_trace` returns a one-item list (any object will do: only its non-emptiness is checked), so no trace file is needed, and `SloModel.from_profile` returns `None`, so no profile is needed. A dotted string like `"pas.replay.load_trace"` tells monkeypatch the module and attribute to replace.
+- `pytest.raises(PasError, match="KV cache too small")`: `replay` must stop with the project's user-facing error, before it touches any server (`"local"` with no server running would otherwise fail differently, at the health check).
+- Catches: the check being removed or moved after the deployment steps.
+
+### Lines 275–282: `test_replay_summary_counts_timeouts_in_the_ttft_tail`
+
+```python
+def test_replay_summary_counts_timeouts_in_the_ttft_tail():
+    from pas.replay import replay_summary
+
+    timeout = {**_rec(ok=False, slo_ok=False, sent=0.0), "e2e_s": 300.0, "error": "ReadTimeout: "}
+    s = replay_summary([_rec(sent=0.0), timeout], replicas=1)
+    assert s["timeouts"] == 1
+    assert s["ttft_s"]["n"] == 1 and s["ttft_s"]["max"] == pytest.approx(0.1)        # successes only
+    assert s["ttft_incl_failures_s"]["n"] == 2 and s["ttft_incl_failures_s"]["max"] == 300.0
+```
+
+- Two requests: a successful one (TTFT 0.1 s) and a fake timeout: a failed record that gave up after 300 s with an httpx-style `ReadTimeout` error.
+- `s["timeouts"] == 1`: the timeout is recognized from its error text.
+- `ttft_s` still covers only the success (n = 1, max 0.1 s): this is the summary that hides the timeout.
+- `ttft_incl_failures_s` covers both (n = 2) and its maximum is the 300 s give-up time: the tail now shows the timeout.
+- Catches: dropping failures from the second summary, or counting them as 0 instead of their give-up time (which would make the tail look *better*).
+
+### Lines 285–297: Missing Prometheus data never counts as idle
+
+```python
+def test_wait_idle_treats_missing_data_as_busy(monkeypatch):
+    from pas.deploy import cluster
+
+    values = iter([None, None, 0, 0, 0, 0, 0, 0, 0, 0])   # no data at first, then idle
+    monkeypatch.setattr(cluster.Prometheus, "query_scalar", lambda self, q: next(values))
+    monkeypatch.setattr(cluster.time, "monotonic", iter(range(100)).__next__)
+    monkeypatch.setattr("pas.util.time.sleep", lambda s: None)
+    cfg = load_config(sets=["cluster.scrape_interval_s=2"])
+    assert cluster.wait_idle(cfg, timeout_s=1000)
+    always_missing = load_config()
+    monkeypatch.setattr(cluster.Prometheus, "query_scalar", lambda self, q: None)
+    monkeypatch.setattr("pas.util.time.monotonic", iter(range(0, 10_000, 100)).__next__)
+    assert not cluster.wait_idle(always_missing, timeout_s=500)   # never idle without data
+```
+
+- `wait_idle` (in `deploy/cluster.py`) asks Prometheus how many requests are running or queued. Here `query_scalar` is replaced by a fake that first returns `None` twice (no data, e.g. nothing scraped yet), then 0 (idle).
+- `time.monotonic` and `time.sleep` are replaced too, so the test runs instantly: the fake clock advances one "second" per call, and sleeping does nothing.
+- First assertion: with data arriving after a while, the wait succeeds once idle has been seen across a full scrape interval (2 s here).
+- Second assertion: if Prometheus never has data, the wait must fail (return False after the timeout) instead of declaring the replicas idle. An earlier version treated no data as 0, i.e. idle.
+- `monkeypatch` undoes every replacement after the test, including the patched `time` functions, which are shared by all modules.
+
 ### Design notes
 
 - **Rules, not numbers.** The tests use hand-made inputs whose answers can be worked out on paper, so each assertion states a rule (failed = violation of both targets, cost runs to the last request's end, lucky passes don't count, the window end is exclusive).
 - **Real configs.** Every test builds its config with `load_config` from `configs/base.yaml`, so schema changes and defaults are exercised too.
 - **No large files, no cluster.** A six-row CSV covers every trace rule; the pod-identity chain is checked in its three links (backend args and parsing, the manifest's downward API, the local substitution) without running a server. The real end-to-end check was the functional replay (51/51 requests per pod, NOTES.md Stage 4).
-- **Not covered here.** `replay()` itself and the Stage 4 script need a cluster and a server; they are exercised by running them.
+- **Not covered here.** A full `replay()` and the Stage 4 script need a cluster and a server; they are exercised by running them. Only `replay`'s first checks (the KV-cache refusal) are tested, with the trace and profile faked.

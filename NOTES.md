@@ -436,3 +436,29 @@ effect; now ABBA with a check per replay); a jitter edge case in `trace.describe
 run a session check (`--session-check`); fixed-mode `idle_ttft_s` crashed; a capacity config check ran
 minutes into the sweep; a misleading comment. Known limit kept: TTFT limits for prompts > 1024 tokens are
 extrapolated from the 128–1024 token profile points.
+
+### 2026-10-11: first Stage 4 measurement aborted; review fixes; re-run
+A code review (agent) during the first real run found that **BurstGPT timestamps are whole seconds**: 293
+of the default window's 603 requests share their second with 1–3 others, so the replayer sent them in perfect
+sync. That's an artifact of the trace's rounding, not user behaviour, and inflates queueing at every replica
+count. The run was stopped after ~25 min (its first session check had read 123% of the profile) and its partial
+data deleted. Fixed before re-running (commit 1e06c41):
+- `trace.spread_within_second: true` spreads each request uniformly within its second (seeded).
+- Records are written as each request ends; one request's unexpected error no longer ends the replay.
+- TTFT percentiles of successful requests hid timeouts; summaries now add `timeouts` and
+  `ttft_incl_failures_s` (failures counted at their give-up time, a lower bound).
+- Replays wait until replicas are idle before measuring (leftover work would slow the next run).
+- KV cache too small for the trace's worst case: 4 slots × (2048 + 512) = 10240 > 8192 → ctx_size 10240,
+  and replay refuses a config where it doesn't fit.
+- One HTTP client per run with keep-alive off (still one connection per request): building a client per
+  request cost ~20 ms of CPU and blocked the event loop; open-loop send lag fell from up to 150 ms to 4 ms.
+- Crash cleanup restores the replica count too (`kubectl apply` leaves a scaled count alone).
+- Startup profiler restarts an expired pod watch; DRY clean-ups (namespace selector, restore helper).
+Functional check after the fixes (2 replicas, 60 s of trace, AC): 56/56 ok, 29/27 requests per pod, lag ≤ 4 ms.
+Note: ctx_size changed after the capacity profile; the profile's shapes never exceeded 4,352 tokens of KV in
+use (< 8192), so its numbers are unaffected.
+
+Also produced by parallel agents: `docs/design/stage5-autoscalers.md` (KEDA on running+queued requests as the
+main baseline, HPA-CPU as the naive one, both native; cost from pod lifecycle; `pas experiment run`) and
+`docs/design/phase2-gpu-checklist.md` (cluster fact-finding script, vLLM metric names, vLLM likely aborts
+in-flight requests on SIGTERM by default (`--shutdown-timeout` 0), startup markers, pod-identity options).

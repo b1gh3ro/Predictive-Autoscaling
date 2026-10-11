@@ -215,7 +215,8 @@ def wait_idle(cfg: Config, timeout_s: float = 900) -> bool:
     idle_since: list[float] = []
 
     def idle_long_enough() -> bool:
-        if (prom.query_scalar(busy) or 0) > 0:
+        # No data (None) means unknown, never idle: e.g. nothing is being scraped.
+        if prom.query_scalar(busy) != 0:
             idle_since.clear()
             return False
         idle_since.append(time.monotonic())
