@@ -236,6 +236,9 @@ def profile_startup(cfg: Config) -> RunDir:
     timeout = 180 + delay
     try:
         for i in range(sp.runs):
+            if watcher.proc.poll() is not None:
+                # The API server ends watches after a while (~30-60 min); start a new one.
+                watcher = PodWatcher(cfg)
             wait_settled(cfg, 1)
             existing = {p["metadata"]["name"] for p in pods(cfg)}
             if sp.drop_page_cache:

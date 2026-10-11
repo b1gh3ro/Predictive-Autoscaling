@@ -21,6 +21,7 @@ from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.config import Config
 from pas.deploy.manifests import APP, NODE_PORT_GRAFANA, NODE_PORT_PROM
+from pas.prom import namespace_selector
 
 RELEASE = "kps"
 NAMESPACE = "monitoring"
@@ -99,8 +100,7 @@ def dashboard(cfg: Config) -> dict:
     """
     backend = get_backend(cfg)
     m = backend.metric_map
-    ns = cfg.cluster.namespace
-    sel = f'namespace="{ns}"'
+    sel = namespace_selector(cfg)
     # rate() window: needs >= 2 scrapes inside it; 6 scrapes smooths noise without hiding bursts.
     win = f"{cfg.cluster.scrape_interval_s * 6}s"
     # cAdvisor is scraped on its own (slower) interval; its rate() window must

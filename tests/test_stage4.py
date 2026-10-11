@@ -79,6 +79,7 @@ def _trace_cfg(tmp_path, monkeypatch, rows, **sets):
     path.write_text("Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n"
                     + "".join(f"{t},{m},{i},{o},{i + o},API log\n" for t, m, i, o in rows))
     monkeypatch.setattr(trace, "REPO_ROOT", tmp_path)
+    sets.setdefault("spread_within_second", "false")   # exact times, unless a test asks for the spread
     return load_config(sets=["trace.path=t.csv", *[f"trace.{k}={v}" for k, v in sets.items()]])
 
 
@@ -226,3 +227,56 @@ def test_idle_ttft_is_scaled_mode_only():
 
     with pytest.raises(PasError):
         SloModel(load_config(sets=["slo.mode=fixed"])).idle_ttft_s(100)
+
+
+def test_requests_sharing_a_second_are_spread_within_it(tmp_path, monkeypatch):
+    from pas.trace import load_trace
+
+    rows = [(10, "ChatGPT", 100, 10)] * 4 + [(11, "ChatGPT", 100, 10)]   # 4 requests stamped the same second
+    reqs = load_trace(_trace_cfg(tmp_path, monkeypatch, rows, window_start_s=10, window_duration_s=5,
+                                 spread_within_second="true"))
+    first_second = [r.t for r in reqs if r.trace_t == 10]
+    assert len(set(first_second)) == 4 and all(0 <= t < 1 for t in first_second)   # distinct, inside [10, 11)
+    assert all(1 <= r.t < 2 for r in reqs if r.trace_t == 11)
+
+
+def test_open_loop_saves_each_record_as_it_ends_and_survives_errors(monkeypatch):
+    import asyncio
+
+    from pas import loadgen
+    from pas.client import RequestResult
+
+    async def fake(client, url, backend, prompt, max_tokens):
+        if prompt == "boom":
+            raise RuntimeError("unexpected")          # not an HTTP error: used to end the whole replay
+        await asyncio.sleep(0.01 if prompt == "fast" else 0.05)
+        return RequestResult(ok=True, ttft_s=0.001, e2e_s=0.01, prompt_tokens=1, completion_tokens=2)
+
+    monkeypatch.setattr(loadgen, "stream_completion", fake)
+    seen = []
+    plan = [loadgen.Planned(0.0, "slow", 2), loadgen.Planned(0.0, "fast", 2), loadgen.Planned(0.0, "boom", 2)]
+    recs = asyncio.run(loadgen.open_loop("u", None, plan, on_record=lambda r: seen.append(r)))
+    assert len(recs) == 3 and len(seen) == 3
+    assert [r["ok"] for r in seen] == [False, True, True]   # saved in the order they ended: boom, fast, slow
+    assert "RuntimeError" in seen[0]["error"]
+
+
+def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):
+    from pas.replay import replay
+    from pas.util import PasError
+
+    cfg = load_config(sets=["backend.params.ctx_size=4096", "experiment.require_ac_power=false"])
+    monkeypatch.setattr("pas.replay.load_trace", lambda cfg: [object()])
+    monkeypatch.setattr("pas.replay.SloModel.from_profile", lambda cfg: None)
+    with pytest.raises(PasError, match="KV cache too small"):
+        replay(cfg, "local")
+
+
+def test_replay_summary_counts_timeouts_in_the_ttft_tail():
+    from pas.replay import replay_summary
+
+    timeout = {**_rec(ok=False, slo_ok=False, sent=0.0), "e2e_s": 300.0, "error": "ReadTimeout: "}
+    s = replay_summary([_rec(sent=0.0), timeout], replicas=1)
+    assert s["timeouts"] == 1
+    assert s["ttft_s"]["n"] == 1 and s["ttft_s"]["max"] == pytest.approx(0.1)        # successes only
+    assert s["ttft_incl_failures_s"]["n"] == 2 and s["ttft_incl_failures_s"]["max"] == 300.0

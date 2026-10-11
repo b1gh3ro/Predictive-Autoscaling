@@ -15,6 +15,11 @@ import httpx
 from pas.config import Config
 
 
+def namespace_selector(cfg: Config) -> str:
+    """PromQL label matcher for series from the model-server namespace, e.g. namespace="llm"."""
+    return f'namespace="{cfg.cluster.namespace}"'
+
+
 class Prometheus:
     def __init__(self, cfg: Config, timeout_s: float = 5):
         self.base = f"http://localhost:{cfg.cluster.prometheus_host_port}"

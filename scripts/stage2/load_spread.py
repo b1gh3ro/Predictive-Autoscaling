@@ -15,9 +15,9 @@ import time
 
 from pas.backends import get_backend
 from pas.backends.base import Metric
-from pas.client import complete_on_new_connection
-from pas.config import load_config
-from pas.prom import Prometheus
+from pas.client import no_reuse_client, stream_completion
+from pas.config import load_config, server_url
+from pas.prom import Prometheus, namespace_selector
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 TOKENS = 64
@@ -28,8 +28,8 @@ async def main() -> None:
     backend = get_backend(cfg)
     prom = Prometheus(cfg)
     gen = backend.metric_map[Metric.GENERATION_TOKENS_TOTAL]
-    per_pod = f'sum by (pod) ({gen}{{namespace="{cfg.cluster.namespace}"}})'
-    url = f"http://localhost:{cfg.cluster.llm_host_port}"
+    per_pod = f"sum by (pod) ({gen}{{{namespace_selector(cfg)}}})"
+    url = server_url(cfg, "cluster")
 
     # Prometheus only knows the counters as of its last scrape (up to one
     # scrape interval old). Wait out any earlier activity first, or tokens
@@ -38,8 +38,9 @@ async def main() -> None:
     await asyncio.sleep(settle_s)
     before = prom.query_by(per_pod, "pod")
     t0 = time.perf_counter()
-    res = await asyncio.gather(*(complete_on_new_connection(url, backend, f"Request {i}: tell me a story.", TOKENS)
-                                 for i in range(N)))
+    async with no_reuse_client() as client:   # new connection per request: the Service picks a pod for each
+        res = await asyncio.gather(*(stream_completion(client, url, backend, f"Request {i}: tell me a story.", TOKENS)
+                                     for i in range(N)))
     wall = time.perf_counter() - t0
     ok = [r for r in res if r.ok]
     if not ok:

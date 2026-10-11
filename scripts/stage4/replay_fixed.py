@@ -16,7 +16,7 @@ Usage (cluster up):  uv run python scripts/stage4/replay_fixed.py
 import sys
 
 from pas.config import load_config
-from pas.deploy.cluster import apply_model_server
+from pas.deploy.cluster import restore_base_config
 from pas.replay import replay
 
 # Print each line as soon as it's written, even into a log file.
@@ -31,5 +31,5 @@ try:
         cfg = load_config(sets=["experiment.name=stage4", f"autoscaler.params.replicas={n}"])
         replay(cfg, "cluster", check=True)
 finally:
-    apply_model_server(load_config())   # leave the cluster as the base config describes it
+    restore_base_config()   # leave the cluster as the base config describes it, replica count included
     print("cluster restored to the base config")

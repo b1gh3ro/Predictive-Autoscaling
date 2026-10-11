@@ -8,7 +8,9 @@ What it does, for every "## `path`" section of every walkthrough page:
      that section and prints the first line that differs. Then you update
      that code block and its explanation by hand, and run it again.
 
-Usage:  uv run python scripts/docs_sync.py          (then: uv run pytest -q tests/test_docs_walkthrough.py)
+Usage:  uv run python scripts/docs_sync.py [PAGE ...]   (then: uv run pytest -q tests/test_docs_walkthrough.py)
+        PAGE = page file names (e.g. 03-cli-and-cluster.md) to limit it to those pages,
+        so several people (or agents) can each keep their own pages in sync at once.
 """
 
 import re
@@ -54,9 +56,11 @@ def sync_section(rel: str, text: str) -> tuple[str, str | None]:
     return "".join(out), None
 
 
-def main() -> int:
+def main(pages: list[str]) -> int:
     problems = []
     for md in sorted(DOCS.glob("*.md")):
+        if pages and md.name not in pages:
+            continue
         text = md.read_text()
         heads = list(SECTION.finditer(text))
         parts, last = [], 0
@@ -78,4 +82,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

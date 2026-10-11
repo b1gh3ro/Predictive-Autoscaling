@@ -15,16 +15,17 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import httpx
 import yaml
 
-from pas.config import Config
+from pas.config import Config, load_config
 from pas.deploy import monitoring
 from pas.deploy.manifests import APP, kind_config, llm_manifests, scrape_pool_prefix
-from pas.prom import Prometheus
+from pas.prom import Prometheus, namespace_selector
 from pas.util import PasError, run, wait_until
 
 HELM_REPO = ("prometheus-community", "https://prometheus-community.github.io/helm-charts")
@@ -65,6 +66,19 @@ def scale(cfg: Config, replicas: int) -> None:
     """Set the Deployment's replica count. This one number is what every autoscaler changes."""
     run(kubectl(cfg, "-n", cfg.cluster.namespace, "scale", f"deployment/{APP}", f"--replicas={replicas}"),
         echo=False, capture=True)
+
+
+def restore_base_config() -> None:
+    """Put the cluster back as configs/base.yaml describes it, including the replica count.
+
+    `kubectl apply` leaves the replica count alone when it hasn't changed in
+    the manifest (it was changed with `kubectl scale`), so it is set explicitly.
+    Measurement scripts call this in `finally`, so a crash never leaves e.g.
+    4 replicas holding 16 CPUs.
+    """
+    base = load_config()
+    apply_model_server(base)
+    scale(base, base.cluster.initial_replicas)
 
 
 def wait_rollout(cfg: Config, timeout_s: int = 180) -> None:
@@ -181,6 +195,33 @@ def wait_settled(cfg: Config, replicas: int, timeout_s: float = 300) -> None:
 
     if not wait_until(settled, timeout_s, interval_s=0.5, retry_on=(subprocess.CalledProcessError,)):
         raise PasError(f"deployment did not settle at {replicas} ready replicas within {timeout_s:g}s")
+
+
+def wait_idle(cfg: Config, timeout_s: float = 900) -> bool:
+    """Wait until no model-server replica is running or queueing any request (via Prometheus).
+
+    Leftover work from a previous run (e.g. requests whose client already timed
+    out, if the server keeps processing them) would otherwise slow down the next
+    measurement. Idle must be seen on two checks a full scrape interval apart,
+    because Prometheus data is up to one scrape interval old.
+    """
+    from pas.backends import get_backend
+    from pas.backends.base import Metric
+
+    m = get_backend(cfg).metric_map
+    sel = namespace_selector(cfg)
+    busy = f"sum({m[Metric.RUNNING]}{{{sel}}}) + sum({m[Metric.WAITING]}{{{sel}}})"
+    prom = Prometheus(cfg)
+    idle_since: list[float] = []
+
+    def idle_long_enough() -> bool:
+        if (prom.query_scalar(busy) or 0) > 0:
+            idle_since.clear()
+            return False
+        idle_since.append(time.monotonic())
+        return idle_since[-1] - idle_since[0] >= cfg.cluster.scrape_interval_s
+
+    return wait_until(idle_long_enough, timeout_s, interval_s=1, retry_on=(httpx.HTTPError,))
 
 
 def drop_page_cache(cfg: Config) -> None:

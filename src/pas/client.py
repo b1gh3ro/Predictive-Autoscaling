@@ -76,7 +76,7 @@ async def stream_completion(
                     res.prompt_tokens = chunk.prompt_tokens
                 if chunk.done:
                     break
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, ValueError) as e:   # ValueError: a malformed JSON event from the server
         # Keep the partial timing: when a request broke, and how many tokens
         # it had received, is data (e.g. work lost to an aborted scale-down).
         res.error = f"{type(e).__name__}: {e}"
@@ -99,13 +99,15 @@ async def stream_completion(
     return res
 
 
-async def complete_on_new_connection(base_url: str, backend: ModelServerBackend,
-                                     prompt: str, max_tokens: int) -> RequestResult:
-    """stream_completion over a brand-new TCP connection.
+def no_reuse_client() -> httpx.AsyncClient:
+    """An HTTP client that opens a NEW connection for every request.
 
     Behind a Kubernetes Service, kube-proxy chooses a pod per *connection*, so
-    a new connection per request lets the Service balance every request. (The
-    opposite of `pas smoke`, which deliberately reuses one connection.)
+    a new connection per request lets the Service balance every request (the
+    opposite of `pas smoke`, which deliberately reuses one connection).
+    max_keepalive_connections=0 closes each connection after its response.
+    Build one client per load run and share it: constructing a client costs
+    ~20 ms of CPU, which used to block every other request in flight.
     """
-    async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)) as client:
-        return await stream_completion(client, base_url, backend, prompt, max_tokens)
+    return httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5),
+                             limits=httpx.Limits(max_keepalive_connections=0))

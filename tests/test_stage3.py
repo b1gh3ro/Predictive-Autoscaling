@@ -204,11 +204,11 @@ def test_closed_loop_runs_until_min_requests(monkeypatch):
     from pas import loadgen
     from pas.client import RequestResult
 
-    async def fake(url, backend, prompt, max_tokens):
+    async def fake(client, url, backend, prompt, max_tokens):
         await asyncio.sleep(0.01)
         return RequestResult(ok=True, ttft_s=0.001, tpot_s=0.001, e2e_s=0.01, prompt_tokens=1, completion_tokens=2)
 
-    monkeypatch.setattr(loadgen, "complete_on_new_connection", fake)
+    monkeypatch.setattr(loadgen, "stream_completion", fake)
     recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=2, min_s=0.0, max_s=5.0, min_requests=25))
     # Exactly 25: the count is checked and incremented with no await in between, so the
     # two clients can't both pass the check for request number 25.

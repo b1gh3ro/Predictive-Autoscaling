@@ -10,7 +10,7 @@ Usage (cluster up):  uv run python scripts/stage3/measure_all.py
 import sys
 
 from pas.config import load_config
-from pas.deploy.cluster import apply_model_server
+from pas.deploy.cluster import restore_base_config
 from pas.profiling.capacity import profile_capacity
 from pas.profiling.startup import profile_startup
 
@@ -32,5 +32,5 @@ try:
         print(f"\n=== [{i}/{len(steps)}] {title} ===", flush=True)
         step()
 finally:
-    apply_model_server(load_config())   # leave the cluster as the base config describes it
+    restore_base_config()   # leave the cluster as the base config describes it, replica count included
     print("\nall done; cluster restored to the base config", flush=True)

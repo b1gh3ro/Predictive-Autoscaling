@@ -119,6 +119,7 @@ class TraceCfg(_Strict):
     rate_scale: float = Field(gt=0)
     duplicate_jitter_s: float = Field(ge=0)
     skip_failed: bool
+    spread_within_second: bool
     models: list[str]
     max_input_tokens: int = Field(ge=1)
     max_output_tokens: int = Field(ge=1)

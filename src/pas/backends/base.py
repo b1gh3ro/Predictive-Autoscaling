@@ -118,6 +118,11 @@ class ModelServerBackend(ABC):
     def max_concurrency(self) -> int:
         """Most requests one replica processes at once (its batch limit); more get queued."""
 
+    @property
+    @abstractmethod
+    def kv_capacity_tokens(self) -> int:
+        """Token positions in one replica's KV cache, shared by all its running requests."""
+
     @abstractmethod
     def tokenize_request(self, text: str) -> tuple[str, dict]:
         """(path, JSON body) asking the server to tokenize `text` with the model's own tokenizer."""

@@ -66,6 +66,10 @@ class LlamaCppBackend(ModelServerBackend):
     def served_by(self, chunk: StreamChunk) -> str | None:
         return chunk.model
 
+    @property
+    def kv_capacity_tokens(self) -> int:
+        return self.params.ctx_size   # with --kv-unified, one pool of ctx_size positions for all slots
+
     def tokenize_request(self, text: str) -> tuple[str, dict]:
         return "/tokenize", {"content": text}
 

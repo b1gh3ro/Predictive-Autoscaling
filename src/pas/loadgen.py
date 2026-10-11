@@ -20,11 +20,14 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import cycle
 
+import httpx
+
 from pas.backends.base import ModelServerBackend
-from pas.client import RequestResult, complete_on_new_connection
+from pas.client import RequestResult, no_reuse_client, stream_completion
 from pas.stats import summarize
 
 
@@ -65,15 +68,16 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
         elapsed = time.monotonic() - t0
         return elapsed < max_s and (elapsed < min_s or started < min_requests)
 
-    async def client(i: int) -> None:
+    async def worker(client: httpx.AsyncClient, i: int) -> None:
         nonlocal started
         while keep_going():
             started += 1
             sent = _now()
-            res = await complete_on_new_connection(url, backend, next(prompt_iter), max_tokens)
+            res = await stream_completion(client, url, backend, next(prompt_iter), max_tokens)
             records.append(record(res, sent, client=i, **tags))
 
-    await asyncio.gather(*(client(i) for i in range(concurrency)))
+    async with no_reuse_client() as client:
+        await asyncio.gather(*(worker(client, i) for i in range(concurrency)))
     return records
 
 
@@ -114,27 +118,40 @@ def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> li
     return [Planned(t, next(prompt_iter), max_tokens) for t in arrivals]
 
 
-async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], **tags) -> list[dict]:
+async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
+                    on_record: Callable[[dict], None] | None = None, **tags) -> list[dict]:
     """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
     `lag_s` records how late each request actually left compared with its
     schedule. Large lags mean the *load generator* couldn't keep up, which
     would make the measurement wrong, so step_summary flags it (MAX_LAG_S).
+
+    `on_record` is called with each record as soon as its request ends, so a
+    caller can write it to disk immediately: a crash 19 minutes into a replay
+    then keeps 19 minutes of data. Any unexpected error inside one request
+    becomes a failed record for that request instead of ending the whole run.
     """
     t0 = time.monotonic()
     records: list[dict] = []
 
-    async def one(p: Planned) -> None:
+    async def one(client: httpx.AsyncClient, p: Planned) -> None:
         sent = _now()
         lag = sent[1] - t0 - p.offset
-        res = await complete_on_new_connection(url, backend, p.prompt, p.max_tokens)
-        records.append(record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags))
+        try:
+            res = await stream_completion(client, url, backend, p.prompt, p.max_tokens)
+        except Exception as e:   # deliberately broad: one bad request must not lose the others
+            res = RequestResult(ok=False, error=f"{type(e).__name__}: {e}", e2e_s=time.monotonic() - sent[1])
+        rec = record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags)
+        records.append(rec)
+        if on_record:
+            on_record(rec)
 
-    tasks = []
-    for p in plan:
-        await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))
-        tasks.append(asyncio.create_task(one(p)))
-    await asyncio.gather(*tasks)
+    async with no_reuse_client() as client:
+        tasks = []
+        for p in plan:
+            await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))
+            tasks.append(asyncio.create_task(one(client, p)))
+        await asyncio.gather(*tasks)
     return records
 
 

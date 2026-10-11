@@ -137,7 +137,7 @@ async def _smoke(cfg: Config, args) -> None:
     # One TCP connection, reused for all three calls. A Kubernetes Service
     # (kube-proxy) picks a backend pod per *connection*, not per request, so
     # this keeps metrics-before, the request and metrics-after on the same pod.
-    # (Load tests do the opposite: client.complete_on_new_connection.)
+    # (Load tests do the opposite: client.no_reuse_client.)
     limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5), limits=limits) as client:
         before = parse_prometheus_text((await client.get(base + spec.metrics_path)).text)

@@ -95,7 +95,7 @@ def judge_capacity(cfg: Config, mixes: dict) -> dict:
     for mix in mixes.values():
         slo = mix_slo(cfg, mix)
         max_ok, all_ok = 0.0, True
-        for entry in mix["open_loop"]:
+        for entry in sorted(mix["open_loop"], key=lambda e: e["rate_per_s"]):   # lowest rate first
             entry["meets_slo"] = _meets_slo(slo, mix["input_tokens"], entry)
             all_ok = all_ok and entry["meets_slo"]
             if all_ok:
@@ -140,6 +140,9 @@ def session_check(cfg: Config, url: str) -> dict:
                                                 cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)))
     if not step.get("ok"):
         raise PasError("session check: every reference request failed")
+    setup = load_profile(cfg)["capacity"].get("setup", {})
+    if setup.get("params") not in (None, cfg.backend.params):
+        print(f"  note: the profile was measured with backend params {setup['params']}, now {cfg.backend.params}")
     profile_tps = (ref["start"]["output_tok_per_s"] + ref["end"]["output_tok_per_s"]) / 2
     ratio = step["output_tok_per_s"] / profile_tps
     ok = abs(ratio - 1) <= SESSION_TOLERANCE

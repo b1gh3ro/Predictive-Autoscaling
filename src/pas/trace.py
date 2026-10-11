@@ -13,6 +13,7 @@ Poisson process has 1; NOTES.md, Stage 4).
 
 Transformations, applied in this order (all in `load_trace`):
   window        keep rows with window_start_s <= Timestamp < window_start_s + window_duration_s
+  sub-second    spread each request uniformly within its (whole-second) timestamp
   filters       skip failed requests (0 response tokens) and, optionally, other models
   lengths       clamp to [1, max_input_tokens] and [1, max_output_tokens]
   compression   replay time = trace time / time_compression (2 = twice as fast, same burst shape)
@@ -68,8 +69,12 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
                 continue
             if tc.models and row["Model"] not in tc.models:
                 continue
+            # BurstGPT timestamps are whole seconds, so about half the requests of a window
+            # share their second with others. Sent as recorded, they'd arrive in perfect
+            # sync, which no real users do; spread each one uniformly within its second.
+            sent_at = ts + rng.random() if tc.spread_within_second else ts
             base = TraceRequest(
-                t=(ts - start) / tc.time_compression,
+                t=(sent_at - start) / tc.time_compression,
                 input_tokens=min(max(int(row["Request tokens"]), 1), tc.max_input_tokens),
                 output_tokens=min(max(int(row["Response tokens"]), 1), tc.max_output_tokens),
                 trace_t=ts, model=row["Model"], log_type=row["Log Type"])

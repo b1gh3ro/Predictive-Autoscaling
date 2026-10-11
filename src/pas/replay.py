@@ -25,13 +25,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pas.backends import get_backend
 from pas.config import Config, server_url
-from pas.deploy.cluster import apply_model_server, cluster_exists, wait_for_scrape_targets, wait_settled
+from pas.deploy.cluster import apply_model_server, cluster_exists, wait_for_scrape_targets, wait_idle, wait_settled
 from pas.loadgen import Planned, open_loop, step_summary
 from pas.profiling.capacity import session_check
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.slo import SloModel
-from pas.stats import fmt_summary
+from pas.stats import fmt_summary, summarize
 from pas.trace import describe, load_trace
 from pas.util import PasError
 
@@ -67,6 +67,11 @@ def replay_summary(records: list[dict], replicas: int) -> dict:
         "ttft_attainment": sum(r["ttft_ok"] for r in records) / n if n else 0.0,
         "tpot_attainment": sum(r["tpot_ok"] for r in records) / n if n else 0.0,
         "requests_per_pod": dict(sorted(served.items())),
+        "timeouts": sum("Timeout" in (r.get("error") or "") for r in records),
+        # TTFT percentiles above cover successful requests only, so they look best exactly when
+        # overload is worst. Here a failed request counts with the time it was given up at: a
+        # lower bound on its TTFT (it would have been at least that slow).
+        "ttft_incl_failures_s": summarize(r["ttft_s"] if r["ok"] else r.get("e2e_s") for r in records),
     }
     if makespan > 0:
         summary["makespan_s"] = makespan
@@ -93,6 +98,13 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     if not trace:
         raise PasError("the configured trace window holds no requests; check trace.window_start_s")
     slo = SloModel.from_profile(cfg)
+    # Each replica must fit max_concurrency requests of the largest allowed size at once;
+    # otherwise long requests fail or stall because of the KV-cache size, not the load.
+    need = backend.max_concurrency * (cfg.trace.max_input_tokens + cfg.trace.max_output_tokens)
+    if backend.kv_capacity_tokens < need:
+        raise PasError(f"KV cache too small: {backend.kv_capacity_tokens} token positions per replica, but "
+                       f"{backend.max_concurrency} requests x ({cfg.trace.max_input_tokens} + "
+                       f"{cfg.trace.max_output_tokens}) tokens may run at once ({need})")
     if target == "cluster":
         if not cluster_exists(cfg):
             raise PasError("no cluster; run: uv run pas cluster up")
@@ -101,6 +113,8 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
         wait_settled(cfg, replicas)
         if not wait_for_scrape_targets(cfg):
             raise PasError("Prometheus is not scraping every replica; the replay would go unrecorded")
+        if not wait_idle(cfg):
+            raise PasError("replicas are still busy with earlier requests after 15 minutes")
     else:
         replicas = 1
         try:
@@ -127,11 +141,12 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
             for r in trace]
 
     print("replaying ...")
-    records = asyncio.run(open_loop(url, backend, plan, replicas=replicas))
-    records.sort(key=lambda r: r["sched_offset_s"])
-    for r in records:
+    def judge_and_save(r: dict) -> None:
+        # Called as each request ends: a crash mid-replay keeps everything measured so far.
         r.update(slo.judge(r["input_tokens"], r["ttft_s"], r["tpot_s"], completed=r["ok"]))
         out.append_jsonl("requests.jsonl", r)
+
+    records = asyncio.run(open_loop(url, backend, plan, on_record=judge_and_save, replicas=replicas))
 
     summary = replay_summary(records, replicas)
     out.write_json("summary.json", summary)
@@ -142,7 +157,10 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     if session:
         print(f"  machine         {session['ratio']:.0%} of the profile's reference throughput")
     if summary.get("ok"):
-        print(f"  TTFT            {fmt_summary(summary['ttft_s'], 1000, 'ms')}   p99 {summary['ttft_s']['p99'] * 1000:.0f}ms")
+        print(f"  TTFT            {fmt_summary(summary['ttft_s'], 1000, 'ms')}   p99 {summary['ttft_s']['p99'] * 1000:.0f}ms"
+              "  (successful requests)")
+        print(f"  TTFT, all       {fmt_summary(summary['ttft_incl_failures_s'], 1000, 'ms')}  "
+              f"(failures counted at give-up time; {summary['timeouts']} timeouts)")
         print(f"  TPOT            {fmt_summary(summary['tpot_s'], 1000, 'ms')}")
         print(f"  cost            {summary['replica_seconds']:.0f} replica-seconds; "
               f"goodput {summary['goodput_req_per_s']:.2f} req/s")

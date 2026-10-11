@@ -37,7 +37,7 @@ backend:
   params:
     threads: 4
     parallel: 4
-    ctx_size: 8192
+    ctx_size: 10240               # >= parallel x (trace.max_input_tokens + max_output_tokens) = 4 x 2560
     #   cache_prompt - reuse KV of previous prompts (prefix caching). OFF for now:
     #                  synthetic trace prompts would get artificial cache hits.
     cache_prompt: false
@@ -89,6 +89,10 @@ trace:                          # which recorded traffic to replay (Stage 4); se
   rate_scale: 1.0               # <1 drops requests at random, >1 adds jittered copies
   duplicate_jitter_s: 1.0       # copies from rate_scale > 1 are shifted by up to this much
   skip_failed: true             # drop rows with 0 response tokens (1.8% of BurstGPT: failed upstream)
+  # BurstGPT timestamps are whole seconds: ~half of a window's requests share a second
+  # with others. true = spread each uniformly within its second (seeded) instead of
+  # sending them at the identical instant, an artifact of rounding, not user behaviour.
+  spread_within_second: true
   models: []                    # e.g. [ChatGPT] to keep one model's traffic; [] = all
   max_input_tokens: 2048        # clamp (BurstGPT p99 is ~3400 tokens; 2048 takes ~9.5 s to prefill here)
   max_output_tokens: 512        # clamp (BurstGPT p99 ~1500)
