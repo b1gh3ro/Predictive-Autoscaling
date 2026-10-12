@@ -148,7 +148,8 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
         r.update(slo.judge(r["input_tokens"], r["ttft_s"], r["tpot_s"], completed=r["ok"]))
         out.append_jsonl("requests.jsonl", r)
 
-    records = asyncio.run(open_loop(url, backend, plan, on_record=judge_and_save, replicas=replicas))
+    records = asyncio.run(open_loop(url, backend, plan, timeout_s=cfg.experiment.request_timeout_s,
+                                       on_record=judge_and_save, replicas=replicas))
     summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s)
     out.write_json("summary.json", summary)
     _print_summary(summary, session)

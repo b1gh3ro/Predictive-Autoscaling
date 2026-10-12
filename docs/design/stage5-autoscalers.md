@@ -51,8 +51,8 @@ window 0 s, scale-down window **300 s**, the default policies. Stage 6
 (EWMA-UCB) also uses a 300 s scale-down window, so the comparison isolates
 scale-up *prediction* from scale-down conservatism. A variant with a 60 s
 scale-down window is worth one extra run (it shows how much cost is pure
-stabilization). The values go in `configs/base.yaml` under `autoscaler.hpa` /
-`autoscaler.keda`, with strict schemas. The 15 s sync period is a
+stabilization). The values go in `configs/base.yaml` under `autoscaler.params.hpa` /
+`autoscaler.params.keda`, with strict schemas registered in `plugins.POLICIES`. The 15 s sync period is a
 kube-controller-manager flag, cluster-wide and fixed when kind creates the
 cluster. Keep the default and record it. Don't tune it.
 
@@ -140,14 +140,14 @@ Decisions are recorded comparably for every policy:
 plus `scripts/stage5/compare.py` for a session (the ABBA batch, like
 `scripts/stage4/replay_fixed.py`). New module `src/pas/experiment.py`. It
 reuses `replay.py` for sending requests and SLO judging, `RunDir`, `session_check`,
-`PodWatcher` (`profiling/startup.py`) and `Prometheus`. Add
+`PodWatcher` (`deploy/kube.py`) and `Prometheus`. Add
 `Prometheus.query_range` (one source for Prometheus access).
 
 **Steps:**
 1. `require_ac_power`; cluster exists; no other HPA or ScaledObject in `llm`.
 2. **Reset:** delete any ScaledObject/HPA (this also clears the HPA's 300 s
    recommendation history). Apply the Deployment (with or without the emulated
-   delay), scale to `min_replicas`, `wait_settled`, `wait_for_scrape_targets`.
+   delay) and get `min_replicas` ready, scraped and idle (`ops.prepare_replicas`).
 3. Session check (the profile's reference point), saved.
 4. **Apply the policy** (render the ScaledObject or HPA from config, `kubectl apply`, wait
    until the HPA reports `ScalingActive`), or start the in-process controller.

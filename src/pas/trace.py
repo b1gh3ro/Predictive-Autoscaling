@@ -13,8 +13,8 @@ Poisson process has 1; NOTES.md, Stage 4).
 
 Transformations, applied in this order (all in `load_trace`):
   window        keep rows with window_start_s <= Timestamp < window_start_s + window_duration_s
-  sub-second    spread each request uniformly within its (whole-second) timestamp
   filters       skip failed requests (0 response tokens) and, optionally, other models
+  sub-second    spread each request uniformly within its (whole-second) timestamp
   lengths       clamp to [1, max_input_tokens] and [1, max_output_tokens]
   compression   replay time = trace time / time_compression (2 = twice as fast, same burst shape)
   rate scaling  rate_scale < 1 drops requests at random; > 1 adds copies, each shifted by a random

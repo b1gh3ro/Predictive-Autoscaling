@@ -98,7 +98,7 @@ async def _smoke(cfg: Config, args) -> None:
     base = server_url(cfg, args.target)
     # One connection for all three calls, so metrics-before, the request and
     # metrics-after reach the same pod (kube-proxy picks a pod per connection).
-    async with single_connection_client() as client:
+    async with single_connection_client(cfg.experiment.request_timeout_s) as client:
         before = parse_prometheus_text((await client.get(base + spec.metrics_path)).text)
         res = await stream_completion(client, base, backend, args.prompt, args.max_tokens)
         after = parse_prometheus_text((await client.get(base + spec.metrics_path)).text)

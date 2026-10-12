@@ -5,6 +5,12 @@ import pytest
 from pas.config import load_config
 
 
+@pytest.fixture(autouse=True)
+def plugged_in(monkeypatch):
+    """Unit tests never ask Windows (powershell.exe) for the power source: slow and machine-dependent."""
+    monkeypatch.setattr("pas.results.power_source", lambda: "ac")
+
+
 @pytest.fixture
 def cfg():
     """The base config (configs/base.yaml, no overrides)."""

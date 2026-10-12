@@ -9,7 +9,7 @@ decides):
     request_action     what happens to in-flight requests on a removed replica
 
 Each section has `policy: <name>` and `params: {<name>: {...settings...}}`:
-one settings block per policy, so switching policy (`--set autoscaler.policy=keda`)
+one settings block per policy, so switching policy (`--set request_action.policy=abort`)
 needs no other edits, and every policy's defaults can live in configs/base.yaml.
 
 `validate_plugins` runs when the config is loaded: an unknown policy name, a
@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pas.util import PasError
 
@@ -57,13 +57,22 @@ POLICIES: dict[str, dict[str, type[_Params]]] = {
 }
 
 
+def _validate(section: str, policy: str, block: dict) -> _Params:
+    """One params block, with errors that name its place in the config (not the schema class)."""
+    try:
+        return POLICIES[section][policy].model_validate(block)
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(map(str, err['loc'])) or '(block)'}: {err['msg']}" for err in e.errors())
+        raise PasError(f"{section}.params.{policy}: {problems}") from None
+
+
 def params(cfg: Config, section: str) -> _Params:
     """The validated settings of the policy chosen in `section` (missing block = no settings)."""
     plugin = getattr(cfg, section)
     known = POLICIES[section]
     if plugin.policy not in known:
         raise PasError(f"{section}.policy={plugin.policy!r} is not implemented (available: {', '.join(known)})")
-    return known[plugin.policy].model_validate(plugin.params.get(plugin.policy, {}))
+    return _validate(section, plugin.policy, plugin.params.get(plugin.policy, {}))
 
 
 def validate_plugins(cfg: Config) -> None:
@@ -73,4 +82,4 @@ def validate_plugins(cfg: Config) -> None:
         for name, block in getattr(cfg, section).params.items():
             if name not in known:
                 raise PasError(f"{section}.params.{name}: no such policy (available: {', '.join(known)})")
-            known[name].model_validate(block)
+            _validate(section, name, block)

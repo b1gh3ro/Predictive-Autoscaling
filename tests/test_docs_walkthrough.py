@@ -70,7 +70,9 @@ def test_line_numbers_in_headings_are_right(path):
     so the numbers can be used to find the lines in an editor."""
     rel = str(path.relative_to(ROOT))
     source = path.read_text().splitlines()
-    for m in _CHUNK.finditer(_sections()[rel]):
+    sections = _sections()
+    assert rel in sections, f"no section '## `{rel}`' in docs/walkthrough/*.md"
+    for m in _CHUNK.finditer(sections[rel]):
         a = int(m.group(1))
         b = int(m.group(2) or a)
         shown = _nonblank(line for block in _CODE.findall(m.group(3)) for line in block.splitlines())

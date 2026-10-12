@@ -55,8 +55,9 @@ def ttft_or_giveup(r: dict) -> float | None:
 
 
 async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
-                      concurrency: int, min_s: float, max_s: float, min_requests: int, **tags) -> list[dict]:
-    """`concurrency` clients send back-to-back requests.
+                      concurrency: int, min_s: float, max_s: float, min_requests: int, *,
+                      timeout_s: float, **tags) -> list[dict]:
+    """`concurrency` clients send back-to-back requests (`timeout_s`: experiment.request_timeout_s).
 
     Clients keep starting new requests while the step is younger than `min_s`
     or fewer than `min_requests` have been started, but never after `max_s`.
@@ -80,7 +81,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
             res = await stream_completion(client, url, backend, next(prompt_iter), max_tokens)
             records.append(record(res, sent, client=i, **tags))
 
-    async with no_reuse_client() as client:
+    async with no_reuse_client(timeout_s) as client:
         await asyncio.gather(*(worker(client, i) for i in range(concurrency)))
     return records
 
@@ -122,7 +123,7 @@ def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> li
     return [Planned(t, next(prompt_iter), max_tokens) for t in arrivals]
 
 
-async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
+async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], *, timeout_s: float,
                     on_record: Callable[[dict], None] | None = None, **tags) -> list[dict]:
     """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
@@ -150,7 +151,7 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
         if on_record:
             on_record(rec)
 
-    async with no_reuse_client() as client:
+    async with no_reuse_client(timeout_s) as client:
         tasks = []
         for p in plan:
             await asyncio.sleep(max(0.0, t0 + p.offset - time.monotonic()))

@@ -10,7 +10,7 @@ from pas.util import PasError
 def test_wait_idle_treats_missing_data_as_busy(monkeypatch, no_sleep):
     values = iter([None, None, 0, 0, 0, 0, 0, 0, 0, 0])   # no data at first, then idle
     monkeypatch.setattr(ops.Prometheus, "query_scalar", lambda self, q: next(values))
-    monkeypatch.setattr(ops.time, "monotonic", iter(range(100)).__next__)
+    monkeypatch.setattr("pas.util.time.monotonic", iter(range(100)).__next__)   # one fake clock for both modules
     assert ops.wait_idle(load_config(sets=["cluster.scrape_interval_s=2"]), timeout_s=1000)
     monkeypatch.setattr(ops.Prometheus, "query_scalar", lambda self, q: None)
     monkeypatch.setattr("pas.util.time.monotonic", iter(range(0, 10_000, 100)).__next__)
@@ -36,6 +36,19 @@ def test_prepare_replicas_runs_the_steps_in_order_and_fails_loudly(cfg, monkeypa
     calls.clear()
     ops.prepare_replicas(cfg, 1, scraped=False, idle=False)
     assert calls == ["apply", "scale 1"]
+
+
+def test_a_failing_restore_never_hides_the_measurements_own_error(monkeypatch, capsys):
+    def broken_restore():
+        raise RuntimeError("cluster is gone")
+
+    monkeypatch.setattr(ops, "restore_base_config", broken_restore)
+    monkeypatch.setattr(ops.sys.stdout, "reconfigure", lambda **k: None, raising=False)
+    with pytest.raises(ValueError, match="the real problem"), ops.measurement_session():
+        raise ValueError("the real problem")
+    assert "could not restore" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="cluster is gone"), ops.measurement_session():
+        pass   # measurement fine: a failing restore is the error
 
 
 def test_measurement_session_restores_the_cluster_even_after_a_crash(monkeypatch):

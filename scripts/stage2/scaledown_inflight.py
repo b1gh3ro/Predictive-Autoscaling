@@ -21,6 +21,7 @@ from pas.config import load_config, server_url
 from pas.deploy.monitoring import replica_queries
 from pas.deploy.ops import measurement_session, prepare_replicas, scale
 from pas.prom import Prometheus
+from pas.results import require_ac_power
 
 N, TOKENS = 6, 400
 START, END = 3, 1        # replicas before / after the scale-down
@@ -29,6 +30,7 @@ SCALE_AT_S = 4           # seconds after the requests start
 
 async def main() -> None:
     cfg = load_config(sets=sys.argv[1:])
+    require_ac_power(cfg)
     backend = get_backend(cfg)
     prom = Prometheus(cfg)
     q = replica_queries(cfg)
@@ -38,7 +40,7 @@ async def main() -> None:
     prepare_replicas(cfg, START)
 
     t0 = time.perf_counter()
-    async with no_reuse_client() as client:   # new connection per request: spread over the pods
+    async with no_reuse_client(cfg.experiment.request_timeout_s) as client:   # new connection per request: spread over the pods
         tasks = [asyncio.create_task(stream_completion(client, url, backend, f"Request {i}: a long story.", TOKENS))
                  for i in range(N)]
         await asyncio.sleep(SCALE_AT_S)

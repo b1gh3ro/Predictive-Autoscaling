@@ -225,7 +225,7 @@ def dashboard(cfg: Config) -> dict:
     ])
     return {
         "uid": DASHBOARD_UID, "title": "LLM serving (pas)", "schemaVersion": 39, "editable": True,
-        "time": {"from": "now-15m", "to": "now"}, "refresh": "5s",
+        "time": {"from": "now-15m", "to": "now"}, "refresh": f"{cfg.cluster.scrape_interval_s:g}s",
         "panels": panels, "tags": ["pas"],
     }
 

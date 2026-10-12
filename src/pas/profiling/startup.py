@@ -22,7 +22,7 @@ left out of the statistics.
 Phases, in order (each is the time from the previous boundary):
   api               scale command -> pod object exists
   scheduling        -> pod assigned to a node (resources reserved: cost starts)
-  init (emulated)   -> init container done (only with emulated_startup_delay_s)
+  init_emulated_delay -> init container done (only with emulated_startup_delay_s)
   container_start   -> server process prints its first log line
   <backend phases>  -> each startup_log_marker (e.g. runtime_init, weights_load, ...)
   ready_detection   -> Kubernetes marks the pod Ready (readiness probe every 1 s)
@@ -50,9 +50,6 @@ from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.stats import fmt_summary, summarize
 from pas.util import PasError, Stamp, now, run
-
-MAX_CLOCK_JUMP_S = 0.02   # wall-vs-monotonic drift above this within a run = the wall clock jumped
-
 
 def _conditions(pod: dict) -> dict[str, str]:
     return {c["type"]: c["status"] for c in pod["status"].get("conditions", [])}
@@ -114,7 +111,7 @@ def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[st
 async def _probe(url: str, cfg: Config, prompt: str) -> tuple[Stamp, dict]:
     """Send one request; return (time of sending, result dict)."""
     backend = get_backend(cfg)
-    async with no_reuse_client() as client:
+    async with no_reuse_client(cfg.experiment.request_timeout_s) as client:
         sent = now()
         res = await stream_completion(client, url, backend, prompt, cfg.profiling.startup.probe_output_tokens)
     if not res.ok:
@@ -168,7 +165,7 @@ def _one_run(cfg: Config, watcher: PodWatcher, prompts: list[str], condition: st
     phases = _phases(t, logs, markers, t["ready"] + first["ttft_s"])
     offsets = [x.offset for x in (start, *stamps, sent1, sent2, now())]
     clock_jump = max(offsets) - min(offsets)
-    return {"run": i, "pod": pod, "condition": condition, "valid": clock_jump <= MAX_CLOCK_JUMP_S,
+    return {"run": i, "pod": pod, "condition": condition, "valid": clock_jump <= sp.max_clock_jump_s,
             "clock_jump_s": clock_jump, "phases_s": phases,
             "events": t, "log_times": logs,
             "probe_gap_s": sent1.wall - t["ready"],   # our own delay between Ready and sending

@@ -93,6 +93,11 @@ def test_bad_policy_params_fail_at_load(override):
         load_config(sets=[override])
 
 
+def test_bad_policy_params_name_their_place_in_the_config():
+    with pytest.raises(PasError, match=r"request_action\.params\.drain: timeout_s"):
+        load_config(sets=["request_action.params.drain.timeout_s=0"])
+
+
 def test_unimplemented_policy_fails_at_load():
     with pytest.raises(PasError, match="not implemented"):
         load_config(sets=["request_action.policy=migrate"])

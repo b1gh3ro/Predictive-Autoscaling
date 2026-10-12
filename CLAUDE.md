@@ -1,8 +1,8 @@
 # Working on this repo
 
 ## Orientation
-- Research testbed for elastic LLM serving: measure where GPU-hours are wasted and where SLO violations come from when LLM servers are autoscaled. Read `docs/ONBOARDING.md` first (one page: model, map, rules, recipes), then `docs/GUIDE.md` (goals, plan, status, architecture, findings), then `NOTES.md` (lab notebook, every measurement with conditions).
-- Plan: Phase 1 (laptop testbed, stages 1–7) → Phase 2 (GPUs, vLLM) → Phase 3 (workloads, baselines, simulator) → Phase 4 (waste decomposition study). Current status is in `docs/GUIDE.md` §2; keep that table updated.
+- Research testbed for elastic LLM serving: measure where GPU-hours are wasted and where SLO violations come from when LLM servers are autoscaled. Read `docs/GUIDE.md` (goals, status, findings, laptop limits), then `docs/ONBOARDING.md` (code map, rules, recipes), then `NOTES.md` (lab notebook; key findings at the top, every measurement with conditions).
+- Plan: Phase 1 (laptop testbed, stages 1–7) → simulator with GPU-like replicas (pulled forward, after Stage 5) → Phase 2 (GPUs, vLLM; calibrate the simulator) → Phase 3 (workloads, baselines) → Phase 4 (waste decomposition study). Current status is in `docs/GUIDE.md` §2; keep that table updated. Simulated results are always labelled as simulated.
 - Every line of code is explained in `docs/walkthrough/` (start at `00-index.md`).
 
 ## How to work with the user
@@ -12,8 +12,8 @@
 
 ## Engineering rules
 - Real model servers only, never mocks, for measurements. Pin images and models; save the resolved config with every result.
-- DRY, one source of truth per fact: default values live only in `configs/base.yaml` (the pydantic schema has types and constraints only); server-specific metric names only in `backend.metric_map`; launch settings only in `container_spec()`; shell commands go through `pas.util.run`; polling through `pas.util.wait_until`; Prometheus access through `pas.prom.Prometheus`; user-facing errors are `PasError`.
-- Fail loudly: every settings block gets a strict schema (`extra="forbid"`), like backend `Params` and `DrainParams`.
+- DRY, one source of truth per fact (table in `docs/walkthrough/00-index.md`): every setting that can change a result lives only in `configs/base.yaml` (the pydantic schema has types and constraints only; purely operational waits, such as how long to wait for a rollout, are named defaults in `deploy/ops.py`); policies and their settings only in `pas.plugins` (`POLICIES`, read with `plugins.params`); server-specific metric names only in `backend.metric_map`; launch settings only in `container_spec()`; replica preparation through `pas.deploy.ops.prepare_replicas`, scripts that change the cluster wrapped in `ops.measurement_session`; shell commands through `pas.util.run`; polling through `pas.util.wait_until`; Prometheus access through `pas.prom.Prometheus`; user-facing errors are `PasError`.
+- Fail loudly: every settings block gets a strict schema (`extra="forbid"`), like backend `Params` and the policy schemas in `plugins.py`.
 - Measurement hygiene: laptop plugged in ("Best performance" power mode); wait 2 scrape intervals before reading Prometheus counters; repeat measurements and report spread.
 - Never run state-changing kubectl/kind/helm commands against any context other than `kind-pas` (always pass `--context`).
 

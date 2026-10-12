@@ -100,7 +100,9 @@ def file_sha256(path: Path) -> str:
 
 
 def _git(*args: str) -> str:
-    return run(["git", "-C", str(REPO_ROOT), *args], echo=False, capture=True, check=False).stdout.strip()
+    # Only trailing newlines are removed: `git status --porcelain` lines start with a
+    # meaningful space (" M file" = modified, not staged), which strip() would eat.
+    return run(["git", "-C", str(REPO_ROOT), *args], echo=False, capture=True, check=False).stdout.rstrip("\n")
 
 
 # Files whose changes can change a measurement. Docs and notes don't count.
@@ -117,7 +119,8 @@ def code_state() -> dict:
     Re-reading git for every results folder would then record code the
     process isn't running (this happened in the Stage 4 measurement; NOTES.md).
     """
-    changed = [line[3:] for line in _git("status", "--porcelain").splitlines()]
+    # -z: entries end with NUL and paths are never quoted; each entry is "XY path".
+    changed = [entry[3:] for entry in _git("status", "--porcelain", "-z").split("\0") if len(entry) > 3]
     return {"git_commit": _git("rev-parse", "HEAD"),
             # Uncommitted code changes mean the commit alone does not reproduce this run.
             "git_dirty": any(path.startswith(CODE_PATHS) for path in changed)}

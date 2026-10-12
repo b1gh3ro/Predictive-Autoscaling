@@ -5,6 +5,9 @@ Afterwards, per-pod generated-token counters are read from Prometheus.
 Reproduces the Stage 2 findings in NOTES.md (uneven 3/3/6 spread; TPOT vs
 concurrency when run against a single pod).
 
+Uses the replicas as they are (scale by hand first, e.g. to 3) and changes
+nothing in the cluster, so unlike the other scripts it needs no cleanup.
+
 Usage (cluster up):  uv run python scripts/stage2/load_spread.py [N]
 """
 
@@ -18,6 +21,7 @@ from pas.backends.base import Metric
 from pas.client import no_reuse_client, stream_completion
 from pas.config import load_config, server_url
 from pas.prom import Prometheus, namespace_selector
+from pas.results import require_ac_power
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 TOKENS = 64
@@ -25,6 +29,7 @@ TOKENS = 64
 
 async def main() -> None:
     cfg = load_config()
+    require_ac_power(cfg)   # its TTFT/TPOT numbers are findings (NOTES.md, Stage 2)
     backend = get_backend(cfg)
     prom = Prometheus(cfg)
     gen = backend.metric_map[Metric.GENERATION_TOKENS_TOTAL]
@@ -36,7 +41,7 @@ async def main() -> None:
     await asyncio.sleep(prom.settle_s)
     before = prom.query_by(per_pod, "pod")
     t0 = time.perf_counter()
-    async with no_reuse_client() as client:   # new connection per request: the Service picks a pod for each
+    async with no_reuse_client(cfg.experiment.request_timeout_s) as client:   # new connection per request: the Service picks a pod for each
         res = await asyncio.gather(*(stream_completion(client, url, backend, f"Request {i}: tell me a story.", TOKENS)
                                      for i in range(N)))
     wall = time.perf_counter() - t0

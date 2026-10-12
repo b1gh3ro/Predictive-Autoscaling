@@ -32,23 +32,30 @@ class Prometheus:
     def _get(self, path: str, params: dict) -> dict:
         r = httpx.get(self.base + path, params=params, timeout=self.timeout_s)
         r.raise_for_status()
-        body = r.json()
+        try:
+            body = r.json()
+        except ValueError as e:   # not JSON (e.g. a proxy error page): same handling as an HTTP error
+            raise httpx.HTTPError(f"Prometheus returned no JSON: {e}") from e
         if body.get("status") != "success":
             raise httpx.HTTPError(f"Prometheus error: {body.get('error')}")
         return body["data"]
 
-    def query(self, promql: str) -> list[tuple[dict[str, str], float]]:
-        """Evaluate an instant query -> [(labels, value), ...]. Empty list = no matching series."""
-        result = self._get("/api/v1/query", {"query": promql})["result"]
+    def query(self, promql: str, at: float | None = None) -> list[tuple[dict[str, str], float]]:
+        """Evaluate an instant query -> [(labels, value), ...]. Empty list = no matching series.
+
+        `at`: evaluate as of this Unix time instead of now (e.g. the end of a past run).
+        """
+        params = {"query": promql} if at is None else {"query": promql, "time": at}
+        result = self._get("/api/v1/query", params)["result"]
         return [(s["metric"], float(s["value"][1])) for s in result]
 
-    def query_by(self, promql: str, label: str) -> dict[str, float]:
+    def query_by(self, promql: str, label: str, at: float | None = None) -> dict[str, float]:
         """Instant query keyed by one label, e.g. query_by('sum by (pod) (...)', 'pod')."""
-        return {labels.get(label, ""): v for labels, v in self.query(promql)}
+        return {labels.get(label, ""): v for labels, v in self.query(promql, at)}
 
-    def query_scalar(self, promql: str) -> float | None:
+    def query_scalar(self, promql: str, at: float | None = None) -> float | None:
         """Instant query expected to return one series (e.g. a sum). None if there is none."""
-        result = self.query(promql)
+        result = self.query(promql, at)
         return result[0][1] if result else None
 
     def targets(self, scrape_pool_prefix: str) -> dict[str, str]:

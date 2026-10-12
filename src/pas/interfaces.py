@@ -10,7 +10,7 @@ These four interfaces are where the later architectural work plugs in:
 DESIGN RULE (important for months 5+): every policy is a pure function of an
 `Observation` snapshot. It never calls Kubernetes, Prometheus or a simulator
 itself. Two "environments" build Observations and apply decisions: the real
-cluster driver and the discrete-event simulator (Phase 3). That is how the
+cluster driver and the discrete-event simulator (after Stage 5). That is how the
 SAME policy code runs in both. If a policy needs a new signal (for example
 per-request remaining tokens), add it to Observation and fill it in both
 environments. Do not reach around the interface.

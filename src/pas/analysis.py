@@ -89,8 +89,10 @@ def run_row(run: dict, max_lag_s: float) -> dict:
         "tpot_p50_s": tpot.get("p50"), "tpot_p95_s": tpot.get("p95"),
         "replica_seconds": s["replica_seconds"],
         "goodput_req_per_s": s["goodput_req_per_s"],
-        # Placement balance: most / fewest requests on one pod (1.0 = perfectly even).
-        "pod_imbalance": (max(pods.values()) / min(pods.values())) if len(pods) > 1 else 1.0,
+        # Placement balance: the busiest pod's requests / an even share (1.0 = perfectly even).
+        # Against an even share, not the least-busy pod: a pod that served nothing doesn't
+        # appear in requests_per_pod at all, and must still count as imbalance.
+        "pod_imbalance": max(pods.values()) / (sum(pods.values()) / s["replicas"]) if pods else None,
         "lag_p95_s": s["lag_s"].get("p95"),
         "generator_lagging": s["generator_lagging"],
     }
@@ -175,7 +177,8 @@ def plot(runs: list[dict], rows: list[dict], out_dir: Path) -> list[Path]:
     for r in rows:
         ax.scatter(r["replica_seconds"], 100 * r["slo_attainment"], s=64, color=SERIES[0], zorder=3,
                    edgecolors=SURFACE, linewidths=2)
-        ax.annotate(f"{r['replicas']}", (r["replica_seconds"], 100 * r["slo_attainment"]),
+    for g in by_setting(rows):   # one label per replica count (its runs overlap), at their mean
+        ax.annotate(f"{g['replicas']}", (g["replica_seconds_mean"], 100 * g["slo_attainment_mean"]),
                     textcoords="offset points", xytext=(8, -3), color=INK, fontsize=9)
     ax.set_ylim(0, 105)
     _style(ax, "Cost vs SLO attainment (labels: replicas)", "cost (replica-seconds)", "requests meeting the SLO (%)")
@@ -197,7 +200,7 @@ def plot(runs: list[dict], rows: list[dict], out_dir: Path) -> list[Path]:
         ax.step(vals, ys, where="post", color=SERIES[i], linewidth=2, label=f"{n} replica{'s' * (n > 1)}")
     ax.set_xscale("log")
     ax.set_ylim(0, 1.02)
-    ax.legend(frameon=False, labelcolor=INK, fontsize=9, loc="lower right")
+    ax.legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper left")   # curves crowd the lower right
     _style(ax, "Time to first token (failures at give-up time)", "TTFT (s, log scale)", "fraction of requests")
     save(fig, "ttft_cdf.png")
     return paths

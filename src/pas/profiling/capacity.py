@@ -63,8 +63,8 @@ def _meets_slo(slo: SloModel, input_tokens: int, entry: dict) -> bool:
 def judge_capacity(cfg: Config, mixes: dict) -> dict:
     """(Re)compute `meets_slo` and `max_rate_meeting_slo` for every shape under the configured SLO.
 
-    The profile keeps the raw percentiles, so changing the SLO never requires
-    re-measuring: this recomputes the verdicts from stored numbers. Usable
+    The profile keeps the raw percentiles, so the verdicts can be recomputed
+    from stored numbers under a new SLO without re-measuring. Usable
     capacity = the highest rate such that it and every lower rate met the SLO
     (conservative: a lucky pass above an unlucky fail doesn't count), and never
     more than the closed-loop maximum: above it the queue grows without bound,
@@ -93,8 +93,9 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
     backend = get_backend(cfg)
     url = server_url(cfg, target)
     if target == "cluster":
-        # Exactly one replica: the Service then has a single backend. Not waiting for
-        # Prometheus: this profile is measured entirely on the client side.
+        # Exactly one replica: the Service then has a single backend. The profile itself is
+        # measured on the client side, but the idle check (no leftover requests) reads
+        # Prometheus, so it also waits until the replica is being scraped.
         prepare_replicas(cfg, 1, scraped=False)
     require_healthy(cfg, url, "for --target local run: uv run pas serve")
     min_n = cp.min_requests_per_step
@@ -118,11 +119,12 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
 
     def reference(label: str) -> dict:
         mix = tuple(cp.mixes[0])
-        step = run_step("reference", mix, closed_loop(url, backend, prompts[mix], mix[1], 1, *limits), when=label)
+        step = run_step("reference", mix, closed_loop(url, backend, prompts[mix], mix[1], 1, *limits, timeout_s=timeout), when=label)
         print(step_line(f"reference ({label})", step))
         return step
 
     limits = (cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)   # closed-loop step length rules
+    timeout = cfg.experiment.request_timeout_s
     ref_start = reference("start")
     results = {}
     for i, o in cp.mixes:
@@ -130,7 +132,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         print(f"\nmix: {i} input tokens, {o} output tokens")
         closed = []
         for c in cp.concurrency:
-            step = run_step("closed", mix, closed_loop(url, backend, prompts[mix], o, c, *limits), concurrency=c)
+            step = run_step("closed", mix, closed_loop(url, backend, prompts[mix], o, c, *limits, timeout_s=timeout), concurrency=c)
             print(step_line(f"closed, concurrency {c}", step))
             closed.append({"concurrency": c, **compact_step(step, min_n)})
         best = max((s.get("req_per_s", 0) for s in closed), default=0)
@@ -143,7 +145,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
             # At least min_requests_per_step arrivals and min_step_s seconds, at most max_step_s.
             arrivals = poisson_arrivals(rate, cfg.experiment.seed, min_s=cp.min_step_s, max_s=cp.max_step_s,
                                         min_count=cp.min_requests_per_step)
-            step = run_step("open", mix, open_loop(url, backend, same_shape(arrivals, prompts[mix], o)),
+            step = run_step("open", mix, open_loop(url, backend, same_shape(arrivals, prompts[mix], o), timeout_s=timeout),
                             rate_per_s=rate, fraction_of_best=f)
             entry = {"rate_per_s": round(rate, 3), "fraction_of_best": f, **compact_step(step, min_n)}
             ok = _meets_slo(slo, i, entry)

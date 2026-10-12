@@ -35,11 +35,17 @@ def test_rows_are_recomputed_from_the_records(tmp_path, record):
     # Machine at 125% -> limit 1.0 / 1.25 = 0.8 s: only the 0.5 s request still passes.
     assert row["slo_attainment_machine_adjusted"] == pytest.approx(0.25)
     assert row["ttft_p99_s"] > 290                       # the timeout is in the tail, not hidden
-    assert row["pod_imbalance"] == pytest.approx(2.0)    # pod a served 2, pod b served 1
+    assert row["pod_imbalance"] == pytest.approx(4 / 3)  # pod a served 2 of 3: 1.33x an even share (1.5)
     row2 = analysis.run_row(analysis.load_run(_write_run(tmp_path, "r2", 2, [record(ttft=0.5)] * 4)), max_lag_s=0.1)
     g = analysis.by_setting([row, row2])
     assert len(g) == 1 and g[0]["runs"] == 2 and g[0]["slo_attainment_spread"] == pytest.approx(0.5)
     assert g[0]["machine_ratio_mean"] == pytest.approx(1.25)   # the run without a session check is skipped
+
+
+def test_a_pod_that_served_nothing_counts_as_imbalance(tmp_path, record):
+    recs = [record(pod="a")] * 4                        # 2 replicas, but only pod a ever answered
+    row = analysis.run_row(analysis.load_run(_write_run(tmp_path, "r", 2, recs)), max_lag_s=0.1)
+    assert row["pod_imbalance"] == pytest.approx(2.0)  # busiest pod got twice an even share
 
 
 def test_a_run_where_every_request_failed(tmp_path, record):

@@ -31,7 +31,8 @@ def session_check(cfg: Config, url: str) -> dict:
     prompts = PromptFactory(url, backend, cfg.experiment.seed).make_many(ref["input_tokens"], cp.min_requests_per_step)
     print(f"session check: reference shape {ref['input_tokens']}/{ref['output_tokens']} tokens, one request at a time ...")
     step = step_summary(asyncio.run(closed_loop(url, backend, prompts, ref["output_tokens"], 1,
-                                                cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)),
+                                                cp.min_step_s, cp.max_step_s, cp.min_requests_per_step,
+                                                timeout_s=cfg.experiment.request_timeout_s)),
                         cfg.experiment.max_generator_lag_s)
     if not step["ok"]:
         raise PasError("session check: every reference request failed")

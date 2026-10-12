@@ -20,9 +20,6 @@ import httpx
 
 from pas.backends.base import ModelServerBackend
 
-REQUEST_TIMEOUT_S = 300   # one request may legitimately take minutes (long outputs on CPU)
-
-
 @dataclass
 class RequestResult:
     ok: bool
@@ -99,10 +96,13 @@ async def stream_completion(
     return res
 
 
-_TIMEOUT = httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)
+def _timeout(read_timeout_s: float) -> httpx.Timeout:
+    # A read timeout: the request is given up when no data arrives for this long
+    # (config experiment.request_timeout_s). Connecting must succeed within 5 s.
+    return httpx.Timeout(read_timeout_s, connect=5)
 
 
-def no_reuse_client() -> httpx.AsyncClient:
+def no_reuse_client(timeout_s: float) -> httpx.AsyncClient:
     """An HTTP client that opens a NEW connection for every request (for load).
 
     Behind a Kubernetes Service, kube-proxy chooses a pod per *connection*, so
@@ -111,11 +111,12 @@ def no_reuse_client() -> httpx.AsyncClient:
     Build one client per load run and share it: constructing a client costs
     ~20 ms of CPU, which used to block every other request in flight.
     """
-    return httpx.AsyncClient(timeout=_TIMEOUT, limits=httpx.Limits(max_keepalive_connections=0))
+    return httpx.AsyncClient(timeout=_timeout(timeout_s), limits=httpx.Limits(max_keepalive_connections=0))
 
 
-def single_connection_client() -> httpx.AsyncClient:
+def single_connection_client(timeout_s: float) -> httpx.AsyncClient:
     """An HTTP client that sends everything over ONE connection, so (behind a
     Service) every call reaches the same pod. `pas smoke` uses it to read that
     pod's metrics before and after its request."""
-    return httpx.AsyncClient(timeout=_TIMEOUT, limits=httpx.Limits(max_connections=1, max_keepalive_connections=1))
+    return httpx.AsyncClient(timeout=_timeout(timeout_s),
+                             limits=httpx.Limits(max_connections=1, max_keepalive_connections=1))

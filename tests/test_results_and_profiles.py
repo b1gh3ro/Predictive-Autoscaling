@@ -28,10 +28,11 @@ def test_require_ac_power(cfg, monkeypatch):
 
 
 @pytest.mark.parametrize("status,dirty", [
-    ("?? profiles/laptop-cpu/x.yaml", False),   # measurement output
-    (" M NOTES.md\n M docs/GUIDE.md", False),   # documentation
-    (" M src/pas/cli.py", True),
-    (" M configs/base.yaml", True),
+    ("?? profiles/laptop-cpu/x.yaml\0", False),   # measurement output
+    (" M NOTES.md\0 M docs/GUIDE.md\0", False),   # documentation
+    (" M src/pas/cli.py\0", True),               # first entry starts with a space: must survive
+    (" M configs/base.yaml\0", True),
+    ("", False),
 ])
 def test_only_code_changes_make_a_run_dirty(monkeypatch, status, dirty):
     monkeypatch.setattr(results, "_git", lambda *a: status if a[0] == "status" else "abc")
@@ -40,6 +41,13 @@ def test_only_code_changes_make_a_run_dirty(monkeypatch, status, dirty):
         assert results.code_state() == {"git_commit": "abc", "git_dirty": dirty}
     finally:
         results.code_state.cache_clear()
+
+
+def test_git_output_keeps_its_leading_space(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(results, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=" M src/x.py\0\n"))
+    assert results._git("status") == " M src/x.py\0"
 
 
 def test_code_state_is_read_once_per_process(monkeypatch):

@@ -13,8 +13,8 @@ Two metric types matter for us:
   - gauge: a current value that goes up and down (queue depth, running requests).
 
 Prometheus scrapes these periodically and stores the time series. This
-parser is only for quick direct checks (smoke tests, the controller reading a
-pod directly). Unlabeled and labeled samples are summed per metric name,
+parser is only for quick direct checks of one pod (`pas smoke`; later perhaps
+a controller reading a pod directly). Unlabeled and labeled samples are summed per metric name,
 which is right for a single-model server.
 """
 

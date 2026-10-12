@@ -12,6 +12,10 @@ experiment:
   # Open-loop load: if requests leave this much later than scheduled (p95), the
   # load generator, not the server, was the bottleneck, and the step is flagged.
   max_generator_lag_s: 0.1
+  # A request is given up when no data arrives for this long (a read timeout,
+  # not a total deadline: a slow stream that keeps sending tokens may run longer).
+  # Failed requests in results are mostly these.
+  request_timeout_s: 300
 
 model:
   name: qwen2.5-0.5b-instruct
@@ -115,6 +119,7 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     probe_prompt_tokens: 16     # prompt length of the first/second request sent to each new replica
     probe_output_tokens: 16     # their output length (>= 2, so TPOT is defined)
     ready_timeout_s: 180        # a new replica not Ready within this (+ any emulated delay) is an error
+    max_clock_jump_s: 0.02      # wall-vs-monotonic drift above this within a run = the wall clock jumped: run invalid
   capacity:
     # (input tokens, output tokens) request shapes to profile.
     mixes: [[128, 128], [512, 128], [1024, 64], [128, 512]]

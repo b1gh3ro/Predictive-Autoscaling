@@ -30,6 +30,8 @@ from pas.deploy.manifests import APP_SELECTOR, DEPLOYMENT_REF, llm_manifests, sc
 from pas.prom import Prometheus, namespace_selector
 from pas.util import PasError, run, wait_until
 
+IDLE_TIMEOUT_S = 900   # leftover requests can take minutes each on the laptop (300 s client timeout)
+
 
 def kubectl(cfg: Config, *args: str) -> list[str]:
     """A kubectl command pinned to this cluster's context."""
@@ -130,7 +132,7 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
     return ok
 
 
-def wait_idle(cfg: Config, timeout_s: float = 900) -> bool:
+def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
     """Wait until no model-server replica is running or queueing any request (via Prometheus).
 
     Leftover work from a previous run (e.g. requests whose client already timed
@@ -167,7 +169,7 @@ def prepare_replicas(cfg: Config, replicas: int, *, scraped: bool = True, idle: 
     if scraped and not wait_for_scrape_targets(cfg):
         raise PasError("Prometheus is not scraping every replica; the measurement would go unrecorded")
     if idle and not wait_idle(cfg):
-        raise PasError("replicas are still busy with earlier requests after 15 minutes")
+        raise PasError(f"replicas are still busy with earlier requests after {IDLE_TIMEOUT_S / 60:g} minutes")
 
 
 def require_healthy(cfg: Config, url: str, hint: str) -> None:
@@ -207,10 +209,23 @@ def measurement_session() -> Iterator[None]:
     Line buffering: printed lines appear in a log file immediately, instead of
     in multi-kilobyte blocks (the log otherwise looks stuck for minutes).
     Restoring in `finally` means a crash never leaves e.g. 4 replicas holding 16 CPUs.
+    If the restore itself fails while the measurement already failed (e.g. the
+    cluster is gone), it is reported as a warning so the original error stays
+    the one you see. It restores configs/base.yaml as is: a script that
+    overrides cluster.name or cluster.namespace must clean up that cluster itself.
     """
     sys.stdout.reconfigure(line_buffering=True)
+    failed = False
     try:
         yield
+    except BaseException:
+        failed = True
+        raise
     finally:
-        restore_base_config()
-        print("cluster restored to the base config")
+        try:
+            restore_base_config()
+            print("cluster restored to the base config")
+        except Exception as e:
+            if not failed:
+                raise
+            print(f"WARNING: could not restore the cluster to the base config: {e}", file=sys.stderr)

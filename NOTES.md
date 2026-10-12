@@ -3,6 +3,17 @@
 Newest entries at the bottom of each section. Record what was run, what was
 learned, and what surprised us. Numbers are single runs unless a spread is given.
 
+## Key findings so far (one line each; details in the stage sections below)
+
+1. Kubernetes' default scale-down kills in-flight requests (llama.cpp hangs on SIGTERM until SIGKILL); a drain hook saves them, but draining pods keep holding CPUs while the Deployment no longer counts them (Stage 2).
+2. A new laptop replica serves after ~2.3 s (container 0.6 s, model load 0.8 s, readiness probe ~0.6 s) vs ~50 s+ on GPUs; GPU-like startup is emulated with a configurable delay (Stage 3).
+3. CPU batching is weak: 4 concurrent requests give 1.1-1.8x the throughput of one, and one long prompt's prefill stalls everyone's decode, so long prompts fail on TPOT (Stage 3).
+4. p95 TTFT breaks at ~75-90% of a replica's maximum throughput under Poisson arrivals: queues build before a replica is "full" (Stage 3).
+5. This laptop's speed varies ~30% between sessions, 2-5% within one: compare only within a session, with a session check (Stage 3).
+6. BurstGPT is very bursty (inter-arrival CV 13 over the whole trace, 3-5.4 in the 20-minute windows used); its timestamps are whole seconds and must be spread within the second (Stage 4).
+7. **On the laptop, more replicas barely add capacity: 4 replicas use 3.4x the CPU of 1 but generate only 1.26-1.34x the tokens** (server-side counters, all run pairs), measured under overload. Likely cause: replicas share memory bandwidth and the 6 performance cores (not separable from these data). The laptop can validate the machinery but cannot show autoscaling gains; those need GPUs or a calibrated simulator (Stage 4).
+8. The default 20-minute window asks for ~1.7x what even 4 laptop replicas deliver, so every fixed count was overloaded: 5-11% SLO attainment; 41-57% of requests were given up after 300 s without data (Stage 4).
+
 ## Environment
 
 Detected 2026-10-04.
@@ -364,7 +375,7 @@ today 0.74 s and 34 tok/s, about 30% slower, while drift *within* each run was 2
 separable from the data): Windows power plan "Balanced" rather than "Best performance" (not visible to our
 battery check), Grafana using ~18% of a CPU in the background, a documentation agent briefly running at the
 start of today's run, thermal state. **Consequences for Stage 5:** compare policies only within one session,
-interleaved (A, B, A, B), with a reference step at the start of every experiment that is checked against the
+interleaved (A, B, A, B; Stage 4 used ABBA), with a reference step at the start of every experiment that is checked against the
 profile; never compare numbers measured on different days.
 
 ### 2026-10-09: decisions after Stage 3 (made by the user)
@@ -375,7 +386,7 @@ profile; never compare numbers measured on different days.
    Phase 2 measured value), results labelled. Doubles experiment time; needed because laptop startup
    (~2.3 s) hides scale-up lateness.
 
-## Stage 4 — trace replay at fixed replica counts (2026-10-09, code done; measurement pending AC power)
+## Stage 4 — trace replay at fixed replica counts (2026-10-09 to 2026-10-12)
 
 **Built:** `pas fetch-trace` (BurstGPT_1.csv, 52 MB, v2.0 release), `pas trace stats`,
 `pas replay [--session-check]`; `src/pas/slo.py` (length-scaled SLOs), `src/pas/trace.py` (window, filters,
@@ -423,7 +434,7 @@ Session check on battery: **78%** of the profile's reference throughput (flagged
 
 ### Open questions this raised
 - When a client times out, does llama.cpp stop working on the abandoned request? If not, that's wasted work
-  (a waste category for Phase 4). Check in Stage 5.
+  (a waste category for Phase 4). Answered in the Stage 4 results below: generation stops, some prefill is wasted.
 - Saved configs from older runs no longer validate against the current schema (fields were added); a run is
   reproduced from its config *plus* the git commit in `environment.json`, which is how it was designed. A
   config-upgrade step may be worth adding if this becomes common.
@@ -462,3 +473,71 @@ Also produced by parallel agents: `docs/design/stage5-autoscalers.md` (KEDA on r
 main baseline, HPA-CPU as the naive one, both native; cost from pod lifecycle; `pas experiment run`) and
 `docs/design/phase2-gpu-checklist.md` (cluster fact-finding script, vLLM metric names, vLLM likely aborts
 in-flight requests on SIGTERM by default (`--shutdown-timeout` 0), startup markers, pod-identity options).
+
+### 2026-10-11/12: Stage 4 results (8 replays, ABBA order 1,2,3,4,4,3,2,1, one session, AC)
+Default window (BurstGPT_1 from 2406000 s, 1200 s, 603 requests, mean 0.50 req/s, peak 1.6 req/s over 10 s),
+requests spread within their second, scaled SLO (TTFT ≤ 5 × idle TTFT, TPOT ≤ 100 ms). A request is given up
+after 300 s **without data** (a read timeout, not a total deadline: successful requests reached TTFT 322 s and
+end-to-end 650 s). Code: commit 1e06c41 (see "provenance" below).
+Data: `results/20261011-1440..1711_replay_stage4`; `pas analyze` output and the server-side numbers
+(`scripts/stage4/server_side.py`, averages over each replay) are copied to `docs/figures/stage4/`.
+Session checks: 121-130% of the profile's reference throughput (a fast session; all runs alike).
+
+| Replicas | SLO attainment (2 runs) | Given up (of 603) | Replica-seconds | CPU cores used (avg) | Generated tok/s (server) | Median TPOT (successful) |
+|---|---|---|---|---|---|---|
+| 1 | 5.3%, 5.0% | 341, 346 | 1,205 | 3.84, 3.89 | 20.6, 19.8 | 76, 72 ms |
+| 2 | 8.8%, 8.6% | 280, 301 | 2,411 | 7.15, 6.99 | 25.9, 22.4 | 115, 93 ms |
+| 3 | 8.6%, 10.6% | 270, 276 | 3,617 | 10.08, 10.11 | 25.6, 26.1 | 128, 117 ms |
+| 4 | 9.5%, 10.3% | 250, 259 | 4,823 | 13.02, 13.11 | 26.2, 26.1 | 184, 145 ms |
+
+- **More replicas added little capacity on this laptop.** 4 replicas used 3.4x the CPU of 1 but the servers
+  generated only 1.26-1.34x the tokens (all four 1-vs-4 run pairs; server counters agree with the client within
+  1%). Per-request TPOT got worse as replicas were added: the replicas slow each other down. Likely causes,
+  which these data can't separate: shared memory bandwidth, and 16 busy threads exceeding the 6 performance
+  cores (12 threads), spilling onto hyperthreads and efficiency cores. (Weak batching inside one replica,
+  Stage 3, suggests compute matters too; a single-replica thread-count sweep would tell more.)
+- **Every count was overloaded,** so these are capacity-under-overload numbers, with a caveat: the mix of
+  requests that completed differs by replica count, and some work went to requests that were later given up.
+  The window asks for ~302 prompt + 43 output tokens/s; 4 replicas delivered roughly 58% of it, 1 replica 40%.
+  41-57% of requests were given up (mean 48%) and median TTFT including them is the 300 s limit at every
+  count. A window where replica count matters on the laptop must sit between those levels
+  (`trace.rate_scale` ≈ 0.4-0.5), a narrow band; an unsaturated rerun would confirm the capacity ratio.
+- **What the replica count changed is small and mostly 1 → 2.** Attainment means: 5.1, 8.7, 9.6, 9.9%. The two
+  passes per count differ by 0.2-2.0 points, so beyond 2 replicas the differences are within run-to-run spread
+  (n = 2 per count).
+- **Machine-adjusted attainment** (TTFT limits divided by the session ratio) moves results by ≤ 0.5 points:
+  almost every failure is a give-up, far beyond any limit.
+- **Work for abandoned requests:** server-side generated tokens exceed those received by clients by < 1%, so
+  llama.cpp stops generating when a client gives up. But 8-20% of the prompt tokens the servers processed
+  belonged to requests that were later given up (20% with 1 replica, 8-9% with 4). A waste category to
+  measure properly on vLLM.
+- **Placement:** busiest pod / even share up to 1.17 (connection-level balancing; `pas analyze`).
+- **Provenance slip:** all 8 replays ran the code of commit 1e06c41 (Python loads code at start); the 7 later
+  results folders record 1b2272d/clean because commits were made during the run and `environment.json` re-read
+  git per folder. Fixed: git state is now read once per process, and only code paths count as dirty.
+
+**Consequence (decided with the user 2026-10-12):** Stage 5 autoscalers still run on the laptop, to prove the
+control loop, cost accounting and drain behaviour end to end, with windows sized for the laptop and gains
+labelled "machinery only". Then a discrete-event simulator (pulled forward from Phase 3) runs the same policy
+code with GPU-like replicas; it is first validated by predicting these laptop results.
+
+### 2026-10-12: maintainability refactor (no behaviour change)
+Branch `refactor`, merged after this entry. Policy settings moved to a registry (`plugins.py`; keys are now
+`<section>.params.<policy>.*`, e.g. `autoscaler.params.static.replicas`, `request_action.params.drain.timeout_s`);
+replica operations to `deploy/ops.py` (`prepare_replicas`, `measurement_session`) and `deploy/kube.py`; the
+session check to `profiling/session.py`; leftover constants to `configs/base.yaml`; `SloModel` can be rebuilt
+from a run's `slo.json`, so `pas analyze` judges every run against its own SLO; tests reorganized by module
+(113 test functions, 221 test cases with the walkthrough check); walkthrough rewritten more compactly. Bugs found and fixed on the way: `pas analyze` crashed when
+every request of a run failed; the provenance slip above; one `kubectl` call bypassed `util.run`. Checked on
+the cluster after the refactor: smoke test OK; a 60 s replay ran end to end (results then deleted).
+Older results folders' `config.yaml` use the old keys (reproduce them with the commit in `environment.json`).
+An independent audit agent then checked every document against the code and data; fixed: committed analysis
+output predated a code change (regenerated); the "300 s timeout" is a read timeout (no data for 300 s), not a
+total deadline (now `experiment.request_timeout_s` in the config, saved with every result; the startup
+clock-jump limit moved to `profiling.startup.max_clock_jump_s` too); server-side numbers that had been read by
+hand are now computed and saved by `scripts/stage4/server_side.py` (averaged over each replay, which changed
+"4x the CPU, 1.36x the tokens" from a mid-replay snapshot into 3.4x and 1.26-1.34x); the cause of the poor
+scaling is stated as likely, not proven; `pod_imbalance` now divides by an even share (a pod that served
+nothing used to be invisible); a git-status parsing bug could record code edits as clean; Stage 2 scripts
+check for AC power. Checked on the cluster afterwards: smoke test, session check, 60 s replay (rate_scale 0.3,
+1 replica: 12/12 ok, 75% SLO attainment).

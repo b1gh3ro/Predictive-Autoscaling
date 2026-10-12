@@ -1,0 +1,134 @@
+[
+ {
+  "run": "20261011-144059_replay_stage4",
+  "replicas": 1,
+  "span_s": 1185.2736537456512,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-z67d6": 3.8431952997480936
+  },
+  "server_generated_tokens": 24413.94751184302,
+  "server_prompt_tokens": 185896.33576282262,
+  "client_received_tokens": 24255,
+  "client_ok_prompt_tokens": 150838,
+  "queries_evaluated_at": 1791756069.3840013,
+  "prompt_share_for_failed": 0.189,
+  "generated_beyond_client": 0.0066
+ },
+ {
+  "run": "20261011-150231_replay_stage4",
+  "replicas": 2,
+  "span_s": 1186.1456139087677,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-nsds8": 3.5069790385817896,
+   "llm-server-5dff7787c-z67d6": 3.6453351659544193
+  },
+  "server_generated_tokens": 30750.09955141739,
+  "server_prompt_tokens": 212966.65101897687,
+  "client_received_tokens": 30535,
+  "client_ok_prompt_tokens": 183835,
+  "queries_evaluated_at": 1791757361.5915773,
+  "prompt_share_for_failed": 0.137,
+  "generated_beyond_client": 0.007
+ },
+ {
+  "run": "20261011-152400_replay_stage4",
+  "replicas": 3,
+  "span_s": 1183.532809972763,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-4djx6": 3.255079364582926,
+   "llm-server-5dff7787c-vnghq": 3.3263100611587326,
+   "llm-server-5dff7787c-z67d6": 3.4953657555177298
+  },
+  "server_generated_tokens": 30293.350051310183,
+  "server_prompt_tokens": 218974.5031173959,
+  "client_received_tokens": 30108,
+  "client_ok_prompt_tokens": 196821,
+  "queries_evaluated_at": 1791758648.295992,
+  "prompt_share_for_failed": 0.101,
+  "generated_beyond_client": 0.0062
+ },
+ {
+  "run": "20261011-154531_replay_stage4",
+  "replicas": 4,
+  "span_s": 1191.7616710662842,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-gv77t": 3.1037954052684835,
+   "llm-server-5dff7787c-k9cmm": 3.3493822861015663,
+   "llm-server-5dff7787c-ng8wv": 3.3235649420876583,
+   "llm-server-5dff7787c-z67d6": 3.2420758814921236
+  },
+  "server_generated_tokens": 31176.665457565305,
+  "server_prompt_tokens": 232307.88349145273,
+  "client_received_tokens": 31000,
+  "client_ok_prompt_tokens": 214259,
+  "queries_evaluated_at": 1791759947.9672518,
+  "prompt_share_for_failed": 0.078,
+  "generated_beyond_client": 0.0057
+ },
+ {
+  "run": "20261011-160715_replay_stage4",
+  "replicas": 4,
+  "span_s": 1181.1550409793854,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-8mknf": 3.312448193367387,
+   "llm-server-5dff7787c-cc29j": 3.163360574053066,
+   "llm-server-5dff7787c-k7zq7": 3.362328956175488,
+   "llm-server-5dff7787c-z67d6": 3.2686824900731786
+  },
+  "server_generated_tokens": 30798.41283417974,
+  "server_prompt_tokens": 229249.33279079467,
+  "client_received_tokens": 30622,
+  "client_ok_prompt_tokens": 208478,
+  "queries_evaluated_at": 1791761242.028204,
+  "prompt_share_for_failed": 0.091,
+  "generated_beyond_client": 0.0058
+ },
+ {
+  "run": "20261011-162844_replay_stage4",
+  "replicas": 3,
+  "span_s": 1179.9129807949066,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-b5djc": 3.4475818089202326,
+   "llm-server-5dff7787c-qd6dv": 3.3357765869811056,
+   "llm-server-5dff7787c-z67d6": 3.3271591058840433
+  },
+  "server_generated_tokens": 30852.358788673195,
+  "server_prompt_tokens": 219732.10951788176,
+  "client_received_tokens": 30686,
+  "client_ok_prompt_tokens": 195069,
+  "queries_evaluated_at": 1791762529.3776438,
+  "prompt_share_for_failed": 0.112,
+  "generated_beyond_client": 0.0054
+ },
+ {
+  "run": "20261011-165009_replay_stage4",
+  "replicas": 2,
+  "span_s": 1179.5895926952362,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-qts8w": 3.5439888550453627,
+   "llm-server-5dff7787c-z67d6": 3.448886859683
+  },
+  "server_generated_tokens": 26405.702814115455,
+  "server_prompt_tokens": 207372.86510397718,
+  "client_received_tokens": 26301,
+  "client_ok_prompt_tokens": 179344,
+  "queries_evaluated_at": 1791763813.169028,
+  "prompt_share_for_failed": 0.135,
+  "generated_beyond_client": 0.004
+ },
+ {
+  "run": "20261011-171129_replay_stage4",
+  "replicas": 1,
+  "span_s": 1177.7171397209167,
+  "cpu_cores_per_pod": {
+   "llm-server-5dff7787c-z67d6": 3.8909913520967034
+  },
+  "server_generated_tokens": 23345.62680326583,
+  "server_prompt_tokens": 183287.87796110744,
+  "client_received_tokens": 23189,
+  "client_ok_prompt_tokens": 146696,
+  "queries_evaluated_at": 1791765091.48745,
+  "prompt_share_for_failed": 0.2,
+  "generated_beyond_client": 0.0068
+ }
+]

@@ -5,7 +5,7 @@
 It has one section per measurement (`startup`, `capacity`). Each `pas profile`
 command rewrites only its own section and records which results folder the
 numbers came from. Autoscalers (capacity per replica, startup time) and the
-Phase 3 simulator read this file. It is committed to git; the raw
+simulator read this file. It is committed to git; the raw
 per-request data in results/ is not.
 """
 

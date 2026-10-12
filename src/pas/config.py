@@ -46,6 +46,7 @@ class ExperimentCfg(_Strict):
     results_dir: str
     require_ac_power: bool
     max_generator_lag_s: float = Field(gt=0)
+    request_timeout_s: float = Field(gt=0)
 
 
 class ModelCfg(_Strict):
@@ -141,6 +142,7 @@ class StartupProfilingCfg(_Strict):
     probe_prompt_tokens: int = Field(ge=1)
     probe_output_tokens: int = Field(ge=2)   # >= 2 so TPOT is defined
     ready_timeout_s: float = Field(gt=0)
+    max_clock_jump_s: float = Field(gt=0)
 
 
 class CapacityProfilingCfg(_Strict):

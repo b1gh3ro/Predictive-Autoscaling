@@ -1,0 +1,46 @@
+[
+  {
+    "replicas": 1,
+    "runs": 2,
+    "slo_attainment_mean": 0.05140961857379768,
+    "slo_attainment_spread": 0.0033167495854063006,
+    "slo_attainment_machine_adjusted_mean": 0.05140961857379768,
+    "machine_ratio_mean": 1.2645004634772956,
+    "replica_seconds_mean": 1205.4516142095003,
+    "ttft_p95_s_mean": 301.6765929029999,
+    "timeouts_total": 687
+  },
+  {
+    "replicas": 2,
+    "runs": 2,
+    "slo_attainment_mean": 0.08706467661691542,
+    "slo_attainment_spread": 0.0016583747927031572,
+    "slo_attainment_machine_adjusted_mean": 0.08374792703150913,
+    "machine_ratio_mean": 1.2659197280437255,
+    "replica_seconds_mean": 2411.348855245001,
+    "ttft_p95_s_mean": 303.45577033029974,
+    "timeouts_total": 581
+  },
+  {
+    "replicas": 3,
+    "runs": 2,
+    "slo_attainment_mean": 0.09618573797678276,
+    "slo_attainment_spread": 0.019900497512437818,
+    "slo_attainment_machine_adjusted_mean": 0.09618573797678276,
+    "machine_ratio_mean": 1.280163450964094,
+    "replica_seconds_mean": 3616.6803005805004,
+    "ttft_p95_s_mean": 305.5838551955001,
+    "timeouts_total": 546
+  },
+  {
+    "replicas": 4,
+    "runs": 2,
+    "slo_attainment_mean": 0.09867330016583747,
+    "slo_attainment_spread": 0.008291873963515758,
+    "slo_attainment_machine_adjusted_mean": 0.09618573797678276,
+    "machine_ratio_mean": 1.2570365444073954,
+    "replica_seconds_mean": 4823.413775801999,
+    "ttft_p95_s_mean": 307.90048341550005,
+    "timeouts_total": 509
+  }
+]

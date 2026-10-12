@@ -27,6 +27,8 @@ CODE = re.compile(r"^```[^\n]*\n(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
 
 def sync_section(rel: str, text: str) -> tuple[str, str | None]:
     """Return (section text with corrected headings, problem message or None)."""
+    if not (ROOT / rel).exists():
+        return text, f"{rel}: the walkthrough has a section for this file, but the file doesn't exist (renamed or deleted?)"
     source = (ROOT / rel).read_text().splitlines()
     pos = 0            # index into `source` where the next chunk's code must start matching
     out, last = [], 0

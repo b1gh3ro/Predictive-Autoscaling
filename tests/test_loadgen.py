@@ -86,12 +86,13 @@ def _fake_requests(monkeypatch, delay_s=0.01, fail_on=None):
 
 def test_closed_loop_runs_until_min_requests_but_not_past_max_s(monkeypatch):
     _fake_requests(monkeypatch)
-    recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=2, min_s=0.0, max_s=5.0, min_requests=25))
+    recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=2, min_s=0.0, max_s=5.0, min_requests=25,
+                                           timeout_s=1))
     # Exactly 25: the count is checked and incremented with no await in between, so the
     # two clients can't both pass the check for request number 25.
     assert len(recs) == 25
     recs = asyncio.run(loadgen.closed_loop("u", None, ["p"], 2, concurrency=1, min_s=0.0, max_s=0.05,
-                                           min_requests=10**6))
+                                           min_requests=10**6, timeout_s=1))
     assert len(recs) < 10
 
 
@@ -99,7 +100,7 @@ def test_open_loop_saves_each_record_as_it_ends_and_survives_errors(monkeypatch)
     _fake_requests(monkeypatch, delay_s=lambda p: 0.01 if p == "fast" else 0.05, fail_on="boom")
     seen = []
     plan = [loadgen.Planned(0.0, "slow", 2), loadgen.Planned(0.0, "fast", 2), loadgen.Planned(0.0, "boom", 2)]
-    recs = asyncio.run(loadgen.open_loop("u", None, plan, on_record=seen.append))
+    recs = asyncio.run(loadgen.open_loop("u", None, plan, timeout_s=1, on_record=seen.append))
     assert len(recs) == 3 and len(seen) == 3
     assert [r["ok"] for r in seen] == [False, True, True]   # saved in the order they ended: boom, fast, slow
     assert "RuntimeError" in seen[0]["error"]

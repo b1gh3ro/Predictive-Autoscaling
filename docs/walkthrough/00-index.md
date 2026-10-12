@@ -1,135 +1,102 @@
 # Code walkthrough: start here
 
-For the project overview (goals, plan, findings), read `docs/GUIDE.md` first.
-This folder explains **every line of code** in the repository: what each line
-does, why it is there, and the concepts you need to read it. It is meant to be
-read next to the code, one file at a time.
+Every line of code in the repository, in order, with what it does and why.
+Read it next to the code, one file at a time; nobody needs to read it all.
+For the project itself (goals, plan, findings) read `docs/GUIDE.md`; to start
+changing code, `docs/ONBOARDING.md`.
 
-Line numbers in the headings refer to the code as committed together with this
-walkthrough. If you change a file, `tests/test_docs_walkthrough.py` fails until
-the matching section here is updated (see "Keeping this in sync" at the bottom).
+## Pages
 
-## Reading order
-
-| # | Page | Files | Read it to understand |
-|---|---|---|---|
-| 1 | [01-config-and-helpers.md](01-config-and-helpers.md) | `configs/base.yaml`, `pyproject.toml`, `src/pas/config.py`, `src/pas/util.py` | Where every setting comes from, how the project is packaged, the shared helpers |
-| 2 | [02-backends-client-metrics.md](02-backends-client-metrics.md) | `src/pas/backends/*`, `client.py`, `metrics.py`, `prom.py`, `interfaces.py` | How we launch and talk to a model server, how latency is measured, how metrics are read, the plug-in points for autoscaling policies |
-| 3 | [03-cli-and-cluster.md](03-cli-and-cluster.md) | `src/pas/cli.py`, `src/pas/deploy/cluster.py` | What each `pas` command does, step by step, including building the Kubernetes cluster |
-| 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `src/pas/deploy/manifests.py`, `src/pas/deploy/monitoring.py` | The Kubernetes objects we generate, the drain hook, Prometheus/Grafana setup, every dashboard query |
-| 5 | [05-tests-and-scripts.md](05-tests-and-scripts.md) | `tests/*.py`, `scripts/stage2/*.py`, `scripts/docs_sync.py` | What each test proves and which bug it would catch; the two experiment scripts behind the Stage 2 findings; the docs sync tool |
-| 6 | [06-measurement-foundations.md](06-measurement-foundations.md) | `src/pas/stats.py`, `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py` | How measurements are summarized, saved and made reproducible; exact-length prompts; closed- and open-loop load; the profile file |
-| 7 | [07-profilers.md](07-profilers.md) | `src/pas/profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/measure_all.py`, `tests/test_stage3.py` | The Stage 3 measurements: cold-start phase breakdown and per-replica capacity; re-judging a profile under a new SLO; the session check |
-| 8 | [08-trace-replay.md](08-trace-replay.md) | `src/pas/slo.py`, `trace.py`, `replay.py`, `scripts/stage4/replay_fixed.py`, `tests/test_stage4.py` | SLOs, traces and replaying recorded traffic |
-| 9 | [09-analysis.md](09-analysis.md) | `src/pas/analysis.py` | Comparing finished replays: recomputing from per-request records, failures in the TTFT tail, machine-adjusted SLO attainment, spread between runs, the three charts and the accessible table |
-
-If you only have 20 minutes: read the "What this file is for" and "Design
-notes" parts of each section, and skip the line-by-line bullets.
-
-## The big picture
-
-The project has one job so far: **run real LLM model servers, change how many
-there are, and measure everything that happens.** The pieces, from the user
-down to the hardware:
-
-    you
-     │  uv run pas <command>
-     ▼
-    cli.py ── loads ──► config.py ◄── configs/base.yaml (+ -c files, --set overrides)
-     │                     │
-     │                     └── validates backend.params via ──► backends/  (llama.cpp now, vLLM in Phase 2)
-     │
-     ├─ serve / stop ──► docker run <ContainerSpec>           (one local replica)
-     ├─ smoke ─────────► client.py ──HTTP──► model server      (one timed request + metrics check)
-     ├─ profile ───────► profiling/  (startup phases, capacity sweeps) ─► results/ + profiles/
-     ├─ trace / replay ► trace.py (BurstGPT window) ─► replay.py ─► loadgen.py ─► model server(s)
-     ├─ analyze ───────► analysis.py (finished replay folders ─► table + charts in results/)
-     └─ cluster up ────► deploy/cluster.py
-                            ├─ kind: a Kubernetes node inside a Docker container
-                            ├─ deploy/monitoring.py ─► Helm: Prometheus, kube-state-metrics, Grafana (+ dashboard)
-                            └─ deploy/manifests.py ──► Deployment (N replicas), Service, PodMonitor
-                                                         │
-                         Prometheus scrapes every replica's /metrics every 5 s
-                                                         │
-                         prom.py reads it back ◄─────────┘   (scripts, cluster.wait_for_scrape_targets)
-
-**One source of truth per fact (DRY).**
-
-| Fact | Lives in | Everything else gets it from there |
+| # | Page | Files |
 |---|---|---|
-| Default values of every setting | `configs/base.yaml` | `config.py` declares only types and limits |
-| How to launch a replica | `ModelServerBackend.container_spec()` | `pas serve` (docker) and the Kubernetes Deployment |
-| Server-specific metric names | `backend.metric_map` | dashboard, drain hook, smoke test, scripts |
-| Names and ports of cluster objects | constants in `deploy/manifests.py` and `deploy/monitoring.py` | cluster commands, scripts, tests |
-| "Wait until X" | `util.wait_until` | `pas serve` health check, scrape-target wait |
-| Downloading a file | `util.download` | `pas fetch-model`, `pas fetch-trace` |
-| What "meets the SLO" means | `slo.SloModel` | capacity profile verdicts, replay results |
-| Talking to Prometheus | `prom.Prometheus` | cluster status/wait, scripts |
+| 1 | [01-config.md](01-config.md) | `configs/base.yaml`, `pyproject.toml`, `config.py`, `plugins.py`, `util.py`, `stats.py` |
+| 2 | [02-backends-and-clients.md](02-backends-and-clients.md) | `backends/*`, `client.py`, `metrics.py`, `prom.py`, `interfaces.py` |
+| 3 | [03-cli-and-cluster.md](03-cli-and-cluster.md) | `cli.py`, `deploy/cluster.py`, `deploy/ops.py`, `deploy/kube.py` |
+| 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `deploy/manifests.py`, `deploy/monitoring.py` |
+| 5 | [05-measurement.md](05-measurement.md) | `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py`, `profiling/session.py` |
+| 6 | [06-profilers.md](06-profilers.md) | `profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/` |
+| 7 | [07-replay-and-analysis.md](07-replay-and-analysis.md) | `slo.py`, `trace.py`, `replay.py`, `analysis.py`, `scripts/stage4/` (replays, server-side view) |
+| 8 | [08-scripts.md](08-scripts.md) | `scripts/stage2/`, `scripts/docs_sync.py` |
+| 9 | [09-tests-setup-and-cluster.md](09-tests-setup-and-cluster.md) | tests of config, backend, manifests, ops, CLI, the drain hook, this walkthrough |
+| 10 | [10-tests-measurement.md](10-tests-measurement.md) | tests of load generation, results, profilers, SLO, trace, replay, analysis |
 
-## How one request flows (`pas smoke`)
+(`src/pas/` is left out of paths in the table.)
 
-1. `cli.main` parses arguments and calls `load_config` → a validated `Config`.
-2. `cmd_smoke` → `get_backend(cfg)` → `LlamaCppBackend`.
-3. It reads `/metrics` (before), then `client.stream_completion` sends
-   `POST /v1/completions` with `stream: true`, `max_tokens` and `ignore_eos`.
-4. The server streams Server-Sent Events: one `data: {...}` line per token.
-   `backend.parse_sse_line` turns each one into a `StreamChunk`; the client
-   records the arrival time of each token.
-5. TTFT = time of the first token; TPOT = (last − first) / (tokens − 1).
-6. It reads `/metrics` again (after) and checks that the server's token
-   counter went up by exactly the number of tokens the client received.
+## How the pieces fit
 
-## How a scale-down flows (Stage 2's key finding)
+    uv run pas <command>
+     │
+    cli.py ── load_config ──► config.py ◄── configs/base.yaml (+ -c files, --set overrides)
+     │                          └── checks backend params (backends/) and policy params (plugins.py)
+     ├─ serve / stop / smoke ──► docker run ContainerSpec; client.py sends one timed request
+     ├─ cluster up|status|down ► deploy/cluster.py: kind node, Helm monitoring (monitoring.py),
+     │                           model-server objects (manifests.py)
+     ├─ profile startup|capacity ► profiling/ ──► results/<run>/ and profiles/<hw>/<model>.yaml
+     ├─ trace / replay ────────► trace.py ─► replay.py ─► loadgen.py ─► model servers
+     └─ analyze ───────────────► analysis.py: finished replays ─► table and charts
 
-1. Something sets the Deployment's `replicas` lower (`kubectl scale`, later an autoscaler).
-2. Kubernetes marks the chosen pods for deletion. The Service stops sending them new connections.
-3. With `request_action: drain`, the pod's **preStop hook** (`backend.drain_script()`)
-   polls `/metrics` until the server has no running and no queued requests.
-4. Only then does Kubernetes send SIGTERM. If draining takes longer than
-   `drain_timeout_s`, Kubernetes sends SIGKILL anyway.
-5. Meanwhile the pod still holds its CPUs. The dashboard's "holding resources"
-   line counts it, while Deployment status no longer does. That gap is the
-   "pinned replica-seconds" the Phase 4 study measures.
+    Experiments drive the cluster through deploy/ops.py (prepare_replicas, measurement_session).
+    Prometheus scrapes every replica's /metrics; prom.py reads it back.
 
-## Glossary (terms used throughout)
+## One home per fact
 
-- **Replica / pod**: one running copy of the model server. A pod is
-  Kubernetes' unit; here one pod = one replica = one container.
-- **Deployment**: a Kubernetes object that keeps N identical pods running.
-- **Service**: a stable address that spreads connections over ready pods.
-- **kind**: "Kubernetes in Docker", a whole Kubernetes cluster running as Docker containers on one machine.
-- **Helm chart / values / release**: a package of Kubernetes YAML templates;
-  the settings filled into them; one installed copy.
-- **Prometheus / scrape / PromQL**: a time-series database that periodically
-  reads ("scrapes") `/metrics` pages; PromQL is its query language.
-- **Counter vs gauge**: a counter only goes up (total tokens); you look at its
-  `rate()`. A gauge is a current value (queue depth).
-- **TTFT / TPOT / E2E**: time to first token; time per output token; end-to-end latency.
-- **Slots / max concurrency**: how many requests one replica processes
-  together (its batch limit). Extra requests wait in a queue.
-- **KV cache**: per-request memory of attention keys/values for every token so far.
-- **Drain / abort**: on scale-down, wait for in-flight requests to finish /
-  cut them off.
-- **SSE (Server-Sent Events)**: a streaming HTTP response made of `data: ...` lines.
-- **SLO (service-level objective)**: the latency target a request must meet
-  (here: TTFT within 5 × its idle TTFT, TPOT within 100 ms).
-- **Trace / replay**: a log of real requests (arrival time, prompt and output
-  length); replaying it sends the same requests at the same relative times.
+| Fact | Lives in | Used by |
+|---|---|---|
+| Default value of every setting | `configs/base.yaml` | `config.py` declares only types and limits |
+| Which policies exist, and their settings | `plugins.py` (`POLICIES`) | config validation, manifests, replay |
+| How to launch a replica | `backend.container_spec()` | `pas serve` (docker) and the Kubernetes Deployment |
+| Server-specific metric names | `backend.metric_map` | dashboard, drain hook, smoke test, `ops.wait_idle` |
+| Replica and cost queries (PromQL) | `monitoring.replica_queries` | dashboard, scripts |
+| Getting replicas ready to measure | `ops.prepare_replicas` | profilers, replay, scripts |
+| Running a shell command / waiting | `util.run` / `util.wait_until` | everything |
+| What "meets the SLO" means | `slo.SloModel.judge` (one request); `capacity._meets_slo` (one load step, by its p95) | replay and analysis; capacity verdicts |
+| One step's throughput and latency | `loadgen.step_summary` | profilers, session check, replay |
+
+## Concepts (explained once here; pages link back)
+
+**Serving.**
+- **Replica / pod:** one running copy of the model server. Here one pod = one replica = one container.
+- **Slots / max concurrency:** how many requests one replica processes together (its batch). Extra requests wait in a queue.
+- **Prefill / decode:** processing the prompt (one burst, cost grows with prompt length) / generating output tokens one at a time.
+- **KV cache:** per-request memory holding attention state for every token so far. Its size limits how many tokens can be in flight on a replica.
+- **TTFT / TPOT / E2E:** time to first token (queueing + prefill); time per output token after the first; end-to-end latency.
+- **SLO:** the latency a request must meet. Here, TTFT ≤ 5 × the idle TTFT for its prompt length, and TPOT ≤ 100 ms (`slo.py`).
+- **Goodput:** requests per second that met the SLO. Throughput counts every finished request; goodput only the good ones.
+
+**Kubernetes.**
+- **kind:** a whole Kubernetes cluster running as Docker containers on one machine.
+- **Deployment / ReplicaSet:** keeps N identical pods running; changing N is what every autoscaler does.
+- **Service:** one stable address that spreads *connections* over ready pods (kube-proxy picks a pod per connection, so load tests open a new connection per request).
+- **Ready / readiness probe:** Kubernetes sends traffic to a pod only after its health check passes.
+- **preStop hook / grace period:** a command run before a pod is stopped; Kubernetes kills the pod anyway after the grace period.
+- **Drain / abort:** on scale-down, let in-flight requests finish (drain) or cut them off (abort).
+- **Helm chart / values / release:** a package of Kubernetes YAML templates / the settings filled into them / one installed copy.
+
+**Monitoring.**
+- **Prometheus / scrape / PromQL:** a time-series database that reads (scrapes) `/metrics` pages on a schedule; PromQL is its query language.
+- **Counter vs gauge:** a counter only goes up (tokens generated so far); look at its `rate()`. A gauge is a current value (queue depth).
+- **PodMonitor:** tells Prometheus which pods to scrape. **kube-state-metrics:** turns Kubernetes object state (desired replicas, pod phases) into metrics.
+- **Holding resources:** pods that are scheduled, so they reserve CPUs, whether starting, serving or draining. Its area over time is replica-seconds, our cost measure.
+
+**Measurement.**
+- **Closed loop:** N clients, each sending its next request when the previous one finishes; load adapts to the server.
+- **Open loop:** requests are sent at fixed times regardless of how the server keeps up, as real users do. Overload shows up as growing queues.
+- **Poisson arrivals:** random arrival times with a given average rate; **common random numbers:** the same random schedule, rescaled, at every rate, so rates differ only in speed.
+- **Percentiles (p50, p95, p99):** the value below which 50/95/99% of measurements fall. SLOs are written against the tail (p95), not the mean.
+- **Session check:** re-measuring the profile's reference point at the start of an experiment; this laptop's speed varies ~30% between sessions.
+- **Wall clock vs monotonic clock:** wall time lines up with logs and Prometheus but can jump (WSL re-syncs it); monotonic time never jumps, so durations use it (`util.Stamp`).
+- **Trace / replay / window:** a log of real requests (arrival time, prompt and output length); replaying sends the same requests at the same relative times; a window is the slice of the trace we replay.
 
 ## Keeping this in sync
 
-`tests/test_docs_walkthrough.py` reads every `## \`path\`` section in this
-folder. Within a section, the fenced code blocks, read top to bottom and
-ignoring blank lines, must reproduce that file's non-blank lines exactly and in
-order. So:
+`tests/test_docs_walkthrough.py` checks that each file's `## \`path\`` section
+reproduces the file's non-blank lines, in order, in its code blocks. After
+changing code:
 
-- **Changed a file?** Run `uv run python scripts/docs_sync.py`. It fixes every
-  `Lines A–B` heading automatically and lists each chunk whose code changed
-  (`UPDATE BY HAND: ...`). Update those code blocks *and* their explanations,
-  run it again until it lists nothing, then run
-  `uv run pytest -q tests/test_docs_walkthrough.py`, which also checks that every
-  heading's line numbers match its code.
-- **Added a file?** Add a section for it on the page where it belongs (or a new
-  numbered page), and add the page to the table above.
-- Fenced code blocks (```) are only used for verbatim excerpts of the code, so
-  the test can tell code apart from explanation.
+1. `uv run python scripts/docs_sync.py` renumbers `### Lines A–B` headings and
+   lists each chunk whose code changed (`UPDATE BY HAND: ...`).
+2. Update those code blocks and their explanations; repeat until it lists nothing.
+3. `uv run pytest -q tests/test_docs_walkthrough.py`.
+
+A new file gets a section on the page where it belongs (and a row above).
+Fenced code blocks are only for verbatim code, so the test can tell code from prose.
