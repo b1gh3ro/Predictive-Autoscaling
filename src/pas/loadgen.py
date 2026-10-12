@@ -28,26 +28,30 @@ import httpx
 
 from pas.backends.base import ModelServerBackend
 from pas.client import RequestResult, no_reuse_client, stream_completion
-from pas.stats import summarize
+from pas.stats import flat, summarize
+from pas.util import Stamp, now
 
 
-MAX_LAG_S = 0.1   # open loop: if the p95 send delay exceeds this, the generator (not the server) was the bottleneck
-
-
-def record(res: RequestResult, sent: tuple[float, float], **tags) -> dict:
+def record(res: RequestResult, sent: Stamp, **tags) -> dict:
     """One request's log line: our tags + timing. The generated text is dropped (only its length matters).
 
-    `sent` = (wall-clock time, monotonic time) at sending. Wall time lines up
-    with server logs and Prometheus; monotonic time is what durations are
+    `sent` is read from both clocks: wall time (sent_at) lines up with server
+    logs and Prometheus; monotonic time (sent_mono) is what durations are
     computed from, because the wall clock can jump (NOTES.md, Stage 3).
     """
     d = res.to_dict()
     d.pop("text")
-    return {**tags, "sent_at": sent[0], "sent_mono": sent[1], **d}
+    return {**tags, "sent_at": sent.wall, "sent_mono": sent.mono, **d}
 
 
-def _now() -> tuple[float, float]:
-    return time.time(), time.monotonic()
+def ttft_or_giveup(r: dict) -> float | None:
+    """A request's TTFT, or for a failed request the time it was given up at.
+
+    For a failed request that is a lower bound on its TTFT (it would have been
+    at least that slow). Used wherever latency tails are reported, so failures
+    can't vanish from the tail exactly when overload is worst.
+    """
+    return r["ttft_s"] if r["ok"] else r.get("e2e_s")
 
 
 async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str], max_tokens: int,
@@ -59,7 +63,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
     Requests still running at the end are allowed to finish (and are recorded),
     so the server never sees a request cut off.
     """
-    prompt_iter = cycle(prompts)   # reuses prompts if the list runs out (fine with prompt caching off)
+    prompt_iter = cycle(prompts)   # reuses prompts if the list runs out (see the caveat in prompts.py)
     t0 = time.monotonic()
     started = 0
     records: list[dict] = []
@@ -72,7 +76,7 @@ async def closed_loop(url: str, backend: ModelServerBackend, prompts: list[str],
         nonlocal started
         while keep_going():
             started += 1
-            sent = _now()
+            sent = now()
             res = await stream_completion(client, url, backend, next(prompt_iter), max_tokens)
             records.append(record(res, sent, client=i, **tags))
 
@@ -124,7 +128,7 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
 
     `lag_s` records how late each request actually left compared with its
     schedule. Large lags mean the *load generator* couldn't keep up, which
-    would make the measurement wrong, so step_summary flags it (MAX_LAG_S).
+    would make the measurement wrong, so step_summary flags it (max_lag_s).
 
     `on_record` is called with each record as soon as its request ends, so a
     caller can write it to disk immediately: a crash 19 minutes into a replay
@@ -135,12 +139,12 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
     records: list[dict] = []
 
     async def one(client: httpx.AsyncClient, p: Planned) -> None:
-        sent = _now()
-        lag = sent[1] - t0 - p.offset
+        sent = now()
+        lag = sent.mono - t0 - p.offset
         try:
             res = await stream_completion(client, url, backend, p.prompt, p.max_tokens)
         except Exception as e:   # deliberately broad: one bad request must not lose the others
-            res = RequestResult(ok=False, error=f"{type(e).__name__}: {e}", e2e_s=time.monotonic() - sent[1])
+            res = RequestResult(ok=False, error=f"{type(e).__name__}: {e}", e2e_s=time.monotonic() - sent.mono)
         rec = record(res, sent, sched_offset_s=p.offset, lag_s=lag, **tags, **p.tags)
         records.append(rec)
         if on_record:
@@ -155,27 +159,61 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned],
     return records
 
 
-def step_summary(records: list[dict]) -> dict:
-    """Throughput and latency of one load step (all records of one setting)."""
+def step_summary(records: list[dict], max_lag_s: float) -> dict:
+    """Throughput and latency of one load step (all records of one setting).
+
+    Always the same keys, even if every request failed (then rates are 0 and
+    the latency summaries are {"n": 0}), so no caller needs a special case.
+    `max_lag_s` (config experiment.max_generator_lag_s): above it at p95, the
+    open-loop schedule wasn't kept and the step is flagged.
+    """
     ok = [r for r in records if r["ok"]]
-    if not ok:
-        return {"requests": len(records), "ok": 0}
-    # Monotonic times only: a wall-clock jump during the step must not distort its duration.
-    start = min(r["sent_mono"] for r in records)
-    end = max(r["sent_mono"] + r["e2e_s"] for r in ok)
-    wall = end - start
+    wall = 0.0
+    if ok:
+        # Monotonic times only: a wall-clock jump during the step must not distort its duration.
+        wall = max(r["sent_mono"] + r["e2e_s"] for r in ok) - min(r["sent_mono"] for r in records)
+    per_s = (lambda x: x / wall) if wall > 0 else (lambda x: 0.0)
     lag = summarize(r.get("lag_s") for r in records)   # open loop only
     return {
         "requests": len(records),
         "ok": len(ok),
         "errors": len(records) - len(ok),
         "wall_s": wall,
-        "req_per_s": len(ok) / wall,
-        "output_tok_per_s": sum(r["completion_tokens"] for r in ok) / wall,
-        "prompt_tok_per_s": sum(r["prompt_tokens"] for r in ok) / wall,
+        "req_per_s": per_s(len(ok)),
+        "output_tok_per_s": per_s(sum(r["completion_tokens"] for r in ok)),
+        "prompt_tok_per_s": per_s(sum(r["prompt_tokens"] for r in ok)),
         "ttft_s": summarize(r["ttft_s"] for r in ok),
         "tpot_s": summarize(r["tpot_s"] for r in ok),
         "e2e_s": summarize(r["e2e_s"] for r in ok),
         "lag_s": lag,
-        "generator_lagging": lag.get("p95", 0) > MAX_LAG_S,
+        "generator_lagging": lag.get("p95", 0) > max_lag_s,
     }
+
+
+def compact_step(step: dict, min_requests: int) -> dict:
+    """The handful of numbers worth keeping in a profile file for one step (from step_summary)."""
+    if not step["ok"]:
+        return {"ok": 0, "errors": step["requests"]}
+    return {
+        # Fewer requests than asked for (the step hit max_step_s): its p95 is weak evidence.
+        "low_count": step["ok"] < min_requests,
+        "req_per_s": round(step["req_per_s"], 3),
+        "output_tok_per_s": round(step["output_tok_per_s"], 1),
+        **flat(step["ttft_s"], "ttft"),
+        **flat(step["tpot_s"], "tpot"),   # NaN for 1-token outputs: no gaps between tokens
+        **flat(step["e2e_s"], "e2e", percentiles=(50,), digits=3),
+        "generator_lagging": step["generator_lagging"],
+        "requests": step["requests"], "errors": step["errors"],
+    }
+
+
+def step_line(label: str, step: dict) -> str:
+    """One printed line per step (from step_summary): throughput and latency at a glance."""
+    if not step["ok"]:
+        return f"  {label:22s} all {step['requests']} requests failed"
+    ms = {k: v * 1000 for k, v in {**flat(step["ttft_s"], "ttft"), **flat(step["tpot_s"], "tpot")}.items()}
+    return (f"  {label:22s} n={step['ok']:3d} {step['req_per_s']:6.2f} req/s {step['output_tok_per_s']:7.1f} tok/s | "
+            f"TTFT p50 {ms['ttft_p50_s']:6.0f} p95 {ms['ttft_p95_s']:6.0f} ms | "
+            f"TPOT p50 {ms['tpot_p50_s']:5.1f} p95 {ms['tpot_p95_s']:5.1f} ms"
+            + (f" | {step['errors']} errors" if step["errors"] else "")
+            + (" | LOAD GENERATOR LAGGING: rate not actually delivered" if step["generator_lagging"] else ""))

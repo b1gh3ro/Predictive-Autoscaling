@@ -21,6 +21,7 @@ the matching section here is updated (see "Keeping this in sync" at the bottom).
 | 6 | [06-measurement-foundations.md](06-measurement-foundations.md) | `src/pas/stats.py`, `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py` | How measurements are summarized, saved and made reproducible; exact-length prompts; closed- and open-loop load; the profile file |
 | 7 | [07-profilers.md](07-profilers.md) | `src/pas/profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/measure_all.py`, `tests/test_stage3.py` | The Stage 3 measurements: cold-start phase breakdown and per-replica capacity; re-judging a profile under a new SLO; the session check |
 | 8 | [08-trace-replay.md](08-trace-replay.md) | `src/pas/slo.py`, `trace.py`, `replay.py`, `scripts/stage4/replay_fixed.py`, `tests/test_stage4.py` | SLOs, traces and replaying recorded traffic |
+| 9 | [09-analysis.md](09-analysis.md) | `src/pas/analysis.py` | Comparing finished replays: recomputing from per-request records, failures in the TTFT tail, machine-adjusted SLO attainment, spread between runs, the three charts and the accessible table |
 
 If you only have 20 minutes: read the "What this file is for" and "Design
 notes" parts of each section, and skip the line-by-line bullets.
@@ -42,6 +43,7 @@ down to the hardware:
      ├─ smoke ─────────► client.py ──HTTP──► model server      (one timed request + metrics check)
      ├─ profile ───────► profiling/  (startup phases, capacity sweeps) ─► results/ + profiles/
      ├─ trace / replay ► trace.py (BurstGPT window) ─► replay.py ─► loadgen.py ─► model server(s)
+     ├─ analyze ───────► analysis.py (finished replay folders ─► table + charts in results/)
      └─ cluster up ────► deploy/cluster.py
                             ├─ kind: a Kubernetes node inside a Docker container
                             ├─ deploy/monitoring.py ─► Helm: Prometheus, kube-state-metrics, Grafana (+ dashboard)

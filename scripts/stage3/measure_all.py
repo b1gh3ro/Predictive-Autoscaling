@@ -7,16 +7,10 @@ results folder and updates profiles/<hardware>/<model>.yaml.
 Usage (cluster up):  uv run python scripts/stage3/measure_all.py
 """
 
-import sys
-
 from pas.config import load_config
-from pas.deploy.cluster import restore_base_config
+from pas.deploy.ops import measurement_session
 from pas.profiling.capacity import profile_capacity
 from pas.profiling.startup import profile_startup
-
-# Print each line as soon as it's written, even when output goes to a log file
-# (Python otherwise buffers it, and the log looks stuck for minutes).
-sys.stdout.reconfigure(line_buffering=True)
 
 steps = [
     # 20 runs: some get excluded when the WSL wall clock jumps (NOTES.md, Stage 3).
@@ -27,10 +21,7 @@ steps = [
     ("capacity of one replica, via the Service", lambda: profile_capacity(load_config(sets=[
         "experiment.name=stage3"]), "cluster")),
 ]
-try:
+with measurement_session():
     for i, (title, step) in enumerate(steps, 1):
-        print(f"\n=== [{i}/{len(steps)}] {title} ===", flush=True)
+        print(f"\n=== [{i}/{len(steps)}] {title} ===")
         step()
-finally:
-    restore_base_config()   # leave the cluster as the base config describes it, replica count included
-    print("\nall done; cluster restored to the base config", flush=True)

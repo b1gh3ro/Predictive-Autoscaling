@@ -1,9 +1,6 @@
-# Base configuration. Every experiment = this file + one or more override files
-# + optional command-line `--set key.path=value` overrides. The fully resolved
-# config is saved next to every result, so any run can be reproduced from it.
-#
-# Fields marked "(Stage N)" exist now so the schema stays stable, but are not
-# consumed until that stage.
+# Base configuration: every setting and its default (the only place defaults live).
+# An experiment = this file + optional override files (-c) + `--set key.path=value`.
+# The resolved config is saved with every result. Schema: src/pas/config.py.
 
 experiment:
   name: default
@@ -12,6 +9,9 @@ experiment:
   # Refuse to measure on battery: Windows throttles the CPU, which changed
   # TTFT by 3x and TPOT by 1.5x in our tests (NOTES.md, 2026-10-04).
   require_ac_power: true
+  # Open-loop load: if requests leave this much later than scheduled (p95), the
+  # load generator, not the server, was the bottleneck, and the step is flagged.
+  max_generator_lag_s: 0.1
 
 model:
   name: qwen2.5-0.5b-instruct
@@ -112,7 +112,9 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
   startup:
     runs: 10                    # replicas started per condition; report median and spread, never one run
     drop_page_cache: false      # true: evict the model file from RAM before each start (cold disk read)
-    probe_output_tokens: 16     # output length of the first/second request sent to each new replica
+    probe_prompt_tokens: 16     # prompt length of the first/second request sent to each new replica
+    probe_output_tokens: 16     # their output length (>= 2, so TPOT is defined)
+    ready_timeout_s: 180        # a new replica not Ready within this (+ any emulated delay) is an error
   capacity:
     # (input tokens, output tokens) request shapes to profile.
     mixes: [[128, 128], [512, 128], [1024, 64], [128, 512]]
@@ -127,25 +129,37 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     min_step_s: 20
     max_step_s: 360              # 30 requests at 0.1 req/s (the slowest shapes at half load) need ~300 s
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
+    prompts_per_mix: 120        # distinct prompts prepared per shape (reused in a cycle if a step needs more)
+  # Session check / drift check: a reference throughput more than this far from the
+  # profile's (or from the start of a sweep) is flagged. The laptop varies ~30%
+  # between sessions but only 2-5% within one (NOTES.md, Stage 3).
+  session_tolerance: 0.10
 
-autoscaler:                     # how many replicas to run (Stage 4: static; Stage 5-6: autoscalers)
-  policy: static                # static | hpa | keda | ewma_ucb | oracle (only static so far)
+# Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
+# `params` holds one settings block per policy, so switching policy needs no other edit.
+
+autoscaler:                     # how many replicas
+  policy: static                # implemented: static. Planned: keda, hpa (Stage 5), ewma_ucb (Stage 6)
   params:
-    replicas: 2                 # static: this many replicas for the whole replay
+    static:
+      replicas: 2               # this many replicas for the whole run
 
-victim_selection:               # which replica to remove on scale-down (Stage 5+)
-  policy: kubernetes_default
+victim_selection:               # which replica to remove on scale-down
+  policy: kubernetes_default    # Kubernetes' own choice; ours come with the scale-down research
   params: {}
 
-routing:                        # which replica gets a request (Stage 4+)
-  policy: kube_service          # plain Service load balancing
+routing:                        # which replica gets a request
+  policy: kube_service          # plain Kubernetes Service load balancing (a pod per connection)
   params: {}
 
 request_action:                 # what happens to in-flight requests on a removed replica
   # drain: wait until the replica is idle, then stop it (keeps paying for it meanwhile)
   # abort: Kubernetes default; llama.cpp stops generating on SIGTERM and hangs until
-  #        SIGKILL 30 s later, so running requests are lost (see NOTES.md, Stage 2)
-  # replay / migrate: hooks for months 5+
+  #        SIGKILL 30 s later, so running requests are lost (NOTES.md, Stage 2)
+  # Planned: replay, migrate (the architectural change, months 5+)
   policy: drain
   params:
-    drain_timeout_s: 600        # after this, the pod is killed even if requests are still running
+    drain:
+      timeout_s: 600            # after this, the pod is killed even if requests are still running
+      settle_s: 3               # before checking: lets kube-proxy stop sending new connections
+      poll_s: 1                 # how often the hook checks whether the server is idle

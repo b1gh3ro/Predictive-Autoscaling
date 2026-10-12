@@ -1,0 +1,76 @@
+"""Pluggable policies: which implementations exist, and the settings schema of each.
+
+Four config sections choose a policy (see src/pas/interfaces.py for what each
+decides):
+
+    autoscaler         how many replicas
+    victim_selection   which replica to remove on scale-down
+    routing            which replica gets a request
+    request_action     what happens to in-flight requests on a removed replica
+
+Each section has `policy: <name>` and `params: {<name>: {...settings...}}`:
+one settings block per policy, so switching policy (`--set autoscaler.policy=keda`)
+needs no other edits, and every policy's defaults can live in configs/base.yaml.
+
+`validate_plugins` runs when the config is loaded: an unknown policy name, a
+params block for a policy that doesn't exist, or a typo inside a block is an
+error immediately, not halfway through an experiment.
+
+To add a policy: write its params schema here and add one line to POLICIES.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from pas.util import PasError
+
+if TYPE_CHECKING:
+    from pas.config import Config
+
+
+class _Params(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # a misspelled setting is an error
+
+
+class NoParams(_Params):
+    """A policy without settings."""
+
+
+class StaticParams(_Params):
+    replicas: int = Field(ge=1)       # this many replicas for the whole run
+
+
+class DrainParams(_Params):
+    timeout_s: int = Field(ge=1)      # Kubernetes kills the pod after this long, drained or not
+    settle_s: float = Field(ge=0)     # pause before checking: lets kube-proxy stop sending new connections
+    poll_s: float = Field(gt=0)       # how often the drain hook checks whether the server is idle
+
+
+POLICIES: dict[str, dict[str, type[_Params]]] = {
+    "autoscaler": {"static": StaticParams},
+    "victim_selection": {"kubernetes_default": NoParams},
+    "routing": {"kube_service": NoParams},
+    "request_action": {"drain": DrainParams, "abort": NoParams},
+}
+
+
+def params(cfg: Config, section: str) -> _Params:
+    """The validated settings of the policy chosen in `section` (missing block = no settings)."""
+    plugin = getattr(cfg, section)
+    known = POLICIES[section]
+    if plugin.policy not in known:
+        raise PasError(f"{section}.policy={plugin.policy!r} is not implemented (available: {', '.join(known)})")
+    return known[plugin.policy].model_validate(plugin.params.get(plugin.policy, {}))
+
+
+def validate_plugins(cfg: Config) -> None:
+    """Every section names a known policy, and every params block belongs to one and is valid."""
+    for section, known in POLICIES.items():
+        params(cfg, section)
+        for name, block in getattr(cfg, section).params.items():
+            if name not in known:
+                raise PasError(f"{section}.params.{name}: no such policy (available: {', '.join(known)})")
+            known[name].model_validate(block)

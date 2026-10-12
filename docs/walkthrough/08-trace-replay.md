@@ -824,9 +824,9 @@ finally:
 
 ## `tests/test_stage4.py`
 
-**What this file is for.** Unit tests for everything Stage 4 added that can be checked without Docker or a cluster: the line fit and the SLO model, the re-judging of stored capacity results, trace loading (window, filters, clamping, compression, rate scaling, seeding, the sub-second spread), `describe`, the replay summary (including timeouts in the TTFT tail), the static policy's params, the chain that lets each response reveal which pod served it, `open_loop` saving each record as it ends and surviving errors, and the KV-cache check. Each test pins down one rule, so breaking the rule fails one clearly named test.
+**What this file is for.** Unit tests for everything Stage 4 added that can be checked without Docker or a cluster: the line fit and the SLO model, the re-judging of stored capacity results, trace loading (window, filters, clamping, compression, rate scaling, seeding, the sub-second spread), `describe`, the replay summary (including timeouts in the TTFT tail), the static policy's params, the chain that lets each response reveal which pod served it, `open_loop` saving each record as it ends and surviving errors, the KV-cache check, waiting for idle replicas, and the analysis of finished replays (`pas analyze`: recomputing from records, the machine adjustment, refusing a wrong folder, writing charts and the table). Each test pins down one rule, so breaking the rule fails one clearly named test.
 
-**Where it fits.** Run with `uv run pytest -q` (part of the "after changing code" checklist in CLAUDE.md). It imports `pas.config`, `pas.slo`, `pas.trace`, `pas.replay`, `pas.loadgen`, `pas.client`, `pas.profiling.capacity`, `pas.backends`, `pas.deploy.manifests`, `pas.cli` and `pas.util` (for `PasError`). Trace tests write a tiny synthetic CSV in BurstGPT format into pytest's temporary folder, so the 52 MB real trace is not needed.
+**Where it fits.** Run with `uv run pytest -q` (part of the "after changing code" checklist in CLAUDE.md). It imports `pas.config`, `pas.slo`, `pas.trace`, `pas.replay`, `pas.loadgen`, `pas.client`, `pas.profiling.capacity`, `pas.backends`, `pas.deploy.manifests`, `pas.cli`, `pas.deploy.cluster`, `pas.analysis`, `pas.results` and `pas.util` (for `PasError`). Trace tests write a tiny synthetic CSV in BurstGPT format into pytest's temporary folder, so the 52 MB real trace is not needed.
 
 ### Lines 1–9: Docstring and imports
 
@@ -1336,6 +1336,119 @@ def test_wait_idle_treats_missing_data_as_busy(monkeypatch):
 - First assertion: with data arriving after a while, the wait succeeds once idle has been seen across a full scrape interval (2 s here).
 - Second assertion: if Prometheus never has data, the wait must fail (return False after the timeout) instead of declaring the replicas idle. An earlier version treated no data as 0, i.e. idle.
 - `monkeypatch` undoes every replacement after the test, including the patched `time` functions, which are shared by all modules.
+
+### Lines 300–314: Analysis tests: `_write_run`, a fake replay folder
+
+```python
+# ---------------------------------------------------------------- analysis
+
+def _write_run(tmp_path, name, replicas, records, ratio=None):
+    import json as _json
+
+    import yaml as _yaml
+
+    d = tmp_path / name
+    d.mkdir()
+    (d / "config.yaml").write_text(_yaml.safe_dump({"autoscaler": {"params": {"replicas": replicas}}}))
+    (d / "summary.json").write_text(_json.dumps({"replicas": replicas}))   # old-style: fields missing on purpose
+    if ratio:
+        (d / "session_check.json").write_text(_json.dumps({"ratio": ratio}))
+    (d / "requests.jsonl").write_text("".join(_json.dumps(r) + "\n" for r in records))
+    return d
+```
+
+- The comment line starts the last group of tests: `pas analyze` (`src/pas/analysis.py`, page 09).
+- `_write_run` creates a folder that looks like one written by `pas replay`: `config.yaml`, `summary.json`, optionally `session_check.json`, and `requests.jsonl` (one JSON record per line). `tmp_path` is pytest's fresh temporary folder for this test, so nothing touches `results/`.
+- `import json as _json` and `import yaml as _yaml` inside the function: local imports, renamed with a leading underscore so they can't clash with any name the test module already uses.
+- `config.yaml` holds only the replica count: `load_run` reads the file, but the analysis doesn't use any other config field.
+- `summary.json` deliberately holds *only* `replicas`. Real summaries written by older code lack fields such as `timeouts` or `ttft_incl_failures_s`; the analysis must recompute them from the records instead of reading them, and this old-style summary proves it does (any read of a missing field would raise `KeyError`).
+- `session_check.json` is written only when a `ratio` is given (the machine's throughput now divided by the profile's), so tests can cover runs with and without a session check.
+- `"".join(_json.dumps(r) + "\n" for r in records)`: the JSON Lines format, one complete JSON object per line.
+- Returns the folder path, which is what `load_run` and `analyze` take.
+
+### Lines 317–321: `_req`, a fake request record
+
+```python
+def _req(ttft, ok=True, sent=0.0, e2e=1.0, inp=100, tpot=0.01, pod="p1", error=None):
+    return {"ok": ok, "ttft_s": ttft if ok else None, "tpot_s": tpot if ok else None, "e2e_s": e2e, "sent_at": sent,
+            "sent_mono": sent, "input_tokens": inp, "completion_tokens": 10, "prompt_tokens": inp,
+            "served_by": pod if ok else None, "lag_s": 0.0, "error": error,
+            "slo_ok": False, "ttft_ok": False, "tpot_ok": False}
+```
+
+- One request record with the fields `replay_summary` and the analysis read. The arguments that matter get names: `ttft` (seconds), `ok` (did the request complete), `sent` (send time), `e2e` (end-to-end time, which for a failed request is the moment it was given up), `inp` (prompt tokens, which sets the scaled TTFT limit), `tpot`, `pod` and `error`.
+- A failed request (`ok=False`) gets `None` for TTFT, TPOT and the serving pod, like a real failure.
+- `slo_ok`, `ttft_ok` and `tpot_ok` are all `False`: these are the verdicts the replay saved at the time. The analysis must *ignore* them and re-judge each request itself, so setting them all to False makes any accidental use of them visible (the attainment would come out 0).
+
+### Lines 324–339: `test_analysis_recomputes_from_records`
+
+```python
+def test_analysis_recomputes_from_records(tmp_path):
+    from pas.analysis import by_setting, load_run, run_row
+
+    slo = SloModel(load_config(sets=["slo.mode=scaled", "slo.ttft_scale=5"]), [(100, 0.2)])   # limit 1.0 s
+    recs = [_req(0.5, pod="a"), _req(0.9, pod="b"), _req(1.5, pod="a"),
+            _req(None, ok=False, e2e=300.0, error="ReadTimeout: ")]
+    row = run_row(load_run(_write_run(tmp_path, "r1", 2, recs, ratio=1.25)), slo)
+    assert row["timeouts"] == 1                       # recomputed, although summary.json lacks it
+    assert row["slo_attainment"] == pytest.approx(0.5)  # 0.5 s and 0.9 s pass; 1.5 s and the timeout fail
+    # 25% faster machine -> limit 1.0 / 1.25 = 0.8 s: only the 0.5 s request still passes.
+    assert row["slo_attainment_machine_adjusted"] == pytest.approx(0.25)
+    assert row["ttft_p99_s"] > 290                    # the timeout is in the tail, not hidden
+    assert row["pod_imbalance"] == pytest.approx(2.0)  # pod a served 2, pod b served 1
+    row2 = run_row(load_run(_write_run(tmp_path, "r2", 2, [_req(0.5)] * 4)), slo)
+    g = by_setting([row, row2])
+    assert len(g) == 1 and g[0]["runs"] == 2 and g[0]["slo_attainment_spread"] == pytest.approx(0.5)
+```
+
+- The SLO: scaled mode with `ttft_scale=5` and a single idle point `(100 tokens, 0.2 s)`. One point gives a flat line (`fit_line`), so every request's TTFT limit is 5 x 0.2 = 1.0 s, easy to reason about. `SloModel(...)` is built directly, so no profile file is needed.
+- Four requests: TTFT 0.5 s (pod a), 0.9 s (pod b), 1.5 s (pod a), and a timeout given up after 300 s with an httpx-style `ReadTimeout` error.
+- One run with 2 replicas and a session ratio of 1.25 (machine 25% faster than when the profile was measured) is written, loaded and turned into a row.
+- `timeouts == 1`: recomputed from the error texts, although `summary.json` has no such field.
+- `slo_attainment == 0.5`: 0.5 s and 0.9 s are within 1.0 s; 1.5 s is too slow and the timeout failed. The denominator is *all four* requests, so the failure counts as a violation instead of disappearing. `pytest.approx` compares floats with a small tolerance.
+- `slo_attainment_machine_adjusted == 0.25`: with the limit divided by the ratio, 1.0 / 1.25 = 0.8 s, so 0.9 s now fails and only 0.5 s passes.
+- `ttft_p99_s > 290`: the timeout's give-up time (300 s) shows up in the TTFT tail. If failures were dropped, p99 would be about 1.5 s.
+- `pod_imbalance == 2.0`: pod a served 2 successful requests, pod b 1, so most / fewest = 2.
+- A second run (`r2`) at the same replica count, four 0.5 s requests (attainment 1.0), and `by_setting` over both: one group (both have 2 replicas) with 2 runs and an attainment spread of 1.0 - 0.5 = 0.5.
+- Catches: trusting the saved summary or verdicts, dropping failures from the denominator or the tail, scaling the limit the wrong way (multiplying by the ratio would give 1.25 s and attainment 0.5), or grouping by the wrong key.
+
+### Lines 342–347: `test_analysis_rejects_a_non_replay_folder`
+
+```python
+def test_analysis_rejects_a_non_replay_folder(tmp_path):
+    from pas.analysis import load_run
+    from pas.util import PasError
+
+    with pytest.raises(PasError):
+        load_run(tmp_path)
+```
+
+- `tmp_path` is an empty folder, so it has no `requests.jsonl`. `load_run` must raise the project's user-facing `PasError` (a one-line message naming the folder), not a `FileNotFoundError` traceback. This is the typical mistake of passing a capacity or analysis folder to `pas analyze`.
+
+### Lines 350–360: `test_analysis_writes_charts_and_table`
+
+```python
+def test_analysis_writes_charts_and_table(tmp_path, monkeypatch):
+    from pas import analysis, results
+
+    monkeypatch.setattr(results, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(results, "environment_snapshot", lambda cfg: {})
+    monkeypatch.setattr(analysis.SloModel, "from_profile", lambda cfg: SloModel(cfg, [(100, 0.2)]))
+    runs = [_write_run(tmp_path, f"r{n}", n, [_req(0.1 * n, sent=float(i)) for i in range(5)]) for n in (1, 2)]
+    out = analysis.analyze(load_config(sets=["slo.mode=scaled"]), runs)
+    for f in ("runs.json", "by_replicas.json", "README.md", "slo_attainment.png", "cost_vs_slo.png", "ttft_cdf.png"):
+        assert (out / f).exists(), f
+    assert "| r1 | 1 |" in (out / "README.md").read_text()
+```
+
+- An end-to-end test of `analyze()` without a cluster: everything it writes must appear.
+- `monkeypatch.setattr(results, "REPO_ROOT", tmp_path)`: `RunDir` creates output folders under `REPO_ROOT / results_dir`; pointing it at the temporary folder keeps the real `results/` clean.
+- `environment_snapshot` is replaced by a function returning `{}`, because the real one runs shell commands (git, docker, power source), which a unit test shouldn't depend on.
+- `SloModel.from_profile` is replaced so the SLO comes from the same single idle point as above instead of the profile file on disk. The lambda still uses the `cfg` it is given, so the test's `slo.mode=scaled` applies.
+- Two fake runs, 1 and 2 replicas, five requests each sent one second apart (`sent=float(i)`), with TTFT 0.1 s x the replica count.
+- `analysis.analyze(...)` with `slo.mode=scaled` returns the output folder. The loop checks the two JSON files, the README and the three PNG charts exist; the `, f` after the assertion makes a failure name the missing file.
+- The last line checks the README's markdown table has a row starting with run `r1` and 1 replica, i.e. the table really contains the runs.
+- This test also exercises the plotting code (matplotlib, Agg backend) end to end; it doesn't check what the charts look like, only that drawing them doesn't fail.
 
 ### Design notes
 

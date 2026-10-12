@@ -15,6 +15,12 @@ SAME policy code runs in both. If a policy needs a new signal (for example
 per-request remaining tokens), add it to Observation and fill it in both
 environments. Do not reach around the interface.
 
+STATUS: these interfaces have no implementations yet. Today the policies
+are the Kubernetes behaviours selected in config (registry: plugins.py):
+static replica count, the ReplicaSet's own victim choice, the Service's
+routing, and drain (preStop hook) or abort on scale-down. Implementations
+of these interfaces arrive with the autoscalers (Stage 5) and the simulator.
+
 Why the victim selector and request action are separate interfaces even
 though only defaults exist: the field map suggests the biggest recoverable
 waste may be scale-down lag. Replicas are "pinned" by long-running requests
@@ -96,6 +102,7 @@ class Router(ABC):
 
 class RequestActionKind(StrEnum):
     DRAIN = "drain"       # let it finish on the old replica (replica stays alive and paid for)
+    ABORT = "abort"       # kill it with the replica (the client sees a broken stream)
     REPLAY = "replay"     # cancel and re-submit elsewhere (recompute prefill plus generated tokens)
     MIGRATE = "migrate"   # move its KV cache to another replica and continue (Llumnix-style)
 

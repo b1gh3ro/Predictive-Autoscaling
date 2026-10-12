@@ -9,6 +9,10 @@ tokenizer.
 Every prompt starts with a unique, random sequence of words, so no two prompts
 share a prefix. That matters once prefix caching is on (vLLM enables it by
 default): repeated prompts would hit the cache and look unrealistically cheap.
+Caveat: the capacity profiler and the session check prepare a fixed number
+of prompts and cycle through them if a step needs more (loadgen.closed_loop),
+so long steps do repeat prompts. Harmless with llama.cpp's prompt cache off;
+on vLLM, generate enough prompts or turn prefix caching off for those steps.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import random
 import httpx
 
 from pas.backends.base import ModelServerBackend
+from pas.util import PasError
 
 # Common English words; for Qwen's tokenizer each is one token when preceded by a space.
 WORDS = (  # noqa: SIM905 -- one readable string beats a 120-item list literal
@@ -31,6 +36,8 @@ WORDS = (  # noqa: SIM905 -- one readable string beats a 120-item list literal
 
 
 class PromptFactory:
+    """Builds unique prompts of exact token lengths, asking the server's tokenizer to check each one."""
+
     def __init__(self, base_url: str, backend: ModelServerBackend, seed: int):
         self.base_url = base_url
         self.backend = backend
@@ -45,23 +52,36 @@ class PromptFactory:
             self._cache[text] = self.backend.token_count(r.json())
         return self._cache[text]
 
-    def make(self, n_tokens: int) -> str:
-        """A unique prompt of exactly n_tokens tokens (as counted by the server's tokenizer)."""
+    def _make(self, client: httpx.Client, n_tokens: int) -> str:
+        words = [self.rng.choice(WORDS) for _ in range(n_tokens)]   # ~1 token per word: a close first guess
+        n = self._count(client, " ".join(words))
+        # Fix the length one word at a time. Each step changes the count by about
+        # one token, so this takes a few steps; random new words keep it from
+        # oscillating, and the bound turns a tokenizer surprise into a clear error.
+        for _ in range(4 * n_tokens + 50):
+            if n == n_tokens:
+                return " ".join(words)
+            if n > n_tokens:
+                words.pop()
+            else:
+                words.append(self.rng.choice(WORDS))
+            n = self._count(client, " ".join(words))
+        if n == n_tokens:
+            return " ".join(words)
+        raise PasError(f"could not build a prompt of exactly {n_tokens} tokens (stuck at {n})")
+
+    def make_each(self, lengths: list[int]) -> list[str]:
+        """One unique prompt per requested length, in order (one HTTP connection for all of them).
+
+        Built once, before a measurement, so building them isn't timed.
+        """
         with httpx.Client() as client:
-            words = [self.rng.choice(WORDS) for _ in range(n_tokens)]   # ~1 token per word: a close first guess
-            text = " ".join(words)
-            n = self._count(client, text)
-            # Fix the length one word at a time. Each step changes the count by
-            # about one token, so this converges in a few steps.
-            while n != n_tokens:
-                if n > n_tokens:
-                    words.pop()
-                else:
-                    words.append(self.rng.choice(WORDS))
-                text = " ".join(words)
-                n = self._count(client, text)
-            return text
+            return [self._make(client, n) for n in lengths]
 
     def make_many(self, n_tokens: int, count: int) -> list[str]:
-        """`count` distinct prompts of n_tokens each (built once, before a measurement, so it isn't timed)."""
-        return [self.make(n_tokens) for _ in range(count)]
+        """`count` distinct prompts of n_tokens each."""
+        return self.make_each([n_tokens] * count)
+
+    def make(self, n_tokens: int) -> str:
+        """One unique prompt of exactly n_tokens tokens."""
+        return self.make_each([n_tokens])[0]

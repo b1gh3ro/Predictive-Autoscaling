@@ -99,15 +99,23 @@ async def stream_completion(
     return res
 
 
+_TIMEOUT = httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)
+
+
 def no_reuse_client() -> httpx.AsyncClient:
-    """An HTTP client that opens a NEW connection for every request.
+    """An HTTP client that opens a NEW connection for every request (for load).
 
     Behind a Kubernetes Service, kube-proxy chooses a pod per *connection*, so
-    a new connection per request lets the Service balance every request (the
-    opposite of `pas smoke`, which deliberately reuses one connection).
+    a new connection per request lets the Service balance every request.
     max_keepalive_connections=0 closes each connection after its response.
     Build one client per load run and share it: constructing a client costs
     ~20 ms of CPU, which used to block every other request in flight.
     """
-    return httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5),
-                             limits=httpx.Limits(max_keepalive_connections=0))
+    return httpx.AsyncClient(timeout=_TIMEOUT, limits=httpx.Limits(max_keepalive_connections=0))
+
+
+def single_connection_client() -> httpx.AsyncClient:
+    """An HTTP client that sends everything over ONE connection, so (behind a
+    Service) every call reaches the same pod. `pas smoke` uses it to read that
+    pod's metrics before and after its request."""
+    return httpx.AsyncClient(timeout=_TIMEOUT, limits=httpx.Limits(max_connections=1, max_keepalive_connections=1))

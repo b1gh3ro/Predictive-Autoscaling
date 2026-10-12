@@ -20,7 +20,7 @@ import json
 from pas.backends import get_backend
 from pas.backends.base import Metric
 from pas.config import Config
-from pas.deploy.manifests import APP, NODE_PORT_GRAFANA, NODE_PORT_PROM
+from pas.deploy.manifests import APP, NODE_PORT_GRAFANA, NODE_PORT_PROM, SERVER_CONTAINER
 from pas.prom import namespace_selector
 
 RELEASE = "kps"
@@ -47,6 +47,8 @@ def helm_values(cfg: Config) -> dict:
         "prometheus": {
             "service": {"type": "NodePort", "nodePort": NODE_PORT_PROM},
             "prometheusSpec": {
+                # Default for targets without their own interval. Ours set one: the model
+                # servers' PodMonitor and kube-state-metrics use cluster.scrape_interval_s.
                 "scrapeInterval": "15s",
                 "evaluationInterval": "15s",
                 "retention": "3d",       # stored in the pod only; experiments export what they need (Stage 5)
@@ -68,17 +70,45 @@ def helm_values(cfg: Config) -> dict:
     }
 
 
+# ---------------------------------------------------------------- shared queries
+
+def replica_queries(cfg: Config) -> dict[str, str]:
+    """PromQL for replica counts and cost, from kube-state-metrics. One definition, used by the
+    dashboard and by experiment scripts (and later the cost accounting of Phase 4).
+
+    holding  pods that reserve resources: counted from scheduled pods, not from the
+             Deployment, because Deployment status stops counting a pod the moment it
+             starts terminating while a draining pod still holds its CPUs (or GPU). A pod
+             reserves resources from being scheduled until it is deleted; an
+             unschedulable Pending pod reserves nothing. Area under it = replica-seconds.
+    deployment_counted  what Deployment status reports (excludes terminating pods);
+             kept to show the difference.
+    """
+    sel = namespace_selector(cfg)
+    dep = f'{sel},deployment="{APP}"'
+    return {
+        "desired": f"kube_deployment_spec_replicas{{{dep}}}",
+        "holding": f'sum(kube_pod_status_scheduled{{{sel},condition="true"}})',
+        "ready": f"kube_deployment_status_replicas_available{{{dep}}}",
+        "draining": f"count(kube_pod_deletion_timestamp{{{sel}}}) or vector(0)",
+        "deployment_counted": f"kube_deployment_status_replicas{{{dep}}}",
+    }
+
+
 # ---------------------------------------------------------------- dashboard
 
-def _ts(title: str, exprs: list[tuple[str, str]], unit: str, x: int, y: int, w: int = 12, h: int = 8,
+GRID_COLUMNS = 24   # Grafana dashboards are 24 columns wide
+
+
+def _ts(title: str, exprs: list[tuple[str, str]], unit: str, w: int = 12, h: int = 8,
         description: str = "", stack: bool = False) -> dict:
-    """A Grafana time-series panel. exprs = [(PromQL, legend), ...]."""
+    """A Grafana time-series panel, w x h grid cells. exprs = [(PromQL, legend), ...]."""
     custom = {"lineWidth": 2, "fillOpacity": 10}
     if stack:
         custom["stacking"] = {"mode": "normal"}
     return {
         "type": "timeseries", "title": title, "description": description, "datasource": DATASOURCE,
-        "gridPos": {"x": x, "y": y, "w": w, "h": h},
+        "gridPos": {"w": w, "h": h},
         "fieldConfig": {"defaults": {"unit": unit, "custom": custom}, "overrides": []},
         "options": {"legend": {"displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"]},
                     "tooltip": {"mode": "multi"}},
@@ -87,9 +117,24 @@ def _ts(title: str, exprs: list[tuple[str, str]], unit: str, x: int, y: int, w: 
     }
 
 
-def _row(title: str, y: int) -> dict:
-    """A full-width section header in the dashboard."""
-    return {"type": "row", "title": title, "collapsed": False, "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}
+def _layout(sections: list[tuple[str, list[dict]]]) -> list[dict]:
+    """Place panels: each section gets a full-width row header, then its panels left to
+    right, wrapping at 24 columns. Adding a panel never needs hand-computed positions."""
+    out, y = [], 0
+    for title, panels in sections:
+        out.append({"type": "row", "title": title, "collapsed": False, "panels": [],
+                    "gridPos": {"x": 0, "y": y, "w": GRID_COLUMNS, "h": 1}})
+        y += 1
+        x, line_h = 0, 0
+        for panel in panels:
+            w, h = panel["gridPos"]["w"], panel["gridPos"]["h"]
+            if x + w > GRID_COLUMNS:          # no room left on this line: start the next one
+                x, y, line_h = 0, y + line_h, 0
+            panel["gridPos"].update(x=x, y=y)
+            out.append(panel)
+            x, line_h = x + w, max(line_h, h)
+        y += line_h
+    return out
 
 
 def dashboard(cfg: Config) -> dict:
@@ -101,6 +146,7 @@ def dashboard(cfg: Config) -> dict:
     backend = get_backend(cfg)
     m = backend.metric_map
     sel = namespace_selector(cfg)
+    rq = replica_queries(cfg)
     # rate() window: needs >= 2 scrapes inside it; 6 scrapes smooths noise without hiding bursts.
     win = f"{cfg.cluster.scrape_interval_s * 6}s"
     # cAdvisor is scraped on its own (slower) interval; its rate() window must
@@ -109,77 +155,74 @@ def dashboard(cfg: Config) -> dict:
     slots = backend.max_concurrency
     gen, prompt = m[Metric.GENERATION_TOKENS_TOTAL], m[Metric.PROMPT_TOKENS_TOTAL]
     running, waiting = m[Metric.RUNNING], m[Metric.WAITING]
-    panels = [
-        _row("Demand and throughput", 0),
-        _ts("Generated tokens/s (decode)", [
-            (f"sum(rate({gen}{{{sel}}}[{win}]))", "total"),
-            (f"sum by (pod) (rate({gen}{{{sel}}}[{win}]))", "{{pod}}"),
-        ], "short", 0, 1, description="Output tokens produced per second. The work replicas actually do."),
-        _ts("Prompt tokens/s (prefill)", [
-            (f"sum(rate({prompt}{{{sel}}}[{win}]))", "total"),
-            (f"sum by (pod) (rate({prompt}{{{sel}}}[{win}]))", "{{pod}}"),
-        ], "short", 12, 1, description="Input tokens processed per second. Spiky: a prompt is processed in one burst."),
-
-        _row("Load per replica", 9),
-        _ts("Running requests (in the batch)", [
-            (f"sum by (pod) ({running}{{{sel}}})", "{{pod}}"),
-        ], "short", 0, 10, w=8, stack=True, description=f"Requests being decoded. Max {slots} per replica."),
-        _ts("Queued requests (waiting for a slot)", [
-            (f"sum by (pod) ({waiting}{{{sel}}})", "{{pod}}"),
-        ], "short", 8, 10, w=8, stack=True,
-            description="Queue depth. Any value > 0 means TTFT is growing: requests wait before prefill starts."),
-        _ts("Batch occupancy", [
-            (f"sum by (pod) ({running}{{{sel}}}) / {slots}", "{{pod}}"),
-        ], "percentunit", 16, 10, w=8,
-            description=f"Running requests / max concurrency ({slots}). A stand-in for batch pressure when "
-                        "the backend exposes no KV-cache usage (llama.cpp)."),
-
-        _row("Replicas and pod lifecycle", 18),
-        _ts("Replicas: desired / holding resources / ready / draining", [
-            (f'kube_deployment_spec_replicas{{{sel},deployment="{APP}"}}', "desired"),
-            # Counted from pods, not from the Deployment: Deployment status
-            # stops counting a pod the moment it starts terminating, but a
-            # draining pod still holds its CPUs (or GPU). A pod reserves its
-            # resources from being scheduled onto a node until it is deleted;
-            # an unschedulable Pending pod (no room) reserves nothing.
-            (f'sum(kube_pod_status_scheduled{{{sel},condition="true"}})', "holding resources"),
-            (f'kube_deployment_status_replicas_available{{{sel},deployment="{APP}"}}', "ready"),
-            (f"count(kube_pod_deletion_timestamp{{{sel}}}) or vector(0)", "draining (terminating)"),
-        ], "short", 0, 19, description=(
-            "Area under 'holding resources' = replica-seconds = cost. It includes starting pods "
-            "(cold start: paid for, not serving) and draining pods (pinned by in-flight requests).")),
-        _ts("Pods by phase", [
-            (f"sum by (phase) (kube_pod_status_phase{{{sel}}} == 1)", "{{phase}}"),
-        ], "short", 12, 19, stack=True, description="Pending = waiting for a node with free CPU; Running = container started."),
-        {
-            "type": "state-timeline", "title": "Pod readiness timeline", "datasource": DATASOURCE,
-            "gridPos": {"x": 0, "y": 27, "w": 24, "h": 7},
-            "description": "One lane per pod: when it existed, and when it was ready to serve.",
-            "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
-                "0": {"text": "not ready", "color": "orange"}, "1": {"text": "ready", "color": "green"}}}]},
-                "overrides": []},
-            "options": {"showValue": "never", "mergeValues": True},
-            "targets": [{"refId": "A", "datasource": DATASOURCE, "legendFormat": "{{pod}}",
-                         "expr": f'max by (pod) (kube_pod_status_ready{{{sel},condition="true"}})'}],
-        },
-
-        _row("Resources", 34),
-        _ts("CPU used per pod (cores)", [
-            (f'sum by (pod) (rate(container_cpu_usage_seconds_total{{{sel},container="server"}}[{cpu_win}]))', "{{pod}}"),
-        ], "short", 0, 35, description=f"Limit = {cfg.hardware.cpus_per_replica:g} cores per pod. Near the limit = CPU-bound."),
-        _ts("Memory per pod", [
-            (f'sum by (pod) (container_memory_working_set_bytes{{{sel},container="server"}})', "{{pod}}"),
-        ], "bytes", 12, 35, description=f"Limit = {cfg.hardware.memory_per_replica}. Exceeding it gets the pod killed (OOMKilled)."),
-
-        _row("Latency (TTFT / TPOT / end-to-end)", 43),
-        {
-            "type": "text", "title": "Where latency comes from", "gridPos": {"x": 0, "y": 44, "w": 24, "h": 4},
-            "options": {"mode": "markdown", "content": (
-                "Request rate, TTFT, TPOT and end-to-end latency are measured on the client side by the "
-                "trace replayer (Stage 4), which will publish its own metrics here. llama.cpp exposes no "
-                "request counter or latency histograms; vLLM (Phase 2) also exposes them server-side.")},
-        },
-    ]
+    container = f'{sel},container="{SERVER_CONTAINER}"'
+    panels = _layout([
+        ("Demand and throughput", [
+            _ts("Generated tokens/s (decode)", [
+                (f"sum(rate({gen}{{{sel}}}[{win}]))", "total"),
+                (f"sum by (pod) (rate({gen}{{{sel}}}[{win}]))", "{{pod}}"),
+            ], "short", description="Output tokens produced per second. llama.cpp adds a request's tokens "
+                                    "when it finishes, so this lags and is spiky (NOTES.md, Stage 4)."),
+            _ts("Prompt tokens/s (prefill)", [
+                (f"sum(rate({prompt}{{{sel}}}[{win}]))", "total"),
+                (f"sum by (pod) (rate({prompt}{{{sel}}}[{win}]))", "{{pod}}"),
+            ], "short", description="Input tokens processed per second. Spiky: a prompt is processed in one burst."),
+        ]),
+        ("Load per replica", [
+            _ts("Running requests (in the batch)", [
+                (f"sum by (pod) ({running}{{{sel}}})", "{{pod}}"),
+            ], "short", w=8, stack=True, description=f"Requests being decoded. Max {slots} per replica."),
+            _ts("Queued requests (waiting for a slot)", [
+                (f"sum by (pod) ({waiting}{{{sel}}})", "{{pod}}"),
+            ], "short", w=8, stack=True,
+                description="Queue depth. Any value > 0 means TTFT is growing: requests wait before prefill starts."),
+            _ts("Batch occupancy", [
+                (f"sum by (pod) ({running}{{{sel}}}) / {slots}", "{{pod}}"),
+            ], "percentunit", w=8,
+                description=f"Running requests / max concurrency ({slots}). A stand-in for batch pressure when "
+                            "the backend exposes no KV-cache usage (llama.cpp)."),
+        ]),
+        ("Replicas and pod lifecycle", [
+            _ts("Replicas: desired / holding resources / ready / draining", [
+                (rq["desired"], "desired"), (rq["holding"], "holding resources"),
+                (rq["ready"], "ready"), (rq["draining"], "draining (terminating)"),
+            ], "short", description=(
+                "Area under 'holding resources' = replica-seconds = cost. It includes starting pods "
+                "(cold start: paid for, not serving) and draining pods (pinned by in-flight requests).")),
+            _ts("Pods by phase", [
+                (f"sum by (phase) (kube_pod_status_phase{{{sel}}} == 1)", "{{phase}}"),
+            ], "short", stack=True, description="Pending = waiting for a node with free CPU; Running = container started."),
+            {
+                "type": "state-timeline", "title": "Pod readiness timeline", "datasource": DATASOURCE,
+                "gridPos": {"w": GRID_COLUMNS, "h": 7},
+                "description": "One lane per pod: when it existed, and when it was ready to serve.",
+                "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+                    "0": {"text": "not ready", "color": "orange"}, "1": {"text": "ready", "color": "green"}}}]},
+                    "overrides": []},
+                "options": {"showValue": "never", "mergeValues": True},
+                "targets": [{"refId": "A", "datasource": DATASOURCE, "legendFormat": "{{pod}}",
+                             "expr": f'max by (pod) (kube_pod_status_ready{{{sel},condition="true"}})'}],
+            },
+        ]),
+        ("Resources", [
+            _ts("CPU used per pod (cores)", [
+                (f"sum by (pod) (rate(container_cpu_usage_seconds_total{{{container}}}[{cpu_win}]))", "{{pod}}"),
+            ], "short", description=f"Limit = {cfg.hardware.cpus_per_replica:g} cores per pod. Near the limit = CPU-bound."),
+            _ts("Memory per pod", [
+                (f"sum by (pod) (container_memory_working_set_bytes{{{container}}})", "{{pod}}"),
+            ], "bytes", description=f"Limit = {cfg.hardware.memory_per_replica}. Exceeding it gets the pod killed (OOMKilled)."),
+        ]),
+        ("Latency (TTFT / TPOT / end-to-end)", [
+            {
+                "type": "text", "title": "Where latency comes from", "gridPos": {"w": GRID_COLUMNS, "h": 4},
+                "options": {"mode": "markdown", "content": (
+                    "Request latency (TTFT, TPOT, end-to-end) is measured on the client side, per request, and "
+                    "saved in each run's results folder (`requests.jsonl`; compare runs with `pas analyze`). "
+                    "llama.cpp exposes no request counter or latency histograms; vLLM (Phase 2) exposes them "
+                    "server-side, which would add panels here.")},
+            },
+        ]),
+    ])
     return {
         "uid": DASHBOARD_UID, "title": "LLM serving (pas)", "schemaVersion": 39, "editable": True,
         "time": {"from": "now-15m", "to": "now"}, "refresh": "5s",

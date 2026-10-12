@@ -20,13 +20,17 @@ The model-server container comes from the same ContainerSpec that
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+import yaml
 
 from pas.backends import get_backend
 from pas.backends.base import POD_NAME_VAR
 from pas.config import REPO_ROOT, Config
+from pas.plugins import params
 
-APP = "llm-server"   # label shared by Deployment, Service and PodMonitor
+APP = "llm-server"                    # name and `app` label of the Deployment, Service, PodMonitor and pods
+APP_SELECTOR = f"app={APP}"           # kubectl label selector for the model-server pods
+DEPLOYMENT_REF = f"deployment/{APP}"  # how kubectl names the Deployment
+SERVER_CONTAINER = "server"           # the model-server container inside each pod
 # Inside the kind node, the repo's model folder is mounted here (see kind_config).
 NODE_MODEL_DIR = "/models"
 NODE_PORT_LLM, NODE_PORT_PROM, NODE_PORT_GRAFANA = 30080, 30090, 30300
@@ -64,13 +68,6 @@ def kind_config(cfg: Config) -> dict:
     return {"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "name": c.name, "nodes": [node]}
 
 
-class DrainParams(BaseModel):
-    """`request_action.params` when policy is drain. Unknown keys (typos) are errors."""
-
-    model_config = ConfigDict(extra="forbid")
-    drain_timeout_s: int = Field(ge=1)
-
-
 def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
     """(terminationGracePeriodSeconds, lifecycle) for the configured request action.
 
@@ -81,17 +78,23 @@ def _scale_down_behavior(cfg: Config) -> tuple[int, dict | None]:
       drain  a preStop hook waits until the server is idle, then SIGTERM.
              The pod keeps holding its CPUs/GPU while draining: these are the
              "pinned replica-seconds" the Phase 4 study measures. If draining
-             takes longer than drain_timeout_s, Kubernetes kills the pod anyway.
+             takes longer than timeout_s, Kubernetes kills the pod anyway.
       replay / migrate  not implemented yet (months 5+).
     """
     action = cfg.request_action.policy
     if action == "abort":
         return K8S_DEFAULT_GRACE_S, None
     if action == "drain":
-        timeout = DrainParams.model_validate(cfg.request_action.params).drain_timeout_s
-        script = get_backend(cfg).drain_script()
-        return timeout, {"preStop": {"exec": {"command": ["sh", "-c", script]}}}
-    raise NotImplementedError(f"request_action.policy={action!r} is not implemented yet (only drain, abort)")
+        p = params(cfg, "request_action")   # DrainParams, validated
+        script = get_backend(cfg).drain_script(p.settle_s, p.poll_s)
+        return p.timeout_s, {"preStop": {"exec": {"command": ["sh", "-c", script]}}}
+    # pas.plugins rejects unknown policies at config load; this catches one registered there but not here.
+    raise NotImplementedError(f"request_action.policy={action!r} has no Kubernetes behaviour yet")
+
+
+def to_yaml(*objs: dict) -> str:
+    """One or more objects as a multi-document YAML string (documents separated by ---)."""
+    return yaml.safe_dump_all(objs, sort_keys=False)
 
 
 def scrape_pool_prefix(cfg: Config) -> str:
@@ -156,7 +159,7 @@ def llm_manifests(cfg: Config) -> list[dict]:
                     "terminationGracePeriodSeconds": grace_s,
                     "initContainers": _init_containers(cfg, spec.image, resources),
                     "containers": [{
-                        "name": "server",
+                        "name": SERVER_CONTAINER,
                         "image": spec.image,
                         # The image is pre-loaded into the node (cluster.load_image),
                         # so startup never includes a registry download. That

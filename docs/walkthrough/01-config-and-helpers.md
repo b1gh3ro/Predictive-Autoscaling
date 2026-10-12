@@ -327,7 +327,7 @@ request_action:                 # what happens to in-flight requests on a remove
 
 TOML basics: `[section]` starts a table (like a dict), `[a.b]` is a nested table, `key = "value"` sets a value, and `[...]` on the right-hand side is a list. `#` starts a comment.
 
-### Lines 1–10: [project]: name, version, Python, dependencies
+### Lines 1–11: [project]: name, version, Python, dependencies
 
 ```toml
 [project]
@@ -339,6 +339,7 @@ dependencies = [
     "pydantic>=2.7",   # typed, validated config (one schema for every experiment)
     "pyyaml>=6.0",     # config files are YAML
     "httpx>=0.27",     # async HTTP client with streaming (replayer, smoke test)
+    "matplotlib>=3.11.2", # result plots (pas analyze)
 ]
 ```
 - `[project]` is the standard table (defined by PEP 621) for package metadata.
@@ -349,9 +350,10 @@ dependencies = [
 - `pydantic>=2.7`: data validation from type hints; `config.py` uses it for the schema. Its comment: one typed, validated config for every experiment.
 - `pyyaml>=6.0`: YAML parser (imported as `yaml`).
 - `httpx>=0.27`: HTTP client that supports both normal and `async` code and streaming responses. Streaming matters because TTFT is measured from when the first token arrives, not when the whole response ends.
+- `matplotlib>=3.11.2`: the standard Python plotting library. `pas analyze` (`src/pas/analysis.py`) uses it to draw result charts as PNG files. It is imported only inside the plotting function, so every other command starts without paying matplotlib's import time.
 - `]` closes the list.
 
-### Lines 12–16: [project.scripts] and dev dependencies
+### Lines 13–17: [project.scripts] and dev dependencies
 
 ```toml
 [project.scripts]
@@ -365,7 +367,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 - `[dependency-groups]` (PEP 735) lists dependencies needed only for development, not to run the package. `uv sync` installs the `dev` group by default.
 - `dev = ["pytest>=8", "pytest-asyncio>=0.23"]`: pytest is the test runner; pytest-asyncio lets tests be `async def` functions (needed to test the async HTTP client).
 
-### Lines 18–23: build system: how the package is built
+### Lines 19–24: build system: how the package is built
 
 ```toml
 [build-system]
@@ -380,7 +382,7 @@ packages = ["src/pas"]
 - `[tool.hatch.build.targets.wheel]` holds hatchling-specific settings for building a wheel.
 - `packages = ["src/pas"]` says the package code is in `src/pas`. This is the "src layout": keeping code under `src/` means tests import the installed package, not a stray copy from the current directory.
 
-### Lines 25–27: pytest settings
+### Lines 26–28: pytest settings
 
 ```toml
 [tool.pytest.ini_options]

@@ -129,6 +129,7 @@ worse in our tests.
 | `slo.py` | when a request is "too slow": length-scaled TTFT limits, TPOT limit |
 | `trace.py` | load a window of a recorded trace (BurstGPT): filters, clamping, compression, rate scaling |
 | `replay.py` | `pas replay`: replay a trace window against a fixed replica count |
+| `analysis.py` | `pas analyze`: compare finished replays (recomputed from per-request records; table + charts) |
 | `deploy/manifests.py` | generate the kind config and Kubernetes objects |
 | `deploy/monitoring.py` | Helm values and the Grafana dashboard |
 | `deploy/cluster.py` | `pas cluster up/down/status/render` |
@@ -192,6 +193,7 @@ Trace replay (Stage 4):
     uv run pas trace stats                          # rate, burstiness, lengths of the configured window
     uv run pas replay --target cluster --set autoscaler.params.replicas=3
     uv run python scripts/stage4/replay_fixed.py    # replays at 1,2,3,4,4,3,2,1 replicas, each with a session check (~3 h)
+    uv run pas analyze results/*_replay_stage4      # runs table, per-replica summary, charts
 
 Each replay judges every request against the SLO (§6, item 11) and records which pod served it.
 

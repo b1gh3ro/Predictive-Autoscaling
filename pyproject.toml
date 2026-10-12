@@ -7,6 +7,7 @@ dependencies = [
     "pydantic>=2.7",   # typed, validated config (one schema for every experiment)
     "pyyaml>=6.0",     # config files are YAML
     "httpx>=0.27",     # async HTTP client with streaming (replayer, smoke test)
+    "matplotlib>=3.11.2", # result plots (pas analyze)
 ]
 
 [project.scripts]

@@ -10,9 +10,15 @@ Kubernetes' Horizontal Pod Autoscaler (HPA) is the actual control loop. Every
 **sync period (15 s by default)** it reads one metric and computes
 `desired = ceil(current × metric / target)` (for a total-valued external metric:
 `ceil(total / per-replica target)`). It does nothing while the ratio is within a
-**10 % tolerance**. The default `behavior` scales up immediately (at most ×2 or
-+4 pods per 15 s) and scales down to the **highest recommendation of the last
-300 s** ([HPA docs](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)).
+**10 % tolerance** (cluster-wide flag `--horizontal-pod-autoscaler-tolerance`;
+newer Kubernetes versions add a per-HPA `tolerance` field behind the
+`HPAConfigurableTolerance` feature gate, **verify** on kind's version). The
+default `behavior` scales up immediately (per 15 s, whichever allows more:
++100 %, i.e. doubling, or +4 pods) and scales down to the **highest
+recommendation of the last 300 s** (then at most −100 % per 15 s)
+([HPA docs](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)).
+For external metrics with `AverageValue`, the divisor is the number of Running
+and Ready pods, and **terminating pods that are still Ready count** (same docs).
 KEDA does not replace this loop. It creates an HPA and serves it an *external
 metric* through its own metrics server. For 1↔N scaling its `pollingInterval`
 (30 s) and `cooldownPeriod` (300 s) do **not** apply. The HPA queries the KEDA
@@ -50,15 +56,21 @@ stabilization). The values go in `configs/base.yaml` under `autoscaler.hpa` /
 kube-controller-manager flag, cluster-wide and fixed when kind creates the
 cluster. Keep the default and record it. Don't tune it.
 
-`metricType` is set explicitly (`AverageValue`), because the docs don't state its
-default clearly. A plain `requests_deferred` trigger (the queue only) fires
+`metricType` is set explicitly (`AverageValue`) for readability; it is also
+KEDA's documented default. The Prometheus trigger's query must return a single
+element (hence `sum(...)`), `ignoreNullValues` defaults to `true` (an empty
+result is not an error; **verify** it reads as 0), and `activationThreshold`
+(default 0) only matters for 0↔1 scaling, so it is ignored with min 1
+([Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)). A plain `requests_deferred` trigger (the queue only) fires
 only after all 4 slots are full, which is too late. The variant "in system,
 target 3" is the reactive analogue of what we know.
 
 A **token-rate KEDA variant** (QPS-like) is deferred. llama.cpp has no request
-counter, and I *believe* (unverified) that `tokens_predicted_total` only
-increments when a request finishes, which would lag the signal by a whole
-request. See §5.
+counter, and in the pinned build (b11382) `tokens_predicted_total` is only
+incremented when a slot is released, i.e. when a request **finishes**
+(`callback_on_reset` → `metrics_on_prediction` in `tools/server/server-context.cpp`),
+so it lags by a whole request. `prompt_tokens_total` is updated per decode
+batch, i.e. during prefill. See §5.
 
 **HPA-CPU caveats on llama.cpp (why it is the "naive" baseline):**
 - llama.cpp's worker threads spin. One active request probably drives a pod to
@@ -66,14 +78,21 @@ request. See §5.
   Check this in a 5-minute experiment (§5) before trusting any HPA-CPU number.
 - Guaranteed QoS (limit = request) caps utilization at 100 %. The HPA can't see
   overload beyond "fully busy".
-- The HPA sets aside CPU samples of pods within `cpu-initialization-period`
-  (5 min) unless the sample was taken while Ready, and pods unready within 30 s
-  of start. With a ~52 s emulated startup, new pods are invisible for a while.
+- When scaling on CPU, the HPA sets aside pods that are not Ready yet, or whose
+  latest sample predates readiness. Within `--horizontal-pod-autoscaler-cpu-initialization-period`
+  (5 min after start) a CPU sample only counts if the pod is Ready and the
+  sample was taken entirely while Ready; `--horizontal-pod-autoscaler-initial-readiness-delay`
+  (30 s) handles pods flapping Ready/Unready at start. On a scale-up, set-aside
+  pods are counted as using **0 %**, which dampens further scale-up. With a
+  ~52 s emulated startup, new pods contribute nothing for a while. Both flags
+  are cluster-wide.
 - P/E-core placement changes CPU time per token, so the same load reads as
   different utilizations.
 - Prometheus-adapter (chart 5.3.0) is **not** needed. KEDA already provides
-  Prometheus-based scaling, and the adapter would compete for the metrics API
-  registrations.
+  Prometheus-based scaling. Only one server can back each metrics API group:
+  KEDA registers `external.metrics.k8s.io`, the adapter by default
+  `custom.metrics.k8s.io`, so they collide only if the adapter's external
+  metrics are enabled.
 
 ### Resource cost (11 GiB WSL, 20 CPUs)
 
@@ -138,8 +157,9 @@ reuses `replay.py` for sending requests and SLO judging, `RunDir`, `session_chec
 7. **Tail:** keep recording for scale-down window + drain (≤ 300 s + drain), so
    scale-down lag after the burst is seen. Report it separately from in-window cost.
 8. Wait 2 scrape intervals, then export with `query_range` (step = scrape
-   interval; 240 points per 20 min, well under Prometheus' 11,000-point limit,
-   [API docs](https://prometheus.io/docs/prometheus/latest/querying/api/#range-queries)).
+   interval; 240 points per 20 min, well under Prometheus' 11,000-points-per-series
+   limit, enforced in [`web/api/v1/api.go`](https://github.com/prometheus/prometheus/blob/main/web/api/v1/api.go);
+   the [API docs](https://prometheus.io/docs/prometheus/latest/querying/api/#range-queries) don't state it).
    Export events now: the API server keeps them only 1 h (`--event-ttl`).
 9. Remove the policy and write the summary.
 
@@ -193,14 +213,16 @@ scale-down.
    long-output requests to fill the slots, plus 2 queued ones with a 10 s client
    timeout. Watch `requests_processing/deferred` and `tokens_predicted_total`
    after the timeouts. If work continues, that is wasted work (a Phase 4 category).
-2. **When are token counters updated?** Same setup: read `/metrics` every 1 s
-   during one 512-token request. This decides whether a token-rate signal
-   (KEDA variant, EWMA-UCB) needs another source, such as the replayer's own
-   metrics.
+2. **When are token counters updated?** The b11382 source answers it:
+   `tokens_predicted_total` at request end, `prompt_tokens_total` per prefill
+   batch (§1). Still confirm once on the real server: read `/metrics` every 1 s
+   during one 512-token request. A token-rate signal (KEDA variant, EWMA-UCB)
+   therefore needs another source, such as the replayer's own metrics.
 3. **Is HPA-CPU meaningful at all?** Read cAdvisor CPU at 1, 2 and 4 concurrent requests.
 4. **Draining pods inflate the queue signal.** Terminating pods are still
-   scraped, so their running requests count toward `desired`. That probably
-   over-scales. Decide whether to exclude them (`kube_pod_deletion_timestamp`
+   scraped, so their running requests count toward `desired`, and (for
+   external metrics) the HPA also keeps counting them in the divisor while they
+   are still Ready. Net effect unclear; measure it. Decide whether to exclude them (`kube_pod_deletion_timestamp`
    join), and record which one was used.
 5. **4-replica ceiling.** Saturation is reached quickly, so policies may differ
    only at small N. Use time compression or rate scaling to keep peaks within 4.
@@ -209,13 +231,46 @@ scale-down.
 
 ## Flags for the months-5+ change (scale-down)
 
-- **Victim choice is the ReplicaSet's,** not the HPA's: unready pods first, then
-  the most recently ready. It is blind to in-flight work. The annotation
-  `controller.kubernetes.io/pod-deletion-cost` lets our `VictimSelector` steer
-  it even under a native HPA
-  ([docs](https://kubernetes.io/docs/reference/labels-annotations-taints/#pod-deletion-cost)).
+- **Victim choice is the ReplicaSet's,** not the HPA's: Pending/unscheduled and
+  not-Ready pods first, then lower `controller.kubernetes.io/pod-deletion-cost`,
+  then pods on nodes with more replicas, then the more recently ready/created
+  (time bucketed on a log scale), else random. It is blind to in-flight work.
+  The annotation (beta and on by default since v1.22, int32, default 0) lets our
+  `VictimSelector` steer it even under a native HPA, but only **best effort**,
+  and the docs warn against updating it often (each update is an API write)
+  ([ReplicaSet docs](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost),
+  [annotation](https://kubernetes.io/docs/reference/labels-annotations-taints/#pod-deletion-cost)).
   Stage 5 should log each victim's in-flight work, so "wrong victim" waste can be quantified.
 - All baselines run with `request_action: drain`. Pinned time is measured, not
   hidden. Abort remains a labelled variant.
 - Drain blocking scale-up (CPU full) is the laptop analogue of a GPU node held
   by a draining replica. Migrate/replay would free it, so keep it measurable.
+
+## Fact-check (2026-10-11)
+
+Checked against official docs, the pinned llama.cpp source and `helm search repo`.
+Confirmed: 15 s sync period, 0.1 tolerance, default `behavior`, 300 s
+stabilization, KEDA `pollingInterval` 30 s / `cooldownPeriod` 300 s (0↔1 only),
+HPA queries KEDA's metrics server on each sync unless `useCachedMetrics`, chart
+versions (keda 2.21.0, metrics-server 3.14.0 / app 0.9.0 with
+`--metric-resolution=15s`, prometheus-adapter 5.3.0), chart resource requests,
+kube-state-metrics names (`kube_pod_deletion_timestamp` is EXPERIMENTAL),
+event TTL 1 h (`kube-apiserver --event-ttl`), Prometheus 11,000-point limit (in code, not in the API docs), repo names referenced.
+Corrected or added:
+- `metricType` default is documented (`AverageValue`); added query/`ignoreNullValues`/`activationThreshold` notes.
+- Scale-up policy wording (max of doubling and +4 pods); scale-down rate policy.
+- Exact CPU readiness rules (set-aside pods count as 0 % on scale-up).
+- External-metric divisor includes terminating-but-Ready pods (risk 4).
+- llama.cpp `tokens_predicted_total` updates at request end (was "believed").
+- ReplicaSet victim order (deletion cost ranks before age); pod-deletion-cost beta since 1.22, best effort.
+- Prometheus-adapter conflict is only on `external.metrics.k8s.io`.
+
+Sources: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/ ,
+https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-deletion-cost ,
+https://keda.sh/docs/2.21/reference/scaledobject-spec/ ,
+https://keda.sh/docs/2.21/concepts/scaling-deployments/ ,
+https://keda.sh/docs/2.21/scalers/prometheus/ ,
+https://github.com/kubernetes/kube-state-metrics/tree/v2.20.0/docs/metrics/workload ,
+https://github.com/ggml-org/llama.cpp/blob/b11382/tools/server/server-context.cpp ,
+https://github.com/prometheus/prometheus/blob/main/web/api/v1/api.go ,
+https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/

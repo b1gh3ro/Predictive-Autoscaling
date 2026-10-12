@@ -32,6 +32,7 @@ src/pas/
   slo.py                 when a request is "too slow" (length-scaled TTFT, TPOT)
   trace.py               load a window of a recorded trace (BurstGPT)
   replay.py              `pas replay`: replay a trace window against fixed replicas
+  analysis.py            `pas analyze`: compare finished replays (table, charts)
   util.py                PasError, run() for shell commands, wait_until() polling
   prom.py                Prometheus HTTP API client
   cli.py                 `pas` command
@@ -103,6 +104,7 @@ uv run pas fetch-trace                          # BurstGPT trace, 52 MB
 uv run pas trace stats                          # describe the configured window
 uv run pas replay --target cluster --set autoscaler.params.replicas=3
 uv run python scripts/stage4/replay_fixed.py    # replays at 1,2,3,4,4,3,2,1 replicas, each with a session check (~3 h)
+uv run pas analyze results/*_replay_stage4      # table + charts comparing the replays
 ```
 
 Every request is judged against the SLO (`slo:` in the config; by default the TTFT limit scales with prompt
@@ -110,7 +112,8 @@ length) and logged with the pod that served it.
 
 ## Documentation
 
-Start with [docs/GUIDE.md](docs/GUIDE.md): what the project is for, the plan and
+**New here? Read [docs/ONBOARDING.md](docs/ONBOARDING.md) first** (one page: mental model, map, rules,
+recipes for common changes). Then [docs/GUIDE.md](docs/GUIDE.md): what the project is for, the plan and
 progress, the architecture, how to run everything, and what has been learned.
 
 `docs/walkthrough/` explains every line of code, file by file, starting at

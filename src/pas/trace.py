@@ -43,9 +43,6 @@ class TraceRequest:
     log_type: str
     copy: int = 0         # 0 = the original row; 1, 2, ... = copies added by rate_scale > 1
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 def load_trace(cfg: Config) -> list[TraceRequest]:
     """The configured window of the trace, transformed as described in the module docstring."""

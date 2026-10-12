@@ -31,11 +31,9 @@ async def main() -> None:
     per_pod = f"sum by (pod) ({gen}{{{namespace_selector(cfg)}}})"
     url = server_url(cfg, "cluster")
 
-    # Prometheus only knows the counters as of its last scrape (up to one
-    # scrape interval old). Wait out any earlier activity first, or tokens
-    # from a previous test would be counted as this test's.
-    settle_s = cfg.cluster.scrape_interval_s * 2 + 2
-    await asyncio.sleep(settle_s)
+    # Wait out any earlier activity first, or tokens from a previous test
+    # would be counted as this test's (Prometheus values lag by a scrape).
+    await asyncio.sleep(prom.settle_s)
     before = prom.query_by(per_pod, "pod")
     t0 = time.perf_counter()
     async with no_reuse_client() as client:   # new connection per request: the Service picks a pod for each
@@ -49,7 +47,7 @@ async def main() -> None:
           f"TTFT p50={statistics.median(r.ttft_s for r in ok) * 1000:.0f}ms max={max(r.ttft_s for r in ok) * 1000:.0f}ms; "
           f"TPOT p50={statistics.median(r.tpot_s for r in ok) * 1000:.1f}ms")
 
-    await asyncio.sleep(settle_s)   # let Prometheus scrape the final counters
+    await asyncio.sleep(prom.settle_s)   # let Prometheus scrape the final counters
     after = prom.query_by(per_pod, "pod")
     for pod in sorted(after):
         d = after[pod] - before.get(pod, 0)

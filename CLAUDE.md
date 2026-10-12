@@ -1,7 +1,7 @@
 # Working on this repo
 
 ## Orientation
-- Research testbed for elastic LLM serving: measure where GPU-hours are wasted and where SLO violations come from when LLM servers are autoscaled. Read `docs/GUIDE.md` first (goals, plan, status, architecture, findings), then `NOTES.md` (lab notebook, every measurement with conditions).
+- Research testbed for elastic LLM serving: measure where GPU-hours are wasted and where SLO violations come from when LLM servers are autoscaled. Read `docs/ONBOARDING.md` first (one page: model, map, rules, recipes), then `docs/GUIDE.md` (goals, plan, status, architecture, findings), then `NOTES.md` (lab notebook, every measurement with conditions).
 - Plan: Phase 1 (laptop testbed, stages 1–7) → Phase 2 (GPUs, vLLM) → Phase 3 (workloads, baselines, simulator) → Phase 4 (waste decomposition study). Current status is in `docs/GUIDE.md` §2; keep that table updated.
 - Every line of code is explained in `docs/walkthrough/` (start at `00-index.md`).
 

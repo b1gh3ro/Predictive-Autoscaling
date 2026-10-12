@@ -9,8 +9,10 @@ For each request shape ("mix" = input tokens, output tokens):
      replica's usable capacity, the number an autoscaler divides demand by.
 
 A reference point (first mix, concurrency 1) is measured at the very start
-and at the very end. If they differ, the machine drifted during the sweep
-(heat, background load) and the numbers in between are suspect.
+and at the very end. If they differ by more than profiling.session_tolerance,
+the machine drifted during the sweep (heat, background load) and the numbers
+in between are suspect. Later experiments re-measure the same point to compare
+their session with this one (profiling/session.py).
 
 Everything is recorded per request in requests.jsonl; steps.jsonl and the
 profile file hold the summaries.
@@ -23,38 +25,15 @@ import math
 import time
 from collections.abc import Coroutine
 
-import httpx
-
 from pas.backends import get_backend
 from pas.config import Config, server_url
-from pas.deploy.cluster import apply_model_server, cluster_exists, wait_settled
-from pas.loadgen import closed_loop, open_loop, poisson_arrivals, same_shape, step_summary
+from pas.deploy.ops import prepare_replicas, require_healthy
+from pas.loadgen import closed_loop, compact_step, open_loop, poisson_arrivals, same_shape, step_line, step_summary
 from pas.profiling.store import update_profile
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.slo import SloModel
 from pas.util import PasError
-
-NAN = float("nan")      # shown for TPOT when a step has none (1-token outputs have no gaps between tokens)
-PROMPTS_PER_MIX = 120   # distinct prompts prepared per mix (reused in a cycle if a step needs more)
-
-
-def _compact(step: dict, min_requests: int) -> dict:
-    """The handful of numbers worth keeping in the profile file for one step."""
-    if not step.get("ok"):
-        return {"ok": 0, "errors": step.get("requests", 0)}
-    return {
-        # Fewer requests than asked for (the step hit max_step_s): its p95 is weak evidence.
-        "low_count": step["ok"] < min_requests,
-        "req_per_s": round(step["req_per_s"], 3),
-        "output_tok_per_s": round(step["output_tok_per_s"], 1),
-        "ttft_p50_s": round(step["ttft_s"]["p50"], 4), "ttft_p95_s": round(step["ttft_s"]["p95"], 4),
-        "tpot_p50_s": round(step["tpot_s"].get("p50", NAN), 4),
-        "tpot_p95_s": round(step["tpot_s"].get("p95", NAN), 4),
-        "e2e_p50_s": round(step["e2e_s"]["p50"], 3),
-        "generator_lagging": step["generator_lagging"],
-        "requests": step["requests"], "errors": step["errors"],
-    }
 
 
 def mix_slo(cfg: Config, mix: dict) -> SloModel:
@@ -105,54 +84,6 @@ def judge_capacity(cfg: Config, mixes: dict) -> dict:
     return mixes
 
 
-def _line(label: str, step: dict) -> str:
-    if not step.get("ok"):
-        return f"  {label:22s} all {step.get('requests', 0)} requests failed"
-    return (f"  {label:22s} n={step['ok']:3d} {step['req_per_s']:6.2f} req/s {step['output_tok_per_s']:7.1f} tok/s | "
-            f"TTFT p50 {step['ttft_s']['p50'] * 1000:6.0f} p95 {step['ttft_s']['p95'] * 1000:6.0f} ms | "
-            f"TPOT p50 {step['tpot_s'].get('p50', NAN) * 1000:5.1f} p95 {step['tpot_s'].get('p95', NAN) * 1000:5.1f} ms"
-            + (f" | {step['errors']} errors" if step["errors"] else "")
-            + (" | LOAD GENERATOR LAGGING: rate not actually delivered" if step["generator_lagging"] else ""))
-
-
-SESSION_TOLERANCE = 0.10   # a session more than 10% off the profile's reference throughput gets a warning
-
-
-def session_check(cfg: Config, url: str) -> dict:
-    """Is the machine performing today like it did when the profile was measured?
-
-    This laptop varies ~30% between sessions but only 2-5% within one
-    (NOTES.md, Stage 3), so every experiment starts by re-measuring the
-    profile's reference point (first request shape, one request at a time) and
-    records the ratio. Comparing experiments from sessions whose ratios differ
-    is comparing machines, not policies.
-    """
-    from pas.profiling.store import load_profile
-
-    ref = load_profile(cfg).get("capacity", {}).get("reference")
-    if not ref:
-        raise PasError("the profile has no capacity reference point; run: uv run pas profile capacity")
-    cp = cfg.profiling.capacity
-    backend = get_backend(cfg)
-    prompts = PromptFactory(url, backend, cfg.experiment.seed).make_many(ref["input_tokens"], cp.min_requests_per_step)
-    print(f"session check: reference shape {ref['input_tokens']}/{ref['output_tokens']} tokens, one request at a time ...")
-    step = step_summary(asyncio.run(closed_loop(url, backend, prompts, ref["output_tokens"], 1,
-                                                cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)))
-    if not step.get("ok"):
-        raise PasError("session check: every reference request failed")
-    setup = load_profile(cfg)["capacity"].get("setup", {})
-    if setup.get("params") not in (None, cfg.backend.params):
-        print(f"  note: the profile was measured with backend params {setup['params']}, now {cfg.backend.params}")
-    profile_tps = (ref["start"]["output_tok_per_s"] + ref["end"]["output_tok_per_s"]) / 2
-    ratio = step["output_tok_per_s"] / profile_tps
-    ok = abs(ratio - 1) <= SESSION_TOLERANCE
-    print(_line("session reference", step))
-    print(f"  {ratio:.0%} of the profile's reference throughput"
-          + ("" if ok else "  <- outside ±10%: this machine is not performing like when the profile was measured"))
-    return {"profile_output_tok_per_s": profile_tps, "now": _compact(step, cp.min_requests_per_step),
-            "ratio": ratio, "within_tolerance": ok}
-
-
 def profile_capacity(cfg: Config, target: str) -> RunDir:
     """`pas profile capacity`: closed- and open-loop sweeps on one replica."""
     power = require_ac_power(cfg)
@@ -162,27 +93,25 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
     backend = get_backend(cfg)
     url = server_url(cfg, target)
     if target == "cluster":
-        if not cluster_exists(cfg):
-            raise PasError("no cluster; run: uv run pas cluster up")
-        apply_model_server(cfg)   # deploy exactly this config
-        wait_settled(cfg, 1)      # exactly one replica: the Service then has a single backend
-    try:
-        httpx.get(url + backend.container_spec().health_path, timeout=5).raise_for_status()
-    except httpx.HTTPError as e:
-        raise PasError(f"no healthy model server at {url} ({e}); for --target local run: uv run pas serve") from e
+        # Exactly one replica: the Service then has a single backend. Not waiting for
+        # Prometheus: this profile is measured entirely on the client side.
+        prepare_replicas(cfg, 1, scraped=False)
+    require_healthy(cfg, url, "for --target local run: uv run pas serve")
+    min_n = cp.min_requests_per_step
 
-    out = RunDir(cfg, "capacity")
+    out = RunDir(cfg, "capacity", power=power)
     print(f"capacity profile on {target} ({url}), power={power}, results -> {out.path}")
     factory = PromptFactory(url, backend, cfg.experiment.seed)
     print("preparing prompts of exact token lengths ...")
-    prompts = {(i, o): factory.make_many(i, PROMPTS_PER_MIX) for i, o in cp.mixes}
+    prompts = {(i, o): factory.make_many(i, cp.prompts_per_mix) for i, o in cp.mixes}
 
     def run_step(mode: str, mix: tuple[int, int], load: Coroutine, **tags) -> dict:
         """Run one load step (`load` = a closed_loop/open_loop coroutine), log it, rest, return its summary."""
         records = asyncio.run(load)
+        tags = {"mode": mode, "input_tokens": mix[0], "output_tokens": mix[1], **tags}
         for r in records:
-            out.append_jsonl("requests.jsonl", {"mode": mode, "input_tokens": mix[0], "output_tokens": mix[1], **tags, **r})
-        step = {"mode": mode, "input_tokens": mix[0], "output_tokens": mix[1], **tags, **step_summary(records)}
+            out.append_jsonl("requests.jsonl", {**tags, **r})
+        step = {**tags, **step_summary(records, cfg.experiment.max_generator_lag_s)}
         out.append_jsonl("steps.jsonl", step)
         time.sleep(cp.settle_s)
         return step
@@ -190,7 +119,7 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
     def reference(label: str) -> dict:
         mix = tuple(cp.mixes[0])
         step = run_step("reference", mix, closed_loop(url, backend, prompts[mix], mix[1], 1, *limits), when=label)
-        print(_line(f"reference ({label})", step))
+        print(step_line(f"reference ({label})", step))
         return step
 
     limits = (cp.min_step_s, cp.max_step_s, cp.min_requests_per_step)   # closed-loop step length rules
@@ -202,8 +131,8 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
         closed = []
         for c in cp.concurrency:
             step = run_step("closed", mix, closed_loop(url, backend, prompts[mix], o, c, *limits), concurrency=c)
-            print(_line(f"closed, concurrency {c}", step))
-            closed.append({"concurrency": c, **_compact(step, cp.min_requests_per_step)})
+            print(step_line(f"closed, concurrency {c}", step))
+            closed.append({"concurrency": c, **compact_step(step, min_n)})
         best = max((s.get("req_per_s", 0) for s in closed), default=0)
         if best <= 0:
             raise PasError(f"mix {mix}: no request succeeded in the closed-loop sweep")
@@ -216,9 +145,9 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
                                         min_count=cp.min_requests_per_step)
             step = run_step("open", mix, open_loop(url, backend, same_shape(arrivals, prompts[mix], o)),
                             rate_per_s=rate, fraction_of_best=f)
-            entry = {"rate_per_s": round(rate, 3), "fraction_of_best": f, **_compact(step, cp.min_requests_per_step)}
+            entry = {"rate_per_s": round(rate, 3), "fraction_of_best": f, **compact_step(step, min_n)}
             ok = _meets_slo(slo, i, entry)
-            print(_line(f"open, {rate:.2f} req/s ({f:.0%})", step) + ("" if ok else "  <- misses SLO"))
+            print(step_line(f"open, {rate:.2f} req/s ({f:.0%})", step) + ("" if ok else "  <- misses SLO"))
             opened.append(entry)
         results[f"in{i}_out{o}"] = {
             "input_tokens": i, "output_tokens": o,
@@ -229,16 +158,16 @@ def profile_capacity(cfg: Config, target: str) -> RunDir:
     judge_capacity(cfg, results)
     ref_end = reference("end")
 
-    drift = None
-    if ref_start.get("ok") and ref_end.get("ok"):
+    drift, tol = None, cfg.profiling.session_tolerance
+    if ref_start["ok"] and ref_end["ok"]:
         drift = ref_end["output_tok_per_s"] / ref_start["output_tok_per_s"] - 1
         print(f"\ndrift check: reference throughput changed by {drift:+.1%} between start and end"
-              + ("  <- more than 10%: treat results with care" if abs(drift) > 0.10 else ""))
+              + (f"  <- more than {tol:.0%}: treat results with care" if abs(drift) > tol else ""))
     summary = {"target": target, "slo": cfg.slo.model_dump(), "mixes": results,
-               # The reference point, kept so later sessions can check the machine against it (session_check).
+               # The reference point, kept so later sessions can check the machine against it (profiling/session.py).
                "reference": {"input_tokens": cp.mixes[0][0], "output_tokens": cp.mixes[0][1],
-                             "start": _compact(ref_start, cp.min_requests_per_step),
-                             "end": _compact(ref_end, cp.min_requests_per_step)},
+                             "start": compact_step(ref_start, min_n),
+                             "end": compact_step(ref_end, min_n)},
                "reference_drift": None if drift is None else round(drift, 4)}
     out.write_json("summary.json", summary)
     path = update_profile(cfg, ["capacity"], summary, out.path)

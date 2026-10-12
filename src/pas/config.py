@@ -23,6 +23,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pas.backends import get_backend
+from pas.plugins import validate_plugins
 from pas.util import PasError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +45,7 @@ class ExperimentCfg(_Strict):
     seed: int
     results_dir: str
     require_ac_power: bool
+    max_generator_lag_s: float = Field(gt=0)
 
 
 class ModelCfg(_Strict):
@@ -135,7 +138,9 @@ class SloCfg(_Strict):
 class StartupProfilingCfg(_Strict):
     runs: int = Field(ge=1)
     drop_page_cache: bool
+    probe_prompt_tokens: int = Field(ge=1)
     probe_output_tokens: int = Field(ge=2)   # >= 2 so TPOT is defined
+    ready_timeout_s: float = Field(gt=0)
 
 
 class CapacityProfilingCfg(_Strict):
@@ -146,19 +151,24 @@ class CapacityProfilingCfg(_Strict):
     min_step_s: float = Field(gt=0)
     max_step_s: float = Field(gt=0)
     settle_s: float = Field(ge=0)
+    prompts_per_mix: int = Field(ge=1)
 
 
 class ProfilingCfg(_Strict):
     profiles_dir: str
     startup: StartupProfilingCfg
     capacity: CapacityProfilingCfg
+    session_tolerance: float = Field(gt=0)
 
 
 class PluginCfg(_Strict):
-    """Selects one implementation of a pluggable interface, plus its knobs."""
+    """Selects one implementation of a pluggable interface; params holds one block per policy.
+
+    The blocks' contents are checked by pas.plugins (each policy has its own schema).
+    """
 
     policy: str
-    params: dict[str, Any]
+    params: dict[str, dict[str, Any]]
 
 
 class Config(_Strict):
@@ -216,11 +226,10 @@ def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
     for s in sets:
         data = deep_merge(data, parse_set(s))
     cfg = Config.model_validate(data)
-    # Also validate backend.params against the chosen backend's schema, so a
-    # typo there fails now, not halfway through an experiment. (Imported here
-    # because the backends module itself imports this one.)
-    from pas.backends import get_backend
+    # The free-form blocks get their own schemas: backend.params (per backend) and
+    # each plug-in's params (per policy). Checked now, so a typo fails at once.
     get_backend(cfg)
+    validate_plugins(cfg)
     return cfg
 
 

@@ -7,8 +7,31 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
+
+
+class Stamp(NamedTuple):
+    """A moment, read from two clocks at once.
+
+    wall  time.time(): comparable with timestamps from other programs (server
+          logs, Prometheus), but it can jump when the system clock is corrected
+          (WSL re-syncs with Windows; NOTES.md, Stage 3).
+    mono  time.monotonic(): never jumps, so durations are computed from it.
+    """
+
+    wall: float
+    mono: float
+
+    @property
+    def offset(self) -> float:
+        """wall - mono. Constant unless the wall clock jumped, so a change in it reveals a jump."""
+        return self.wall - self.mono
+
+
+def now() -> Stamp:
+    return Stamp(time.time(), time.monotonic())
 
 
 class PasError(Exception):

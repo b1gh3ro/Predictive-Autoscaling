@@ -24,6 +24,10 @@ class Prometheus:
     def __init__(self, cfg: Config, timeout_s: float = 5):
         self.base = f"http://localhost:{cfg.cluster.prometheus_host_port}"
         self.timeout_s = timeout_s
+        # How long to wait before trusting a counter: Prometheus holds values as of its
+        # last scrape (up to one interval old); two intervals plus slack guarantees a
+        # scrape that happened entirely after whatever we are waiting for.
+        self.settle_s = cfg.cluster.scrape_interval_s * 2 + 2
 
     def _get(self, path: str, params: dict) -> dict:
         r = httpx.get(self.base + path, params=params, timeout=self.timeout_s)

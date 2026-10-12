@@ -39,6 +39,15 @@ def summarize(values: Iterable[float]) -> dict[str, float]:
     return out
 
 
+def flat(s: dict[str, float], name: str, percentiles: tuple[int, ...] = (50, 95), digits: int = 4) -> dict:
+    """Flatten a summary into named fields: flat(ttft, "ttft") -> {"ttft_p50_s": .., "ttft_p95_s": ..}.
+
+    Missing percentiles (an empty summary, e.g. no TPOT for 1-token outputs)
+    become NaN ("not a number"), so the keys are always there.
+    """
+    return {f"{name}_p{p}_s": round(s.get(f"p{p}", math.nan), digits) for p in percentiles}
+
+
 def _num(x: float) -> str:
     """3 significant digits, but never scientific notation for large values (2500, not 2.5e+03)."""
     return f"{x:.0f}" if abs(x) >= 100 else f"{x:.3g}"

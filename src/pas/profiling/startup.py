@@ -36,108 +36,32 @@ import asyncio
 import json
 import queue
 import re
-import subprocess
-import threading
 import time
 from datetime import datetime
 
-import httpx
-
 from pas.backends import get_backend
-from pas.client import REQUEST_TIMEOUT_S, stream_completion
+from pas.client import no_reuse_client, stream_completion
 from pas.config import Config, server_url
-from pas.deploy.cluster import (
-    apply_model_server,
-    cluster_exists,
-    drop_page_cache,
-    kubectl,
-    pods,
-    scale,
-    wait_settled,
-)
-from pas.deploy.manifests import APP
+from pas.deploy.kube import PodWatcher, PortForward
+from pas.deploy.manifests import SERVER_CONTAINER
+from pas.deploy.ops import drop_page_cache, kubectl, pods, prepare_replicas, scale, scale_and_settle
 from pas.profiling.store import update_profile
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.stats import fmt_summary, summarize
-from pas.util import PasError
+from pas.util import PasError, Stamp, now, run
 
-PROBE_PROMPT_TOKENS = 16
 MAX_CLOCK_JUMP_S = 0.02   # wall-vs-monotonic drift above this within a run = the wall clock jumped
-
-
-def stamp() -> tuple[float, float]:
-    """(wall-clock time, wall - monotonic offset). The offset only changes if the wall clock jumps."""
-    wall = time.time()
-    return wall, wall - time.monotonic()
-
-
-class PodWatcher:
-    """Streams `kubectl get pods --watch` events into a queue, each stamped with its arrival time.
-
-    kubectl prints one JSON object per event ({"type": "MODIFIED", "object": <pod>}),
-    pretty-printed over many lines, so the stream is decoded object by object.
-    A background thread does the reading, so the main code never blocks on it.
-    """
-
-    def __init__(self, cfg: Config):
-        self.events: queue.Queue[tuple[float, float, dict]] = queue.Queue()   # (wall time, clock offset, pod)
-        self.proc = subprocess.Popen(
-            kubectl(cfg, "-n", cfg.cluster.namespace, "get", "pods", "-l", f"app={APP}",
-                    "--watch", "--output-watch-events", "-o", "json"),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self) -> None:
-        decoder, buf = json.JSONDecoder(), ""
-        for line in self.proc.stdout:
-            buf += line
-            try:
-                obj, end = decoder.raw_decode(buf.lstrip())
-            except json.JSONDecodeError:
-                continue   # object not complete yet: keep reading lines
-            self.events.put((*stamp(), obj["object"]))
-            buf = buf.lstrip()[end:]
-
-    def drain(self) -> None:
-        """Discard queued events (left over from before a run)."""
-        while not self.events.empty():
-            self.events.get_nowait()
-
-    def close(self) -> None:
-        self.proc.terminate()
-
-
-class PortForward:
-    """`kubectl port-forward` to one specific pod, so we can send requests to *that* replica.
-
-    (Through the Service we couldn't choose which replica answers.)
-    """
-
-    def __init__(self, cfg: Config, pod: str, port: int):
-        self.proc = subprocess.Popen(
-            kubectl(cfg, "-n", cfg.cluster.namespace, "port-forward", f"pod/{pod}", f":{port}"),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        line = self.proc.stdout.readline()   # "Forwarding from 127.0.0.1:41234 -> 8080"
-        m = re.search(r"127\.0\.0\.1:(\d+)", line)
-        if not m:
-            self.close()
-            raise PasError(f"port-forward to {pod} failed: {line.strip()}")
-        self.url = f"http://127.0.0.1:{m.group(1)}"
-
-    def close(self) -> None:
-        self.proc.terminate()
 
 
 def _conditions(pod: dict) -> dict[str, str]:
     return {c["type"]: c["status"] for c in pod["status"].get("conditions", [])}
 
 
-def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str],
-                    timeout_s: float) -> tuple[str, dict, list[float]]:
-    """Wait for the pod created by the scale-up; return (name, milestone times, clock offsets seen)."""
+def _follow_new_pod(watcher: PodWatcher, existing: set[str], timeout_s: float) -> tuple[str, dict, list[Stamp]]:
+    """Wait for the pod created by the scale-up; return (name, milestone wall times, every stamp seen)."""
     t: dict[str, float] = {}
-    offsets: list[float] = []
+    stamps: list[Stamp] = []
     name = None
     deadline = time.monotonic() + timeout_s
     while "ready" not in t:
@@ -145,33 +69,33 @@ def _follow_new_pod(cfg: Config, watcher: PodWatcher, existing: set[str],
         if remaining <= 0:
             raise PasError(f"new replica not Ready within {timeout_s:g}s (seen so far: {sorted(t)})")
         try:
-            seen_at, offset, pod = watcher.events.get(timeout=remaining)
+            seen, pod = watcher.events.get(timeout=remaining)
         except queue.Empty:
             continue
         pod_name = pod["metadata"]["name"]
         if pod_name in existing or (name and pod_name != name):
             continue
         name = pod_name
-        offsets.append(offset)
-        t.setdefault("created", seen_at)
+        stamps.append(seen)
+        t.setdefault("created", seen.wall)
         cond = _conditions(pod)
         if cond.get("PodScheduled") == "True":
-            t.setdefault("scheduled", seen_at)
+            t.setdefault("scheduled", seen.wall)
         inits = pod["status"].get("initContainerStatuses") or []
         if inits and all("terminated" in s["state"] for s in inits):
-            t.setdefault("init_done", seen_at)
+            t.setdefault("init_done", seen.wall)
         statuses = pod["status"].get("containerStatuses") or []
         if statuses and "running" in statuses[0]["state"]:
-            t.setdefault("running", seen_at)
+            t.setdefault("running", seen.wall)
         if cond.get("Ready") == "True":
-            t["ready"] = seen_at
-    return name, t, offsets
+            t["ready"] = seen.wall
+    return name, t, stamps
 
 
 def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[str, float]:
     """Wall-clock time of the server's first log line and of each startup marker line."""
-    out = subprocess.run(kubectl(cfg, "-n", cfg.cluster.namespace, "logs", pod, "-c", "server", "--timestamps"),
-                         capture_output=True, text=True, check=True).stdout
+    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "logs", pod, "-c", SERVER_CONTAINER, "--timestamps"),
+              echo=False, capture=True).stdout
     found: dict[str, float] = {}
     for line in out.splitlines():
         ts, _, message = line.partition(" ")
@@ -187,11 +111,11 @@ def _log_times(cfg: Config, pod: str, markers: list[tuple[str, str]]) -> dict[st
     return found
 
 
-async def _probe(url: str, cfg: Config, prompt: str) -> tuple[tuple[float, float], dict]:
-    """Send one request; return (stamp() at sending, result dict)."""
+async def _probe(url: str, cfg: Config, prompt: str) -> tuple[Stamp, dict]:
+    """Send one request; return (time of sending, result dict)."""
     backend = get_backend(cfg)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S, connect=5)) as client:
-        sent = stamp()
+    async with no_reuse_client() as client:
+        sent = now()
         res = await stream_completion(client, url, backend, prompt, cfg.profiling.startup.probe_output_tokens)
     if not res.ok:
         raise PasError(f"probe request to new replica failed: {res.error}")
@@ -216,64 +140,67 @@ def _phases(t: dict[str, float], logs: dict[str, float], markers: list[tuple[str
     return out
 
 
+def _one_run(cfg: Config, watcher: PodWatcher, prompts: list[str], condition: str, i: int) -> dict:
+    """Start one extra replica (1 -> 2) and time every phase until its first token."""
+    sp = cfg.profiling.startup
+    markers = get_backend(cfg).startup_log_markers
+    scale_and_settle(cfg, 1)
+    existing = {p["metadata"]["name"] for p in pods(cfg)}
+    if sp.drop_page_cache:
+        drop_page_cache(cfg)
+    time.sleep(1)          # let the watch report the settled state, then discard it
+    watcher.drain()
+    start = now()
+    t = {"scale": start.wall}
+    scale(cfg, 2)
+    pod, seen, stamps = _follow_new_pod(watcher, existing, sp.ready_timeout_s + cfg.cluster.emulated_startup_delay_s)
+    t.update(seen)
+    forward = PortForward(cfg, pod, cfg.backend.port)
+    try:
+        sent1, first = asyncio.run(_probe(forward.url, cfg, prompts[0]))
+        sent2, second = asyncio.run(_probe(forward.url, cfg, prompts[1]))
+    finally:
+        forward.close()
+    logs = _log_times(cfg, pod, markers)
+    # First token = Ready + the first request's TTFT. Our own delay between
+    # Ready and sending (port-forward setup) is measurement overhead, not the
+    # server's, so it is excluded here and reported as probe_gap_s.
+    phases = _phases(t, logs, markers, t["ready"] + first["ttft_s"])
+    offsets = [x.offset for x in (start, *stamps, sent1, sent2, now())]
+    clock_jump = max(offsets) - min(offsets)
+    return {"run": i, "pod": pod, "condition": condition, "valid": clock_jump <= MAX_CLOCK_JUMP_S,
+            "clock_jump_s": clock_jump, "phases_s": phases,
+            "events": t, "log_times": logs,
+            "probe_gap_s": sent1.wall - t["ready"],   # our own delay between Ready and sending
+            "first_request": first, "second_request": second}
+
+
 def profile_startup(cfg: Config) -> RunDir:
     """`pas profile startup`: measure `runs` replica startups and summarize each phase."""
-    if not cluster_exists(cfg):
-        raise PasError("no cluster; run: uv run pas cluster up")
     power = require_ac_power(cfg)
     sp = cfg.profiling.startup
-    backend = get_backend(cfg)
-    markers = backend.startup_log_markers
     delay = cfg.cluster.emulated_startup_delay_s
     condition = ("cold" if sp.drop_page_cache else "warm") + "_page_cache" + (f"_emulated_{delay:g}s" if delay else "")
-    out = RunDir(cfg, "startup")
+    # Deploy exactly this config (e.g. with or without the emulated delay). Client-side
+    # timing only, so no need to wait for Prometheus or for idle replicas.
+    prepare_replicas(cfg, 1, scraped=False, idle=False)
+    out = RunDir(cfg, "startup", power=power)
     print(f"startup profile: {sp.runs} runs, condition={condition}, power={power}, results -> {out.path}")
-
-    apply_model_server(cfg)   # deploy exactly this config (e.g. with or without the emulated delay)
-    wait_settled(cfg, 1)
-    prompts = PromptFactory(server_url(cfg, "cluster"), backend, cfg.experiment.seed).make_many(PROBE_PROMPT_TOKENS, 2)
+    prompts = PromptFactory(server_url(cfg, "cluster"), get_backend(cfg), cfg.experiment.seed).make_many(
+        sp.probe_prompt_tokens, 2)
     watcher = PodWatcher(cfg)
-    timeout = 180 + delay
     try:
         for i in range(sp.runs):
-            if watcher.proc.poll() is not None:
-                # The API server ends watches after a while (~30-60 min); start a new one.
-                watcher = PodWatcher(cfg)
-            wait_settled(cfg, 1)
-            existing = {p["metadata"]["name"] for p in pods(cfg)}
-            if sp.drop_page_cache:
-                drop_page_cache(cfg)
-            time.sleep(1)          # let the watch report the settled state, then discard it
-            watcher.drain()
-            t_scale, offset0 = stamp()
-            t = {"scale": t_scale}
-            scale(cfg, 2)
-            pod, seen, offsets = _follow_new_pod(cfg, watcher, existing, timeout)
-            t.update(seen)
-            forward = PortForward(cfg, pod, cfg.backend.port)
-            try:
-                sent1, first = asyncio.run(_probe(forward.url, cfg, prompts[0]))
-                sent2, second = asyncio.run(_probe(forward.url, cfg, prompts[1]))
-            finally:
-                forward.close()
-            logs = _log_times(cfg, pod, markers)
-            # First token = Ready + the first request's TTFT. Our own delay between
-            # Ready and sending (port-forward setup) is measurement overhead, not the
-            # server's, so it is excluded here and reported as probe_gap_s.
-            phases = _phases(t, logs, markers, t["ready"] + first["ttft_s"])
-            all_offsets = [offset0, *offsets, sent1[1], sent2[1], stamp()[1]]
-            clock_jump = max(all_offsets) - min(all_offsets)
-            valid = clock_jump <= MAX_CLOCK_JUMP_S
-            run_record = {"run": i, "pod": pod, "condition": condition, "valid": valid,
-                          "clock_jump_s": clock_jump, "phases_s": phases,
-                          "events": t, "log_times": logs,
-                          "probe_gap_s": sent1[0] - t["ready"],   # our own delay between Ready and sending
-                          "first_request": first, "second_request": second}
-            out.append_jsonl("runs.jsonl", run_record)
-            print(f"  run {i + 1}/{sp.runs}: ready {phases['total_to_ready']:.2f}s, "
-                  f"first token {phases['total_to_first_token']:.2f}s "
-                  f"(first-request TTFT {first['ttft_s'] * 1000:.0f} ms, second {second['ttft_s'] * 1000:.0f} ms)"
-                  + ("" if valid else f"  INVALID: wall clock jumped {clock_jump:.3f}s"))
+            if not watcher.alive:
+                watcher = PodWatcher(cfg)   # the API server ended the watch: start a new one
+            r = _one_run(cfg, watcher, prompts, condition, i)
+            out.append_jsonl("runs.jsonl", r)
+            ph = r["phases_s"]
+            print(f"  run {i + 1}/{sp.runs}: ready {ph['total_to_ready']:.2f}s, "
+                  f"first token {ph['total_to_first_token']:.2f}s "
+                  f"(first-request TTFT {r['first_request']['ttft_s'] * 1000:.0f} ms, "
+                  f"second {r['second_request']['ttft_s'] * 1000:.0f} ms)"
+                  + ("" if r["valid"] else f"  INVALID: wall clock jumped {r['clock_jump_s']:.3f}s"))
     finally:
         watcher.close()
         scale(cfg, cfg.cluster.initial_replicas)

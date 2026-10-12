@@ -95,10 +95,14 @@ The docs list counter names without `_total`; the Prometheus client appends
 | KV_USAGE | `vllm:kv_cache_usage_perc` (0–1; older V0 name: `vllm:gpu_cache_usage_perc`) |
 | PREEMPTIONS_TOTAL | `vllm:num_preemptions_total` |
 
-Later: prefix-cache hits/queries counters and the server-side TTFT histogram as a
-cross-check. Series carry a `model_name` label; `metrics.py` and `drain_script`
-sum labelled samples, which is right for counts but **wrong for `KV_USAGE`** if a
-pod ever runs several engines (data parallel).
+Later: prefix-cache hits/queries counters (`vllm:prefix_cache_hits` /
+`vllm:prefix_cache_queries`, in tokens) and the server-side TTFT histogram
+(`vllm:time_to_first_token_seconds`) as a cross-check. Series carry `model_name`
+and `engine` labels (the engine index); `metrics.py` and `drain_script` sum
+labelled samples, which is right for counts but **wrong for `KV_USAGE`** if a
+pod ever runs several engines (data parallel: one series per `engine`).
+`vllm:engine_sleep_state` exists too (useful for C6/C7). `gpu_cache_usage_perc`
+no longer exists in current source.
 
 **`max_concurrency`** = `max_num_seqs`. Caveat: the real limit is
 `min(max_num_seqs, KV tokens / tokens per request)`. vLLM logs both numbers at
@@ -106,10 +110,11 @@ startup ("GPU KV cache size: N tokens", "Maximum concurrency for L tokens per
 request: X") and the profile should store them.
 
 **Tokenize.** `POST /tokenize` with `{"model": ..., "prompt": text}`; the
-response has `count` and `tokens` (listed at
-https://docs.vllm.ai/en/latest/serving/online_serving/; field names from memory,
-**verify**). `token_count` = `response["count"]`. Check the count against
-`usage.prompt_tokens` of a real completion (a BOS token can add one).
+response has `count`, `max_model_len`, `tokens` (and optional `token_strs`)
+(`TokenizeResponse` in `vllm/entrypoints/serve/tokenize/protocol.py` on main;
+**verify** on the pinned version). `token_count` = `response["count"]`. The
+request's `add_special_tokens` defaults to true (BOS included, like a
+completion); still check the count against `usage.prompt_tokens` once.
 
 **`startup_log_markers`.** Lines seen in a vLLM v0.10.0 log
 (https://huggingface.co/datasets/Hamerlate/tts/blob/main/traverse_bs_util_sim_decoding.log)
@@ -120,8 +125,8 @@ pinned version**:
 |---|---|
 | runtime_init | `Initializing a V1 LLM engine` (Python imports, config, process spawn) |
 | weights_load | `Model loading took` (follows `Loading weights took`) |
-| torch_compile | `torch.compile takes` (cache hit: `Directly load the compiled graph`) |
-| kv_cache_alloc | `GPU KV cache size:` (memory profiling run + allocation) |
+| torch_compile | `torch.compile takes` in v0.10; current main logs `torch.compile took X s in total` (so match `torch.compile t`). Cache hit: `Directly load the compiled graph(s) for compile range ...` |
+| kv_cache_alloc | `GPU KV cache size:` (memory profiling run + allocation; same line as `Maximum concurrency for`) |
 | cuda_graphs | `Graph capturing finished` |
 | engine_ready | `init engine (profile, create kv cache, warmup model) took` |
 | http_start | `Application startup complete` (uvicorn) |
@@ -135,10 +140,12 @@ in order and raises if one is missing:
 2. With TP>1 each worker logs its own lines (prefixed with the worker name); take
    the **last** occurrence across ranks, since the slowest rank gates the phase.
 
-Readiness: vLLM opens its HTTP port only after engine init, and `/health` returns
-200 once the engine is alive. **Verify** that `/health` does not return 200 while
-the engine is still starting or while it sleeps (sleep mode), or the Service would
-route requests to a pod that cannot serve.
+Readiness: vLLM opens its HTTP port only after engine init (**verify**), and
+`/health` returns 200 unless the engine is dead (503 only on `EngineDeadError`,
+`vllm/entrypoints/serve/instrumentator/health.py` on main). So a **sleeping**
+engine still answers 200: in C6/C7 the readiness probe must not be `/health`
+alone (use `GET /is_sleeping`, or take the pod out of the Service), or the
+Service would route requests to a pod that cannot serve.
 
 **Which pod served a request.** The llama.cpp trick (last alias is reported) does
 not transfer as is. Options, best first:
@@ -146,14 +153,17 @@ not transfer as is. Options, best first:
    know the pod by construction. Placement imbalance and victim selection are
    research topics, so we will want our own router anyway. Flag: this is the main
    design choice for later scale-down work.
-2. `--served-model-name $(POD_NAME) <model>`: vLLM accepts any listed name, and
-   (from memory of the code) reports the **first** one in responses. Cheap if true;
-   **verify**. Side effect: the `model_name` metric label becomes the pod name.
+2. `--served-model-name $(POD_NAME) <model>`: vLLM accepts any listed name and
+   reports the **first** one in the response `model` field (documented on
+   `ModelConfig.served_model_name`; **verify** once on the pinned image). Side
+   effect (same docstring): the `model_name` metric label becomes the pod name.
+   Note the opposite convention from llama.cpp (last alias).
 3. Send our own `X-Request-Id` header and join it with `--enable-log-requests`
    output from each pod's log (works always, but only offline).
 
 **Drain.** Test before trusting anything. `vllm serve` has `--shutdown-timeout`
-("0 = abort, >0 = wait", default 0, per the serve docs above), so the default is
+("0 = abort, >0 = wait", default 0, in `vllm/engine/arg_utils.py` on main; a
+recent flag, **verify** the pinned version has it), so the default is
 probably to abort in-flight requests on SIGTERM, like llama.cpp. Experiment (8B,
 1 GPU, ~1 h): rerun `scripts/stage2/scaledown_inflight.py` with (a) the defaults,
 (b) `--shutdown-timeout 120`, (c) our preStop `drain` hook. For each, record
@@ -161,7 +171,8 @@ completed vs cut-off requests and how long the pod held its GPU after the scale
 command. Also check that the image contains `curl` and `awk` (the hook needs them).
 
 **Differences from llama.cpp a beginner should know**
-- **Paged KV cache:** KV memory is split into blocks (16 tokens) handed out on
+- **Paged KV cache:** KV memory is split into blocks (usually 16 tokens on CUDA;
+  the default is chosen per attention backend, so record it) handed out on
   demand, so many requests share one pool without fragmentation. When it runs out,
   vLLM **preempts** a request (frees its blocks, recomputes it later). That is
   where `KV_USAGE` and `PREEMPTIONS_TOTAL` finally become real.
@@ -171,11 +182,11 @@ command. Also check that the image contains `curl` and `awk` (the hook needs the
 - **Chunked prefill** (on by default in V1): long prompts are split into chunks of
   `max_num_batched_tokens` and mixed with decode steps, so one long prompt no longer
   freezes everyone's TPOT as it did on CPU (Stage 3). The SLO fit will change.
-- **Prefix caching is on by default.** Unique prompts (ours) avoid hits; real
+- **Prefix caching is on by default** (for most generative models; record the resolved value). Unique prompts (ours) avoid hits; real
   traces with shared system prompts will hit. Keep it on (realistic) but always
   log the hit rate.
-- **GPU memory is reserved up front** (`gpu_memory_utilization`, default 0.92 of
-  the GPU per the docs): `nvidia-smi` shows the GPU "full" even when idle. Use
+- **GPU memory is reserved up front** (`gpu_memory_utilization`, default 0.92 on
+  current main, 0.9 in older releases; set it explicitly): `nvidia-smi` shows the GPU "full" even when idle. Use
   `KV_USAGE`, not GPU memory, as the pressure signal.
 
 ---
@@ -197,8 +208,14 @@ Qwen2.5-72B (TP=4, only on an NVLink node).
 | C3 | weights on local NVMe, page cache dropped | needs root |
 | C4 | compile cache off | `VLLM_DISABLE_COMPILE_CACHE=1` (https://docs.vllm.ai/en/latest/design/torch_compile.html) |
 | C5 | no CUDA graphs / no compile | `--enforce-eager` (also run a short capacity check: the throughput cost) |
-| C6 | sleep L1 wake (weights in CPU RAM) | `--enable-sleep-mode`, `VLLM_SERVER_DEV_MODE=1`, `POST /sleep?level=1`, `POST /wake_up` (https://docs.vllm.ai/en/latest/features/sleep_mode.html) |
-| C7 | sleep L2 wake (weights discarded; reload needed) | `level=2` |
+| C6 | sleep L1 wake (weights offloaded to CPU RAM, KV cache discarded; host needs RAM for the weights) | `--enable-sleep-mode`, `VLLM_SERVER_DEV_MODE=1`, `POST /sleep?level=1`, `POST /wake_up` (https://docs.vllm.ai/en/latest/features/sleep_mode.html) |
+| C7 | sleep L2 wake (weights and KV cache discarded) | `level=2`; wake with `POST /wake_up?tags=weights`, then `POST /collective_rpc` `{"method":"reload_weights"}`, then `POST /wake_up?tags=kv_cache` (per the sleep-mode docs) |
+
+The compile cache lives in `$VLLM_CACHE_ROOT/torch_compile_cache/` (default
+`~/.cache/vllm`, or under `$XDG_CACHE_HOME`). Inside a container that is the
+container's own filesystem, so **every new pod starts with an empty cache unless
+that directory is a mounted volume**. C0 ("compile cache warm") therefore needs a
+hostPath/PVC mount; C1 means emptying it. Design choice for `container_spec()`.
 
 **Repeats and cost.** Wall time per cycle guessed as warm 1–2 min (7B) to 5–8 min
 (70B), cold 2–4x that. Our profiler scales 1 -> 2 replicas, which doubles GPU
@@ -238,3 +255,41 @@ than runs within a session).
 | Gated models / no internet | pre-download to shared storage; record checksums |
 | Log lines change between vLLM versions | markers checked against real logs once per pinned version; the profiler fails loudly on a missing marker, which is the right behavior |
 | MIG or time-sliced GPUs | not comparable to full GPUs; ask for whole GPUs or label results clearly |
+
+---
+
+## Fact-check (2026-10-11)
+
+Checked against vLLM docs and `main` source (the pinned version may differ;
+re-check there), llama.cpp b11382 source, and the repo.
+Confirmed: V1 metric names (`num_requests_running/waiting`, `prompt_tokens`,
+`generation_tokens`, `kv_cache_usage_perc`, `num_preemptions`; `_total` added by
+the Prometheus client), `--shutdown-timeout` (default 0 = abort),
+`--enforce-eager` disables both torch.compile and CUDA graphs,
+`VLLM_DISABLE_COMPILE_CACHE`, sleep levels and endpoints (`VLLM_SERVER_DEV_MODE=1`),
+`--enable-log-requests`, startup lines `Initializing a V1 LLM engine`,
+`Loading weights took`, `Model loading took`, `GPU KV cache size:`,
+`Graph capturing finished`, `init engine (profile, create kv cache, warmup model) took`.
+Repo names (`metric_map`, `drain_script`, `startup_log_markers`,
+`scripts/stage2/scaledown_inflight.py`, `profiling.capacity.concurrency`) exist.
+Corrected or added:
+- Metric labels are `model_name` **and** `engine`; extra metric names.
+- `/tokenize` fields confirmed from source (`count`, `max_model_len`, `tokens`, `token_strs`).
+- `torch.compile takes` is old wording; main says `torch.compile took`.
+- `/health` returns 200 while sleeping (only engine death gives 503).
+- `--served-model-name`: first name in responses and in the metric label (documented, no longer "from memory").
+- KV block size is backend-dependent; `gpu_memory_utilization` was 0.9 in older releases.
+- Compile cache location and the need to mount it for a warm C0.
+- C7 wake needs `reload_weights`.
+
+Sources: https://docs.vllm.ai/en/latest/usage/metrics.html ,
+https://github.com/vllm-project/vllm/blob/main/vllm/v1/metrics/loggers.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/engine/arg_utils.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/config/model.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/config/cache.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/tokenize/protocol.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/instrumentator/health.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/compilation/monitor.py ,
+https://github.com/vllm-project/vllm/blob/main/vllm/envs.py ,
+https://docs.vllm.ai/en/latest/features/sleep_mode.html ,
+https://docs.vllm.ai/en/latest/design/torch_compile.html

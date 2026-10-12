@@ -24,9 +24,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, ConfigDict
 
-from pas.config import Config
+if TYPE_CHECKING:
+    from pas.config import Config
 
 MODEL_MOUNT = "/models"   # directory inside the container where the weights are mounted
 # In Kubernetes, every replica's environment has this variable set to its pod
@@ -50,6 +53,11 @@ class Metric(StrEnum):
     GENERATION_TOKENS_TOTAL = "generation_tokens_total"  # counter: output tokens generated (decode)
     KV_USAGE = "kv_cache_usage_ratio"       # 0..1 fraction of KV-cache memory in use
     PREEMPTIONS_TOTAL = "preemptions_total"  # counter: requests evicted from KV cache (vLLM)
+
+    @property
+    def is_counter(self) -> bool:
+        """Counters only go up (look at their rate); the others are gauges (current values)."""
+        return self.value.endswith("_total")
 
 
 @dataclass
@@ -172,7 +180,7 @@ class ModelServerBackend(ABC):
             chunk.prompt_tokens = obj["usage"].get("prompt_tokens")
         return chunk
 
-    def drain_script(self, settle_s: float = 3, poll_s: float = 1) -> str:
+    def drain_script(self, settle_s: float, poll_s: float) -> str:
         """Shell script that blocks until this server has no running or queued requests.
 
         Used as the Kubernetes preStop hook for the "drain" request action.
@@ -181,6 +189,7 @@ class ModelServerBackend(ABC):
         grace period, so in-flight requests are lost (measured 2026-10-05: 4 of
         6 requests cut off on a 3 -> 1 scale-down, after a 30 s freeze).
 
+        settle_s and poll_s come from request_action.params.drain (configs/base.yaml).
         `settle_s` first: a terminating pod is removed from the Service, but
         kube-proxy needs a moment to stop sending it new connections. Without
         the pause, a request could slip in right after we decided "idle".

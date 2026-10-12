@@ -8,7 +8,7 @@ This page covers the two files that turn the library into commands you type: `sr
 
 **Where it fits.** `pyproject.toml` registers it as the console script (`pas = "pas.cli:main"`), so `uv run pas` calls `main()`. It uses `pas/config.py` (`load_config`, `dump_config`, `Config`, `REPO_ROOT`), `pas/util.py` (`PasError`, `run`, `download`, `wait_until`), `pas/backends/__init__.py` (`get_backend`) and `pas/backends/base.py` (`Metric`, `POD_NAME_VAR`, plus the `ContainerSpec` returned by `container_spec()`), `pas/client.py` (`stream_completion`, `REQUEST_TIMEOUT_S`), `pas/metrics.py` (`parse_prometheus_text`), `pas/stats.py` (`fmt_summary`), and, only when needed (lazy imports), `pas/deploy/cluster.py` for `pas cluster ...`, `pas/profiling/startup.py` / `pas/profiling/capacity.py` for `pas profile ...`, and `pas/trace.py` / `pas/replay.py` for `pas trace stats` and `pas replay` (Stage 4, page 08). It uses `server_url` from `pas/config.py` to find the server. Nothing imports `cli.py`; it is the top of the stack.
 
-### Lines 1–31: Module docstring (doubles as the help text)
+### Lines 1–32: Module docstring (doubles as the help text)
 
 ```python
 """`pas` command-line entry point.
@@ -34,6 +34,7 @@ Stage 4 commands (trace replay):
   pas fetch-trace       download the configured trace (BurstGPT, 52 MB)
   pas trace stats       describe the configured trace window (rate, burstiness, lengths)
   pas replay            replay the window against a fixed replica count (autoscaler.params.replicas)
+  pas analyze DIRS...   tables and charts comparing finished replays
 
 `--target local` (default) talks to the `pas serve` container;
 `--target cluster` talks to the Kubernetes Service.
@@ -44,13 +45,13 @@ experiments.
 """
 ```
 
-- The triple-quoted string at the top of a module is its *docstring*. Here it lists every command. It is not just a comment: line 212 passes `__doc__` (this string) to argparse as the description, so `uv run pas --help` prints exactly this text. One source of truth for "what commands exist".
+- The triple-quoted string at the top of a module is its *docstring*. Here it lists every command. It is not just a comment: line 219 passes `__doc__` (this string) to argparse as the description, so `uv run pas --help` prints exactly this text. One source of truth for "what commands exist".
 - Lines 16–18 list the Stage 3 measurement commands. Both write raw data into a new folder under `results/` and a short summary under `profiles/` (see `profiling:` in `configs/base.yaml`). `profile startup` adds replicas to the cluster one at a time and times every startup phase; `profile capacity` loads one replica with increasing load to find how much it can serve within the SLO.
-- Lines 20–23 list the Stage 4 commands. `fetch-trace` downloads the request log named in `trace:` (the BurstGPT CSV). `trace stats` prints what the configured window looks like (how many requests, average and peak rate, burstiness, prompt and output lengths) without sending anything, so you can choose a window cheaply. `replay` sends the window's requests, at their recorded times, to a fixed number of replicas (`autoscaler.params.replicas`) and records every request's latency.
-- Lines 25–26 explain the `--target` option shared by all commands: which model server a command talks to. `local` is the single Docker container from `pas serve`, `cluster` is the Kubernetes Service in front of all replicas. `server_url()` in `config.py` turns the name into a URL.
-- Lines 28–30 state the key design rule: every command accepts the same `-c` / `--set` override flags, so a quick manual command and a full experiment resolve their config the same way.
+- Lines 20–24 list the Stage 4 commands. `fetch-trace` downloads the request log named in `trace:` (the BurstGPT CSV). `trace stats` prints what the configured window looks like (how many requests, average and peak rate, burstiness, prompt and output lengths) without sending anything, so you can choose a window cheaply. `replay` sends the window's requests, at their recorded times, to a fixed number of replicas (`autoscaler.params.replicas`) and records every request's latency. `analyze DIRS...` reads one or more finished replay folders (`DIRS...` means: one or more folder names) and writes comparison tables and charts; it sends no requests, so it needs no server.
+- Lines 26–27 explain the `--target` option shared by all commands: which model server a command talks to. `local` is the single Docker container from `pas serve`, `cluster` is the Kubernetes Service in front of all replicas. `server_url()` in `config.py` turns the name into a URL.
+- Lines 29–31 state the key design rule: every command accepts the same `-c` / `--set` override flags, so a quick manual command and a full experiment resolve their config the same way.
 
-### Lines 33–51: Imports
+### Lines 34–52: Imports
 
 ```python
 from __future__ import annotations
@@ -79,7 +80,7 @@ from pas.util import PasError, download, run, wait_until
 - `httpx` is the HTTP client library (like `requests`, but it also supports `async` and streaming). `pydantic` is imported only so `main()` can catch `pydantic.ValidationError` (a bad config value).
 - The `pas.*` imports are this project's own modules: the backend registry, the backend-independent metric names and `POD_NAME_VAR` (the replica-name variable, used in `serve`), the streaming request client, the config loader (plus `server_url`, which maps `--target` to a URL, and `REPO_ROOT`, the repository folder that relative paths in the config start from), the `/metrics` text parser, `fmt_summary` (formats a percentile summary as one short line, used by `pas trace stats`), and the shared helpers. `run` is a thin wrapper around `subprocess.run` that echoes the command (`  $ docker ...`) before running it; `download` saves a URL to a file safely; `wait_until` polls a condition until it is true or a timeout passes.
 
-### Line 53: The local container name
+### Line 54: The local container name
 
 ```python
 CONTAINER = "pas-local"   # name of the single local `pas serve` container
@@ -88,7 +89,7 @@ CONTAINER = "pas-local"   # name of the single local `pas serve` container
 - `CONTAINER` is a module-level constant: the Docker container name for the one local replica. `serve` creates it and `stop` deletes it, so both must agree; a constant guarantees that.
 - Server URLs are not built here. Before Stage 3, a private helper `_base_url()` built them from a `--host-port` number you typed; now `server_url(cfg, target)` in `config.py` does it from the config's ports, so `cli.py` and the profilers share one definition.
 
-### Lines 56–57: `pas config`
+### Lines 57–58: `pas config`
 
 ```python
 def cmd_config(cfg: Config, args) -> None:
@@ -98,7 +99,7 @@ def cmd_config(cfg: Config, args) -> None:
 - Every `cmd_*` function has the same signature `(cfg, args)`: the validated `Config` and the parsed argparse namespace. That uniformity is what lets `main()` call any of them the same way (`args.fn(cfg, args)`).
 - `dump_config` returns the resolved config as YAML (base.yaml + override files + `--set`s). `end=""` stops `print` adding a second newline, because the YAML text already ends with one. This is the same text saved next to every result, so `pas config` shows you exactly what an experiment would record.
 
-### Lines 60–64: `_fetch`: download only if missing
+### Lines 61–65: `_fetch`: download only if missing
 
 ```python
 def _fetch(url: str, path: Path) -> None:
@@ -112,7 +113,7 @@ def _fetch(url: str, path: Path) -> None:
 - If the file already exists, print its size (`st_size` is bytes; `/ 1e6` gives megabytes; `:.0f` formats with no decimals) and do nothing else. This makes both commands *idempotent*: running them twice is harmless.
 - Otherwise `download(url, path)` (in `util.py`) streams the file to `<path>.part` and renames it when complete. That is why `path.exists()` is a safe test: an interrupted download leaves only the `.part` file, never a truncated file under the real name, so the next run starts over instead of accepting a broken file as "already present".
 
-### Lines 67–68: `pas fetch-model`
+### Lines 68–69: `pas fetch-model`
 
 ```python
 def cmd_fetch_model(cfg: Config, args) -> None:
@@ -122,7 +123,7 @@ def cmd_fetch_model(cfg: Config, args) -> None:
 - The URL follows Hugging Face's pattern `https://huggingface.co/<repo>/resolve/main/<file>`, where `main` is the branch. The repo and file name come from the config, so a different model is a config change, not a code change.
 - `cfg.model.local_path` is a property in `config.py`: repo root / `local_dir` / `file`, as a `pathlib.Path`.
 
-### Lines 71–72: `pas fetch-trace` (Stage 4)
+### Lines 72–73: `pas fetch-trace` (Stage 4)
 
 ```python
 def cmd_fetch_trace(cfg: Config, args) -> None:
@@ -131,7 +132,7 @@ def cmd_fetch_trace(cfg: Config, args) -> None:
 
 - Downloads the trace named in the config: the URL is `trace.url` and the destination is `trace.path`, which is relative to the repository, so it is joined onto `REPO_ROOT` (the `/` operator joins `Path` parts). This makes the command work from any current directory.
 
-### Lines 75–87: `pas trace stats` (Stage 4)
+### Lines 76–88: `pas trace stats` (Stage 4)
 
 ```python
 def cmd_trace(cfg: Config, args) -> None:
@@ -155,7 +156,21 @@ def cmd_trace(cfg: Config, args) -> None:
 - If the window is empty (e.g. a start time past the end of the trace), say so and stop, instead of crashing on statistics of nothing. `:g` prints a number in its shortest form (`1200.0` as `1200`).
 - The five `print` lines form a small table (the fixed-width labels line the values up): the number of requests and the replay duration; the mean rate and the *peak* rate, the busiest 10 seconds, which is what an autoscaler must absorb; the inter-arrival CV (standard deviation of the gaps between arrivals divided by their mean; 1 for random Poisson arrivals, higher means burstier); and the prompt and output length distributions (`fmt_summary` prints p50 and the p10..p90 range; `unit=''` because these are token counts, not seconds), each with how many requests were clamped to `max_input_tokens` / `max_output_tokens`. Many clamped requests would mean the replay differs noticeably from the real trace.
 
-### Lines 90–93: `pas replay` (Stage 4)
+### Lines 91–94: `pas analyze` (Stage 4)
+
+```python
+def cmd_analyze(cfg: Config, args) -> None:
+    from pas.analysis import analyze
+
+    analyze(cfg, [Path(p) for p in args.runs])
+```
+
+- Hands over to `analyze()` in `src/pas/analysis.py` (page 09), which compares finished replays: it recomputes every number from the saved per-request records, writes tables and three PNG charts into a new `results/` folder, and prints the runs table.
+- The import is *inside* the function (a lazy import, like the other commands): `analysis.py` pulls in matplotlib, which takes a noticeable fraction of a second to import, and only `pas analyze` needs it.
+- `args.runs` is the list of folder names typed on the command line (strings; see the `analyze` subparser below). `[Path(p) for p in args.runs]` turns each into a `pathlib.Path`, the type `analyze` expects. A shell pattern such as `results/*_replay_stage4` is expanded by the shell into many folder names before `pas` even starts.
+- `cfg` is still needed: the SLO used to judge the requests comes from the config and the capacity profile, and the output folder is created like any other result (with the resolved config saved next to it).
+
+### Lines 97–100: `pas replay` (Stage 4)
 
 ```python
 def cmd_replay(cfg: Config, args) -> None:
@@ -167,7 +182,7 @@ def cmd_replay(cfg: Config, args) -> None:
 - Hands over to `replay()` in `src/pas/replay.py` (page 08), with the `--target` the user chose: `cluster` replays through the Kubernetes Service against `autoscaler.params.replicas` replicas; `local` against the single `pas serve` container. All the logic lives in `replay.py`, so scripts (e.g. `scripts/stage4/replay_fixed.py`) can call the same function; the CLI only parses arguments.
 - `check=args.session_check` passes on the `--session-check` flag (defined in `main()` below). When it is set, `replay()` first re-measures the capacity profile's reference point (a short *session check*, about 1.5 minutes) and saves it with the results, so you can tell whether this machine is running faster or slower than when the profile was made. It is off by default because it adds time to every replay.
 
-### Lines 96–112: `pas serve`: build the `docker run` command
+### Lines 103–119: `pas serve`: build the `docker run` command
 
 ```python
 def cmd_serve(cfg: Config, args) -> None:
@@ -201,7 +216,7 @@ def cmd_serve(cfg: Config, args) -> None:
 - `spec.image`: the image to run. Everything after the image name goes to the container, not to Docker.
 - The comment and the last line pass the server's arguments (model path, port, thread count, slots, `--metrics`, ...), with one change (Stage 4). Since Stage 4 the llama.cpp arguments contain the text `$(POD_NAME)` (the model alias list, see `llamacpp.py`). In a Kubernetes pod, Kubernetes replaces `$(VAR)` in container arguments with the value of the environment variable `VAR`; Docker has no such feature and would pass the text literally. So `serve` does the replacement itself: `a.replace("$(POD_NAME)", "pas-local")` for every argument `a`. `*( ... for a in spec.args)` is a generator expression unpacked into the list. The local replica therefore reports itself as `pas-local` in its responses, as a pod reports its pod name. Note that this replaces only the text in the arguments; the `POD_NAME` environment variable itself is not set in the local container (nothing reads it there).
 
-### Lines 113–125: Time the startup, poll health until ready
+### Lines 120–132: Time the startup, poll health until ready
 
 ```python
     t0 = time.perf_counter()
@@ -228,7 +243,7 @@ def cmd_serve(cfg: Config, args) -> None:
 - On timeout we raise `PasError` with the next debugging step (`docker logs pas-local`). The container is left running so you *can* read its logs.
 - The final prints report both durations (`time.perf_counter() - t0` is total time to ready) and where to reach the server (`url`) and its Prometheus-format metrics page.
 
-### Lines 128–130: `pas stop`
+### Lines 135–137: `pas stop`
 
 ```python
 def cmd_stop(cfg: Config, args) -> None:
@@ -238,7 +253,7 @@ def cmd_stop(cfg: Config, args) -> None:
 
 - The same quiet, non-failing `docker rm -f` as in `serve`. It prints "removed" even if there was nothing to remove: `stop` only promises "afterwards no container exists", which is idempotent.
 
-### Lines 133–145: `_smoke`: one connection, three calls
+### Lines 140–152: `_smoke`: one connection, three calls
 
 ```python
 async def _smoke(cfg: Config, args) -> None:
@@ -265,7 +280,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `res = await stream_completion(...)`: send one streamed completion and record timings (time to first token, gaps between tokens, total) in a `RequestResult`.
 - `after`: read the metrics again, so the difference shows what the server itself counted for this request.
 
-### Lines 147–159: Report the client-side timings
+### Lines 154–166: Report the client-side timings
 
 ```python
     if not res.ok:
@@ -292,7 +307,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `TPOT` (time per output token) is the average gap between tokens after the first. It is `None` when fewer than 2 tokens arrived, hence the `if`. `1 / tpot` converts it to tokens per second for this single stream.
 - `end-to-end`: total time from sending the request to the last byte.
 
-### Lines 161–168: Server-side metrics, in canonical names
+### Lines 168–175: Server-side metrics, in canonical names
 
 ```python
     print("\n--- canonical metrics (server-side, after the request) ---")
@@ -311,7 +326,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `f"{m:26s}= ..."` pads the name to 26 characters so the values line up in a column; `:g` prints numbers compactly (`64.0` becomes `64`).
 - `missing` lists canonical metrics this backend does not expose at all (for CPU llama.cpp: KV-cache usage and preemptions). Printing them is a reminder that "missing" is not "zero".
 
-### Lines 170–180: Sanity checks that fail loudly
+### Lines 177–187: Sanity checks that fail loudly
 
 ```python
     # Sanity checks. These turn silent measurement bugs into loud failures.
@@ -333,7 +348,7 @@ async def _smoke(cfg: Config, args) -> None:
 - `canon_after.get(gen, 0)` returns 0 if the metric is absent, so a missing metric also shows up as a mismatch rather than a crash.
 - `"; ".join(problems)` glues the messages into one line. If there are none, print `checks: OK`.
 
-### Lines 183–184: `cmd_smoke`: bridge from normal code to async
+### Lines 190–191: `cmd_smoke`: bridge from normal code to async
 
 ```python
 def cmd_smoke(cfg: Config, args) -> None:
@@ -342,7 +357,7 @@ def cmd_smoke(cfg: Config, args) -> None:
 
 - `main()` is ordinary (synchronous) code, but `_smoke` is a coroutine. `asyncio.run(...)` creates an event loop (the scheduler that runs coroutines and resumes them when their network data arrives), runs `_smoke` to completion, then closes the loop. That's the standard way to enter async code from a plain function.
 
-### Lines 187–193: `cmd_cluster`: lazy import and a dispatch dict
+### Lines 194–200: `cmd_cluster`: lazy import and a dispatch dict
 
 ```python
 def cmd_cluster(cfg: Config, args) -> None:
@@ -356,9 +371,9 @@ def cmd_cluster(cfg: Config, args) -> None:
 
 - `from pas.deploy import cluster` inside the function is a *lazy import*: the cluster module (and what it pulls in: YAML generation, Helm values, the Prometheus client) is only loaded when you actually run a `cluster` command. Stage 1 commands start a little faster and don't depend on it.
 - `render` is special because it returns a string to print; the other actions do their own printing.
-- `{"up": cluster.up, ...}[args.action](cfg)` is a *dispatch dict*: a dictionary from action name to function, indexed by the chosen action, and the resulting function is called with `cfg`. It's a compact replacement for an `if/elif` chain. argparse already restricts `action` to the four allowed values (line 230), so the lookup cannot fail.
+- `{"up": cluster.up, ...}[args.action](cfg)` is a *dispatch dict*: a dictionary from action name to function, indexed by the chosen action, and the resulting function is called with `cfg`. It's a compact replacement for an `if/elif` chain. argparse already restricts `action` to the four allowed values (line 243), so the lookup cannot fail.
 
-### Lines 196–202: `cmd_profile`: the two Stage 3 profilers
+### Lines 203–209: `cmd_profile`: the two Stage 3 profilers
 
 ```python
 def cmd_profile(cfg: Config, args) -> None:
@@ -376,7 +391,7 @@ def cmd_profile(cfg: Config, args) -> None:
 - `profile_capacity(cfg, args.target)` passes the target on: capacity can be measured on the local container (`--target local`, the default) or on one replica in the cluster (`--target cluster`).
 - When they measure the cluster, both profilers first apply their own config to it: they re-apply the model-server Deployment from the loaded config (`apply_model_server` in `cluster.py`) and wait until exactly one replica is running. Why: the cluster might still be running with settings from an earlier `pas cluster up` (other threads, no emulated delay), and the results folder records the config *loaded by this command*. Applying it first makes the recorded config and the measured server the same thing. With `--target local` the capacity profiler cannot do that (it does not start containers); it only checks that `/health` answers, so start `pas serve` with the same `-c`/`--set` options first. Both profilers also refuse to run on battery (`experiment.require_ac_power`).
 
-### Lines 205–210: `main()`: shared options in a parent parser
+### Lines 212–217: `main()`: shared options in a parent parser
 
 ```python
 def main(argv: list[str] | None = None) -> int:
@@ -387,13 +402,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="which model server to talk to: the `pas serve` container or the Kubernetes Service")
 ```
 
-- `main(argv=None) -> int`: `argv` lets tests pass arguments as a list; `None` means "use the real command line" (`sys.argv[1:]`). It *returns* an exit status instead of exiting, which makes it testable; line 257 (and the console-script wrapper that `uv run pas` uses) turns the return value into the process exit code. By Unix convention, 0 means success and anything else failure, which is what shell scripts and CI check.
+- `main(argv=None) -> int`: `argv` lets tests pass arguments as a list; `None` means "use the real command line" (`sys.argv[1:]`). It *returns* an exit status instead of exiting, which makes it testable; line 270 (and the console-script wrapper that `uv run pas` uses) turns the return value into the process exit code. By Unix convention, 0 means success and anything else failure, which is what shell scripts and CI check.
 - `common` is a parser that is never used on its own; it only holds the options every subcommand shares. `add_help=False` stops it from adding its own `-h/--help`, which would clash with each subcommand's.
 - `action="append", default=[]`: the flag can be repeated, and each use adds to a list (`-c a.yaml -c b.yaml` gives `["a.yaml", "b.yaml"]`). Later files override earlier ones in `load_config`.
 - `--set key.path=value` works the same way for single values, e.g. `--set cluster.scrape_interval_s=10`.
 - `--target` with `choices=["local", "cluster"]` accepts only those two words (argparse rejects anything else and lists the choices in `--help`), read as `args.target`. `default="local"` keeps Stage 1 behavior: without the flag, commands talk to the `pas serve` container. It replaced the earlier `--host-port` option (a raw port number): naming *which* server you mean, and keeping the port numbers in the config, means you cannot point a command at a wrong port by typo, and the ports have one source of truth.
 
-### Lines 212–227: Top-level parser and the simple subcommands
+### Lines 219–237: Top-level parser and the simple subcommands
 
 ```python
     p = argparse.ArgumentParser(prog="pas", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -408,6 +423,9 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--session-check", action="store_true",
                     help="first re-measure the profile's reference point and save it with the results (~1.5 min)")
     rp.set_defaults(fn=cmd_replay)
+    an = sub.add_parser("analyze", parents=[common])
+    an.add_argument("runs", nargs="+", help="replay results folders, e.g. results/*_replay_stage4")
+    an.set_defaults(fn=cmd_analyze)
     sp = sub.add_parser("serve", parents=[common])
     sp.add_argument("--timeout", type=float, default=120, help="seconds to wait for the model to load")
     sp.set_defaults(fn=cmd_serve)
@@ -419,9 +437,10 @@ def main(argv: list[str] | None = None) -> int:
 - `sub.add_parser("config", parents=[common])` creates the `config` subcommand and copies in all options of `common`. Because they live on each subcommand, you write them after the command name: `uv run pas smoke --target cluster`, not `uv run pas --target cluster smoke`.
 - `.set_defaults(fn=cmd_config)` stores a value in the parsed result even though no flag sets it: after parsing `pas config`, `args.fn` is the function `cmd_config`. This is how `main()` knows which function to call without any `if args.cmd == ...` chain.
 - `fetch-trace` (Stage 4) needs no options of its own. `replay` (Stage 4) has one: `--session-check`. `action="store_true"` makes it an on/off switch that takes no value: `args.session_check` is `True` if the flag was typed and `False` otherwise. As with `serve` below, the parser is kept in a variable (`rp`) so the option can be added before `set_defaults`. `trace` takes a positional `action` whose only choice today is `stats`; making it a choice now leaves room for more trace subcommands without changing the command's shape (it works like `cluster` and `profile` below).
+- `analyze` (Stage 4) takes a positional argument `runs` with `nargs="+"`: *one or more* values, collected into a list (`args.runs`). With `nargs="+"`, `pas analyze` with no folder is an argparse error ("the following arguments are required: runs"), so a forgotten folder is caught before anything runs. `help=` gives the text shown by `pas analyze --help`, including an example glob pattern.
 - `serve` gets one extra option, `--timeout` (float seconds to wait for health), so its parser is kept in a variable `sp` to add it before `set_defaults`.
 
-### Lines 228–237: `smoke`, `cluster` and `profile` subcommands
+### Lines 238–247: `smoke`, `cluster` and `profile` subcommands
 
 ```python
     sm = sub.add_parser("smoke", parents=[common])
@@ -440,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
 - `cluster` adds a *positional* argument `action` (no dashes, so it's required and identified by position: `pas cluster up`). `choices=[...]` makes argparse reject anything else with a clear error and lists the choices in `--help`.
 - `profile` (Stage 3) works the same way: a required positional argument `what` (`startup` or `capacity`), dispatched to `cmd_profile`. Like every subcommand it inherits `-c`, `--set` and `--target` from `common`, so `uv run pas profile capacity --target cluster --set profiling.capacity.max_step_s=60` works.
 
-### Lines 239–260: Parse, load config, run, map errors to exit codes
+### Lines 249–270: Parse, load config, run, map errors to exit codes
 
 ```python
     args = p.parse_args(argv)
@@ -478,7 +497,7 @@ if __name__ == "__main__":
 
 ### Design notes
 
-- **Thin CLI, logic elsewhere.** Commands are short and delegate to modules that scripts and tests also use (`config`, `client`, `backends`, `deploy.cluster`, `trace`, `replay`). The CLI adds only argument parsing and printing.
+- **Thin CLI, logic elsewhere.** Commands are short and delegate to modules that scripts and tests also use (`config`, `client`, `backends`, `deploy.cluster`, `trace`, `replay`, `analysis`). The CLI adds only argument parsing and printing.
 - **One config path for everything.** Every subcommand gets `-c`/`--set` via `parents=[common]`, and `main()` loads the config before dispatching. A manual `pas smoke` and an experiment can't silently use different settings.
 - **One container spec.** `serve` and the Kubernetes Deployment are both built from `backend.container_spec()`, including the CPU budget, so laptop-Docker numbers and cluster numbers are comparable.
 - **Expected vs unexpected errors.** `PasError`, `ValidationError` and `CalledProcessError` (a failed external command such as `docker run` or `kubectl`) become short messages with exit code 1; everything else keeps its traceback. A pitfall of this split: failures from `httpx` (e.g. a 404 in `fetch-model` or `fetch-trace`, or `pas smoke` against a port where nothing listens) still show tracebacks, which is noisy but honest.

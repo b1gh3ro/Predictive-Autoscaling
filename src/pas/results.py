@@ -11,6 +11,7 @@ numeric suffix.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -26,7 +27,8 @@ from pas.util import PasError, run
 class RunDir:
     """One experiment's output folder."""
 
-    def __init__(self, cfg: Config, kind: str):
+    def __init__(self, cfg: Config, kind: str, power: str | None = None):
+        """`power`: the power source if the caller already checked it (avoids asking Windows twice)."""
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         base = REPO_ROOT / cfg.experiment.results_dir / f"{stamp}_{kind}_{cfg.experiment.name}"
         path, n = base, 1
@@ -36,7 +38,7 @@ class RunDir:
         path.mkdir(parents=True)
         self.path = path
         (path / "config.yaml").write_text(dump_config(cfg))
-        self.write_json("environment.json", environment_snapshot(cfg))
+        self.write_json("environment.json", environment_snapshot(cfg, power))
 
     def write_json(self, name: str, obj) -> Path:
         p = self.path / name
@@ -101,7 +103,27 @@ def _git(*args: str) -> str:
     return run(["git", "-C", str(REPO_ROOT), *args], echo=False, capture=True, check=False).stdout.strip()
 
 
-def environment_snapshot(cfg: Config) -> dict:
+# Files whose changes can change a measurement. Docs and notes don't count.
+CODE_PATHS = ("src/", "scripts/", "configs/", "tests/", "pyproject.toml", "uv.lock")
+
+
+@functools.cache
+def code_state() -> dict:
+    """The git commit, and whether code had uncommitted changes, as of this process's first use.
+
+    Cached for the whole process on purpose: Python loads the code once, when a
+    program starts, so a long measurement script keeps running the code it
+    started with even if files are edited or commits are made meanwhile.
+    Re-reading git for every results folder would then record code the
+    process isn't running (this happened in the Stage 4 measurement; NOTES.md).
+    """
+    changed = [line[3:] for line in _git("status", "--porcelain").splitlines()]
+    return {"git_commit": _git("rev-parse", "HEAD"),
+            # Uncommitted code changes mean the commit alone does not reproduce this run.
+            "git_dirty": any(path.startswith(CODE_PATHS) for path in changed)}
+
+
+def environment_snapshot(cfg: Config, power: str | None = None) -> dict:
     """Everything about the machine and code that could change a measurement."""
     cpu_model = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                       if line.startswith("model name")), platform.processor())
@@ -110,12 +132,8 @@ def environment_snapshot(cfg: Config) -> dict:
     model = cfg.model.local_path
     return {
         "time_utc": datetime.now(UTC).isoformat(),
-        "git_commit": _git("rev-parse", "HEAD"),
-        # Uncommitted changes mean the commit alone does not reproduce this run.
-        # profiles/ is measurement output, not code, so it doesn't count.
-        "git_dirty": any(not line[3:].startswith(f"{cfg.profiling.profiles_dir}/")
-                         for line in _git("status", "--porcelain").splitlines()),
-        "power_source": power_source(),
+        **code_state(),
+        "power_source": power or power_source(),
         "hostname": platform.node(),
         "kernel": platform.release(),
         "cpu_model": cpu_model,

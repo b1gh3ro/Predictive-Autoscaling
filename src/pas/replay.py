@@ -1,9 +1,9 @@
 """Replay a trace window against a fixed number of replicas (Stage 4).
 
 What one replay does:
-  1. Deploy the config and scale to `autoscaler.params.replicas` (the
-     "static" policy: no autoscaling yet; autoscalers arrive in Stage 5).
-  2. Wait until every replica is Ready and scraped by Prometheus.
+  1. Deploy the config and scale to `autoscaler.params.static.replicas`
+     (the "static" policy: no autoscaling yet; autoscalers arrive in Stage 5).
+  2. Wait until every replica is Ready, scraped by Prometheus, and idle.
   3. Prepare one unique prompt per trace request, of exactly its recorded
      length (before the clock starts, so it doesn't disturb the replay).
   4. Send every request at its trace time (open loop), forcing its recorded
@@ -20,14 +20,12 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 
-import httpx
-from pydantic import BaseModel, ConfigDict, Field
-
 from pas.backends import get_backend
 from pas.config import Config, server_url
-from pas.deploy.cluster import apply_model_server, cluster_exists, wait_for_scrape_targets, wait_idle, wait_settled
-from pas.loadgen import Planned, open_loop, step_summary
-from pas.profiling.capacity import session_check
+from pas.deploy.ops import prepare_replicas, require_healthy
+from pas.loadgen import Planned, open_loop, step_summary, ttft_or_giveup
+from pas.plugins import params
+from pas.profiling.session import session_check
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
 from pas.slo import SloModel
@@ -36,60 +34,79 @@ from pas.trace import describe, load_trace
 from pas.util import PasError
 
 
-class StaticParams(BaseModel):
-    """`autoscaler.params` for policy `static`: a fixed replica count."""
-
-    model_config = ConfigDict(extra="forbid")
-    replicas: int = Field(ge=1)
-
-
 def replicas_for(cfg: Config) -> int:
+    """The replica count to replay with. Only the static policy exists so far (autoscalers: Stage 5)."""
     if cfg.autoscaler.policy != "static":
-        raise PasError(f"autoscaler.policy={cfg.autoscaler.policy!r}: Stage 4 replays only with a fixed "
-                       "replica count (policy static); autoscalers come in Stage 5")
-    return StaticParams.model_validate(cfg.autoscaler.params).replicas
+        raise PasError(f"autoscaler.policy={cfg.autoscaler.policy!r}: replays support only a fixed "
+                       "replica count (policy static) so far")
+    return params(cfg, "autoscaler").replicas
 
 
-def replay_summary(records: list[dict], replicas: int) -> dict:
+def check_kv_capacity(cfg: Config) -> None:
+    """Each replica must fit max_concurrency requests of the largest allowed size at once;
+    otherwise long requests fail or stall because of the KV-cache size, not the load."""
+    backend = get_backend(cfg)
+    need = backend.max_concurrency * (cfg.trace.max_input_tokens + cfg.trace.max_output_tokens)
+    if backend.kv_capacity_tokens < need:
+        raise PasError(f"KV cache too small: {backend.kv_capacity_tokens} token positions per replica, but "
+                       f"{backend.max_concurrency} requests x ({cfg.trace.max_input_tokens} + "
+                       f"{cfg.trace.max_output_tokens}) tokens may run at once ({need})")
+
+
+def replay_summary(records: list[dict], replicas: int, max_lag_s: float) -> dict:
     """Everything one replay produced, in one dict: load, latency, SLO attainment, placement, cost."""
-    base = step_summary(records)
     n = len(records)
     # The replay's span, from the first send until the LAST request ended, successful or not
     # (step_summary's wall_s stops at the last successful one, which suits throughput, not cost).
     ends = [r["sent_mono"] + r["e2e_s"] for r in records if r.get("e2e_s") is not None]
     makespan = (max(ends) - min(r["sent_mono"] for r in records)) if ends else 0.0
-    served = Counter(r.get("served_by") or "unknown" for r in records if r["ok"])
-    summary = {
-        **base,
+    share = (lambda key: sum(r[key] for r in records) / n) if n else (lambda key: 0.0)
+    return {
+        **step_summary(records, max_lag_s),
         "replicas": replicas,
         # SLO attainment over ALL requests (a failed request counts as a violation).
-        "slo_attainment": sum(r["slo_ok"] for r in records) / n if n else 0.0,
-        "ttft_attainment": sum(r["ttft_ok"] for r in records) / n if n else 0.0,
-        "tpot_attainment": sum(r["tpot_ok"] for r in records) / n if n else 0.0,
-        "requests_per_pod": dict(sorted(served.items())),
+        "slo_attainment": share("slo_ok"),
+        "ttft_attainment": share("ttft_ok"),
+        "tpot_attainment": share("tpot_ok"),
+        "requests_per_pod": dict(sorted(Counter(r.get("served_by") or "unknown" for r in records if r["ok"]).items())),
         "timeouts": sum("Timeout" in (r.get("error") or "") for r in records),
-        # TTFT percentiles above cover successful requests only, so they look best exactly when
-        # overload is worst. Here a failed request counts with the time it was given up at: a
-        # lower bound on its TTFT (it would have been at least that slow).
-        "ttft_incl_failures_s": summarize(r["ttft_s"] if r["ok"] else r.get("e2e_s") for r in records),
-    }
-    if makespan > 0:
-        summary["makespan_s"] = makespan
+        # The TTFT percentiles of step_summary cover successful requests only; this one counts
+        # failures at their give-up time, so they can't vanish from the tail.
+        "ttft_incl_failures_s": summarize(ttft_or_giveup(r) for r in records),
+        "makespan_s": makespan,
         # Static policy: N replicas are held for the whole replay. (Deploying and settling
         # before the clock starts are not counted; they are the same for every replica count.)
-        summary["replica_seconds"] = replicas * makespan
-        summary["goodput_req_per_s"] = sum(r["slo_ok"] for r in records) / makespan   # requests meeting the SLO
-    return summary
+        "replica_seconds": replicas * makespan,
+        "goodput_req_per_s": share("slo_ok") * n / makespan if makespan else 0.0,   # requests meeting the SLO
+    }
+
+
+def _print_summary(s: dict, session: dict | None) -> None:
+    print(f"\n  requests        {s['ok']}/{s['requests']} ok" + (f", {s['errors']} errors" if s["errors"] else ""))
+    print(f"  SLO attainment  {s['slo_attainment']:.1%}  (TTFT {s['ttft_attainment']:.1%}, "
+          f"TPOT {s['tpot_attainment']:.1%})")
+    if session:
+        print(f"  machine         {session['ratio']:.0%} of the profile's reference throughput")
+    if s["ok"]:
+        print(f"  TTFT            {fmt_summary(s['ttft_s'], 1000, 'ms')}   p99 {s['ttft_s']['p99'] * 1000:.0f}ms"
+              "  (successful requests)")
+        print(f"  TTFT, all       {fmt_summary(s['ttft_incl_failures_s'], 1000, 'ms')}  "
+              f"(failures counted at give-up time; {s['timeouts']} timeouts)")
+        print(f"  TPOT            {fmt_summary(s['tpot_s'], 1000, 'ms')}")
+    print(f"  cost            {s['replica_seconds']:.0f} replica-seconds; goodput {s['goodput_req_per_s']:.2f} req/s")
+    print(f"  per pod         {s['requests_per_pod']}")
+    if s["generator_lagging"]:
+        print("  WARNING: the load generator fell behind the schedule; the trace was not replayed faithfully")
 
 
 def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     """`pas replay`: one trace window against a fixed replica count.
 
-    check=True first re-measures the profile's reference point
-    (profiling.capacity.session_check) and saves it with the results, so each
-    replay records how the machine was performing at that moment. The laptop
-    varies ~30% between sessions (NOTES.md, Stage 3). With idle replicas, the
-    one-request-at-a-time check behaves like the single replica the profile used.
+    check=True first re-measures the profile's reference point (session check)
+    and saves it with the results, so each replay records how the machine was
+    performing at that moment: the laptop varies ~30% between sessions
+    (NOTES.md, Stage 3). With idle replicas, the one-request-at-a-time check
+    behaves like the single replica the profile used.
     """
     power = require_ac_power(cfg)
     backend = get_backend(cfg)
@@ -98,32 +115,16 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     if not trace:
         raise PasError("the configured trace window holds no requests; check trace.window_start_s")
     slo = SloModel.from_profile(cfg)
-    # Each replica must fit max_concurrency requests of the largest allowed size at once;
-    # otherwise long requests fail or stall because of the KV-cache size, not the load.
-    need = backend.max_concurrency * (cfg.trace.max_input_tokens + cfg.trace.max_output_tokens)
-    if backend.kv_capacity_tokens < need:
-        raise PasError(f"KV cache too small: {backend.kv_capacity_tokens} token positions per replica, but "
-                       f"{backend.max_concurrency} requests x ({cfg.trace.max_input_tokens} + "
-                       f"{cfg.trace.max_output_tokens}) tokens may run at once ({need})")
+    check_kv_capacity(cfg)
     if target == "cluster":
-        if not cluster_exists(cfg):
-            raise PasError("no cluster; run: uv run pas cluster up")
         replicas = replicas_for(cfg)
-        apply_model_server(cfg)
-        wait_settled(cfg, replicas)
-        if not wait_for_scrape_targets(cfg):
-            raise PasError("Prometheus is not scraping every replica; the replay would go unrecorded")
-        if not wait_idle(cfg):
-            raise PasError("replicas are still busy with earlier requests after 15 minutes")
+        prepare_replicas(cfg, replicas)
     else:
         replicas = 1
-        try:
-            httpx.get(url + backend.container_spec().health_path, timeout=5).raise_for_status()
-        except httpx.HTTPError as e:
-            raise PasError(f"no healthy model server at {url} ({e}); run: uv run pas serve") from e
+        require_healthy(cfg, url, "run: uv run pas serve")
 
     session = session_check(cfg, url) if check else None
-    out = RunDir(cfg, "replay")
+    out = RunDir(cfg, "replay", power=power)
     window = describe(cfg, trace)
     out.write_json("trace_window.json", window)
     out.write_json("slo.json", slo.describe())
@@ -134,37 +135,21 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
           f"{replicas} replica(s) on {target}, power={power}\nresults -> {out.path}")
 
     print("preparing prompts of exact token lengths ...")
-    factory = PromptFactory(url, backend, cfg.experiment.seed)
-    plan = [Planned(r.t, factory.make(r.input_tokens), r.output_tokens,
+    prompts = PromptFactory(url, backend, cfg.experiment.seed).make_each([r.input_tokens for r in trace])
+    plan = [Planned(r.t, prompt, r.output_tokens,
                     tags={"trace_t": r.trace_t, "trace_model": r.model, "log_type": r.log_type, "copy": r.copy,
                           "input_tokens": r.input_tokens, "output_tokens": r.output_tokens})
-            for r in trace]
+            for r, prompt in zip(trace, prompts, strict=True)]
 
     print("replaying ...")
+
     def judge_and_save(r: dict) -> None:
         # Called as each request ends: a crash mid-replay keeps everything measured so far.
         r.update(slo.judge(r["input_tokens"], r["ttft_s"], r["tpot_s"], completed=r["ok"]))
         out.append_jsonl("requests.jsonl", r)
 
     records = asyncio.run(open_loop(url, backend, plan, on_record=judge_and_save, replicas=replicas))
-
-    summary = replay_summary(records, replicas)
+    summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s)
     out.write_json("summary.json", summary)
-    print(f"\n  requests        {summary['ok']}/{summary['requests']} ok"
-          + (f", {summary['errors']} errors" if summary.get("errors") else ""))
-    print(f"  SLO attainment  {summary['slo_attainment']:.1%}  (TTFT {summary['ttft_attainment']:.1%}, "
-          f"TPOT {summary['tpot_attainment']:.1%})")
-    if session:
-        print(f"  machine         {session['ratio']:.0%} of the profile's reference throughput")
-    if summary.get("ok"):
-        print(f"  TTFT            {fmt_summary(summary['ttft_s'], 1000, 'ms')}   p99 {summary['ttft_s']['p99'] * 1000:.0f}ms"
-              "  (successful requests)")
-        print(f"  TTFT, all       {fmt_summary(summary['ttft_incl_failures_s'], 1000, 'ms')}  "
-              f"(failures counted at give-up time; {summary['timeouts']} timeouts)")
-        print(f"  TPOT            {fmt_summary(summary['tpot_s'], 1000, 'ms')}")
-        print(f"  cost            {summary['replica_seconds']:.0f} replica-seconds; "
-              f"goodput {summary['goodput_req_per_s']:.2f} req/s")
-    print(f"  per pod         {summary['requests_per_pod']}")
-    if summary.get("generator_lagging"):
-        print("  WARNING: the load generator fell behind the schedule; the trace was not replayed faithfully")
+    _print_summary(summary, session)
     return out
