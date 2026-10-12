@@ -25,6 +25,9 @@ from pas.prom import namespace_selector
 
 RELEASE = "kps"
 NAMESPACE = "monitoring"
+# Prometheus's address from inside the cluster (KEDA queries it from there); the
+# chart names the Service "<release>-kube-prometheus-stack-prometheus".
+PROMETHEUS_IN_CLUSTER = f"http://{RELEASE}-kube-prometheus-stack-prometheus.{NAMESPACE}.svc:9090"
 DATASOURCE = {"type": "prometheus", "uid": "prometheus"}   # uid of the chart's built-in datasource
 KUBELET_SCRAPE_S = 10   # cAdvisor (container CPU/memory) scrape interval
 DASHBOARD_UID = "pas-llm-serving"   # fixed id -> stable URL: /d/pas-llm-serving
@@ -71,6 +74,18 @@ def helm_values(cfg: Config) -> dict:
 
 
 # ---------------------------------------------------------------- shared queries
+
+def requests_in_system_query(cfg: Config) -> str:
+    """PromQL: requests running or queued on all model-server replicas together.
+
+    The load signal of the KEDA autoscaler, and how ops.wait_idle tells that the
+    replicas are idle. Terminating (draining) pods are still scraped, so their
+    in-flight requests count too.
+    """
+    m = get_backend(cfg).metric_map
+    sel = namespace_selector(cfg)
+    return f"sum({m[Metric.RUNNING]}{{{sel}}}) + sum({m[Metric.WAITING]}{{{sel}}})"
+
 
 def replica_queries(cfg: Config) -> dict[str, str]:
     """PromQL for replica counts and cost, from kube-state-metrics. One definition, used by the

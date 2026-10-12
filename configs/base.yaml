@@ -72,6 +72,9 @@ cluster:
   prometheus_host_port: 9090
   grafana_host_port: 3000
   monitoring_chart_version: "91.9.0"   # kube-prometheus-stack Helm chart (pinned)
+  # Autoscaling components (Stage 5), installed by `pas cluster up`, pinned:
+  keda_chart_version: "2.21.0"         # KEDA: scales on a Prometheus query (feeds the HPA an external metric)
+  metrics_server_chart_version: "3.14.0"   # metrics-server: container CPU for the plain CPU HPA
   # EMULATION, off by default. Each new replica first runs an init container
   # that sleeps this long while already holding its CPUs, the way a GPU replica
   # holds its GPU while loading weights for ~50 s or more. Laptop startup is
@@ -143,11 +146,27 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
 # Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
 # `params` holds one settings block per policy, so switching policy needs no other edit.
 
-autoscaler:                     # how many replicas
-  policy: static                # implemented: static. Planned: keda, hpa (Stage 5), ewma_ucb (Stage 6)
+autoscaler:                     # how many replicas (bounds: cluster.min_replicas / max_replicas)
+  # static:  a fixed count, no autoscaler
+  # keda:    Kubernetes' HPA fed by KEDA with requests in the system (running + queued) per replica
+  # hpa_cpu: Kubernetes' HPA on CPU utilization (the naive baseline: CPU reads ~60% with one
+  #          request and ~100% when full, so it can't tell "busy" from "overloaded"; NOTES.md, Stage 5)
+  # Planned: ewma_ucb (Stage 6). Both HPA policies run Kubernetes' real controller: its 15 s sync,
+  # 10% tolerance and stabilization windows are part of what is measured.
+  policy: static
   params:
     static:
       replicas: 2               # this many replicas for the whole run
+    keda:
+      target_per_replica: 3     # desired = ceil(requests in system / 3): 75% of 4 slots (latency breaks at ~75-90%)
+      scale_up_window_s: 0      # HPA stabilization windows (Kubernetes' defaults: 0 up, 300 down)
+      scale_down_window_s: 300
+      tail_s: 360               # keep recording after the replay: the scale-down window plus draining
+    hpa_cpu:
+      target_utilization_pct: 70
+      scale_up_window_s: 0
+      scale_down_window_s: 300
+      tail_s: 360
 
 victim_selection:               # which replica to remove on scale-down
   policy: kubernetes_default    # Kubernetes' own choice; ours come with the scale-down research

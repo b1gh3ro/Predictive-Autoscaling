@@ -43,6 +43,21 @@ class StaticParams(_Params):
     replicas: int = Field(ge=1)       # this many replicas for the whole run
 
 
+class _HpaParams(_Params):
+    """Settings shared by the policies that run Kubernetes' HPA."""
+    scale_up_window_s: int = Field(ge=0, le=3600)     # HPA behavior.scaleUp.stabilizationWindowSeconds
+    scale_down_window_s: int = Field(ge=0, le=3600)   # HPA behavior.scaleDown.stabilizationWindowSeconds
+    tail_s: float = Field(ge=0)                       # recording continues this long after the replay
+
+
+class KedaParams(_HpaParams):
+    target_per_replica: float = Field(gt=0)           # requests in the system (running + queued) per replica
+
+
+class HpaCpuParams(_HpaParams):
+    target_utilization_pct: int = Field(ge=1, le=100)
+
+
 class DrainParams(_Params):
     timeout_s: int = Field(ge=1)      # Kubernetes kills the pod after this long, drained or not
     settle_s: float = Field(ge=0)     # pause before checking: lets kube-proxy stop sending new connections
@@ -50,7 +65,7 @@ class DrainParams(_Params):
 
 
 POLICIES: dict[str, dict[str, type[_Params]]] = {
-    "autoscaler": {"static": StaticParams},
+    "autoscaler": {"static": StaticParams, "keda": KedaParams, "hpa_cpu": HpaCpuParams},
     "victim_selection": {"kubernetes_default": NoParams},
     "routing": {"kube_service": NoParams},
     "request_action": {"drain": DrainParams, "abort": NoParams},

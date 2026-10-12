@@ -97,6 +97,8 @@ class ClusterCfg(_Strict):
     prometheus_host_port: int
     grafana_host_port: int
     monitoring_chart_version: str
+    keda_chart_version: str
+    metrics_server_chart_version: str
     emulated_startup_delay_s: float = Field(ge=0)
 
     @model_validator(mode="after")

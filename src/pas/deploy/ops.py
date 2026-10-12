@@ -24,10 +24,10 @@ from contextlib import contextmanager
 import httpx
 
 from pas.backends import get_backend
-from pas.backends.base import Metric
 from pas.config import Config, load_config
 from pas.deploy.manifests import APP_SELECTOR, DEPLOYMENT_REF, llm_manifests, scrape_pool_prefix, to_yaml
-from pas.prom import Prometheus, namespace_selector
+from pas.deploy.monitoring import requests_in_system_query
+from pas.prom import Prometheus
 from pas.util import PasError, run, wait_until
 
 IDLE_TIMEOUT_S = 900   # leftover requests can take minutes each on the laptop (300 s client timeout)
@@ -140,9 +140,7 @@ def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
     measurement. Idle must be seen on two checks a full scrape interval apart,
     because Prometheus data is up to one scrape interval old.
     """
-    m = get_backend(cfg).metric_map
-    sel = namespace_selector(cfg)
-    busy = f"sum({m[Metric.RUNNING]}{{{sel}}}) + sum({m[Metric.WAITING]}{{{sel}}})"
+    busy = requests_in_system_query(cfg)
     prom = Prometheus(cfg)
     idle_since: list[float] = []
 

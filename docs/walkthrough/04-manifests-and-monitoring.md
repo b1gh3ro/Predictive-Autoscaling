@@ -338,7 +338,7 @@ desired, holding, ready and draining replicas, used by the dashboard and by scri
 `scripts/stage2/scaledown_inflight.py`; "holding" is the cost measure the Phase 4 study will build
 on. `deploy/cluster.py` installs both.
 
-### Lines 1–30: module docstring, imports and names
+### Lines 1–33: module docstring, imports and names
 
 ```python
 """Monitoring: Helm values for kube-prometheus-stack, plus our Grafana dashboard.
@@ -368,6 +368,9 @@ from pas.prom import namespace_selector
 
 RELEASE = "kps"
 NAMESPACE = "monitoring"
+# Prometheus's address from inside the cluster (KEDA queries it from there); the
+# chart names the Service "<release>-kube-prometheus-stack-prometheus".
+PROMETHEUS_IN_CLUSTER = f"http://{RELEASE}-kube-prometheus-stack-prometheus.{NAMESPACE}.svc:9090"
 DATASOURCE = {"type": "prometheus", "uid": "prometheus"}   # uid of the chart's built-in datasource
 KUBELET_SCRAPE_S = 10   # cAdvisor (container CPU/memory) scrape interval
 DASHBOARD_UID = "pas-llm-serving"   # fixed id -> stable URL: /d/pas-llm-serving
@@ -377,7 +380,7 @@ DASHBOARD_UID = "pas-llm-serving"   # fixed id -> stable URL: /d/pas-llm-serving
 - `KUBELET_SCRAPE_S` is used twice (Helm values and the CPU panel's window), so it is a constant.
 - A fixed `DASHBOARD_UID` gives the dashboard a stable URL across reinstalls.
 
-### Lines 33–70: `helm_values`
+### Lines 36–73: `helm_values`
 
 ```python
 def helm_values(cfg: Config) -> dict:
@@ -429,10 +432,22 @@ def helm_values(cfg: Config) -> dict:
 - `retention` keeps data only inside the pod; deleting the cluster deletes it.
 - Anonymous Admin login is safe only because the port is bound to 127.0.0.1 (`kind_config`).
 
-### Lines 73–95: `replica_queries`: the shared replica and cost queries
+### Lines 76–110: `replica_queries`: the shared replica and cost queries
 
 ```python
 # ---------------------------------------------------------------- shared queries
+
+def requests_in_system_query(cfg: Config) -> str:
+    """PromQL: requests running or queued on all model-server replicas together.
+
+    The load signal of the KEDA autoscaler, and how ops.wait_idle tells that the
+    replicas are idle. Terminating (draining) pods are still scraped, so their
+    in-flight requests count too.
+    """
+    m = get_backend(cfg).metric_map
+    sel = namespace_selector(cfg)
+    return f"sum({m[Metric.RUNNING]}{{{sel}}}) + sum({m[Metric.WAITING]}{{{sel}}})"
+
 
 def replica_queries(cfg: Config) -> dict[str, str]:
     """PromQL for replica counts and cost, from kube-state-metrics. One definition, used by the
@@ -468,7 +483,7 @@ def replica_queries(cfg: Config) -> dict[str, str]:
 - `holding` and `draining` filter by namespace only, not by the `app` label. That is correct while
   the namespace holds only model-server pods.
 
-### Lines 98–117: `_ts`: one time-series panel
+### Lines 113–132: `_ts`: one time-series panel
 
 ```python
 # ---------------------------------------------------------------- dashboard
@@ -497,7 +512,7 @@ def _ts(title: str, exprs: list[tuple[str, str]], unit: str, w: int = 12, h: int
 - `refId` is A, B, C... per query, as Grafana requires.
 - The legend table shows last and max values, so a glance gives both "now" and "peak".
 
-### Lines 120–137: `_layout`: automatic panel placement
+### Lines 135–152: `_layout`: automatic panel placement
 
 ```python
 def _layout(sections: list[tuple[str, list[dict]]]) -> list[dict]:
@@ -527,7 +542,7 @@ def _layout(sections: list[tuple[str, list[dict]]]) -> list[dict]:
 - It writes `x` and `y` into each panel's `gridPos` in place; that is fine because the panels
   are built fresh on every call.
 
-### Lines 140–158: `dashboard`: shared pieces
+### Lines 155–173: `dashboard`: shared pieces
 
 ```python
 def dashboard(cfg: Config) -> dict:
@@ -556,7 +571,7 @@ def dashboard(cfg: Config) -> dict:
 - `cpu_win` exists because cAdvisor is scraped every 10 s; a window sized for the 5 s scrape
   held too few cAdvisor samples and the CPU panel went blank (NOTES.md, Stage 2 review).
 
-### Lines 159–184: throughput and per-replica load panels
+### Lines 174–199: throughput and per-replica load panels
 
 ```python
     panels = _layout([
@@ -593,7 +608,7 @@ def dashboard(cfg: Config) -> dict:
 - Queued > 0 on any pod means TTFT is growing there. Batch occupancy stands in for KV-cache
   usage, which llama.cpp does not export.
 
-### Lines 185–206: replica and pod-lifecycle panels
+### Lines 200–221: replica and pod-lifecycle panels
 
 ```python
         ("Replicas and pod lifecycle", [
@@ -625,7 +640,7 @@ def dashboard(cfg: Config) -> dict:
 - The readiness timeline (one lane per pod) shows when each replica could serve; it is how
   startups and drains are checked by eye.
 
-### Lines 207–230: resource and latency rows, the dashboard object
+### Lines 222–245: resource and latency rows, the dashboard object
 
 ```python
         ("Resources", [
@@ -660,7 +675,7 @@ def dashboard(cfg: Config) -> dict:
   latency is measured per request on the client side.
 - The dashboard refreshes once per scrape interval; refreshing faster would show nothing new.
 
-### Lines 233–239: `dashboard_configmap`
+### Lines 248–254: `dashboard_configmap`
 
 ```python
 def dashboard_configmap(cfg: Config) -> dict:

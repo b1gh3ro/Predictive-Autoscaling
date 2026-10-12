@@ -541,3 +541,27 @@ scaling is stated as likely, not proven; `pod_imbalance` now divides by an even 
 nothing used to be invisible); a git-status parsing bug could record code edits as clean; Stage 2 scripts
 check for AC power. Checked on the cluster afterwards: smoke test, session check, 60 s replay (rate_scale 0.3,
 1 replica: 12/12 ok, 75% SLO attainment).
+
+## Stage 5 — autoscalers on the laptop (started 2026-10-12)
+
+### CPU as a scaling signal (quick check, AC, 1 replica, cAdvisor rate)
+Idle: 0.0 cores. One running request (2,000-token output): 2.46 of 4 cores (62%). Saturated (Stage 4): ~3.85 (96%).
+So CPU rises with the first request but can't tell "2 running" from "4 running + 10 queued": the CPU HPA is
+the naive baseline, as designed (docs/design/stage5-autoscalers.md).
+
+### Groundwork done; next steps (handover)
+Done: chart versions (`cluster.keda_chart_version` 2.21.0, `metrics_server_chart_version` 3.14.0, both verified
+available); policies `keda` and `hpa_cpu` with strict settings in `plugins.py` and defaults in base.yaml;
+`monitoring.requests_in_system_query` (the KEDA signal, also used by `ops.wait_idle`); `PROMETHEUS_IN_CLUSTER`.
+Decision: no separate `pas experiment`; `pas replay` gains autoscaler policies (a replay plus a policy is the experiment).
+Next, in order:
+1. `deploy/autoscalers.py`: render the KEDA ScaledObject (Prometheus trigger, `AverageValue` target, explicit
+   HPA behavior) and the CPU HPA; apply / remove all / wait for `ScalingActive`. `pas cluster up` installs KEDA
+   and metrics-server (`--kubelet-insecure-tls`). `ops.restore_base_config` must also remove autoscaler objects.
+2. `kube.PodWatcher` passes the event type too (DELETED = pod gone); record pods.jsonl during replays.
+3. `prom.query_range`; export replica/HPA series after each run.
+4. `replay.py`: for keda/hpa_cpu, start at `min_replicas`, apply the policy, record pods, replay, keep recording
+   for `tail_s`, remove the policy; cost from pod intervals (starting / serving / draining), cross-checked
+   against the `holding` series; per deleted pod, its in-flight requests at deletion (from requests.jsonl).
+5. `analysis.py`: group by policy, not only replica count. `scripts/stage5/compare.py`: ABCCBA session.
+6. Laptop-sized window: `trace.rate_scale` 0.3-0.5 (0.3 gave 75% attainment on 1 replica, 60 s check).

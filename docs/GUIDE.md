@@ -46,7 +46,7 @@ start), Llumnix (live request migration).
 | 2 | kind cluster, Deployment, Service, Prometheus, Grafana | done (drain vs abort finding) |
 | 3 | Startup breakdown; per-replica capacity | done (decided: length-scaled SLO; runs with and without emulated 50 s startup) |
 | 4 | Trace replay at fixed replica counts | done (laptop replicas barely add capacity) |
-| 5 | Autoscalers on the laptop: KEDA/HPA baselines, experiment runner | **next** |
+| 5 | Autoscalers on the laptop: KEDA/HPA baselines in `pas replay` | **in progress** (groundwork; plan at the end of NOTES.md) |
 | 6 | EWMA-UCB predictive controller | |
 | 7 | First comparison: violations, TTFT percentiles, replica-seconds | |
 

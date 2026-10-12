@@ -99,7 +99,7 @@ hardware:
 
 `cpus_per_replica` is what a pod *reserves*, whether it is serving, starting or draining. That reservation is the cost the scale-down research tries to reduce ([holding resources](00-index.md#concepts-explained-once-here-pages-link-back)).
 
-### Lines 58–80: `cluster`
+### Lines 58–83: `cluster`
 
 ```yaml
 cluster:
@@ -119,6 +119,9 @@ cluster:
   prometheus_host_port: 9090
   grafana_host_port: 3000
   monitoring_chart_version: "91.9.0"   # kube-prometheus-stack Helm chart (pinned)
+  # Autoscaling components (Stage 5), installed by `pas cluster up`, pinned:
+  keda_chart_version: "2.21.0"         # KEDA: scales on a Prometheus query (feeds the HPA an external metric)
+  metrics_server_chart_version: "3.14.0"   # metrics-server: container CPU for the plain CPU HPA
   # EMULATION, off by default. Each new replica first runs an init container
   # that sleeps this long while already holding its CPUs, the way a GPU replica
   # holds its GPU while loading weights for ~50 s or more. Laptop startup is
@@ -131,7 +134,7 @@ cluster:
 - `scrape_interval_s` is a floor on how fast any metric-driven autoscaler can react. Keep it in mind when comparing reactive and predictive policies.
 - `emulated_startup_delay_s` makes laptop startup look like GPU startup (weights loading while the GPU is already held). It is the knob that makes scale-up lateness measurable here.
 
-### Lines 82–102: `trace`
+### Lines 85–105: `trace`
 
 ```yaml
 trace:                          # which recorded traffic to replay (Stage 4); see src/pas/trace.py
@@ -159,7 +162,7 @@ trace:                          # which recorded traffic to replay (Stage 4); se
 
 The comments record why this window was picked and what each transform does; the details are in `trace.py` (page 7). Note that no 20-minute window matches the whole trace's length distribution (NOTES.md, Stage 4), so results are about this window, not BurstGPT in general.
 
-### Lines 104–112: `slo`
+### Lines 107–115: `slo`
 
 ```yaml
 slo:
@@ -175,7 +178,7 @@ slo:
 
 A fixed TTFT limit would fail every long prompt even on an idle replica (prefill on CPU is slow), so the default scales the limit with prompt length. See [SLO](00-index.md#concepts-explained-once-here-pages-link-back) and `slo.py`.
 
-### Lines 114–141: `profiling`
+### Lines 117–144: `profiling`
 
 ```yaml
 profiling:                      # `pas profile startup|capacity` (Stage 3)
@@ -211,17 +214,33 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
 - `runs: 10` and `min_requests_per_step: 30` follow the rule "never report one run": a p95 needs enough samples to mean anything.
 - `session_tolerance` exists because the laptop's speed varies ~30% between sessions; an experiment re-measures a reference point first and flags drift ([session check](00-index.md#concepts-explained-once-here-pages-link-back)).
 
-### Lines 143–158: policies: autoscaler, victim selection, routing
+### Lines 146–177: policies: autoscaler, victim selection, routing
 
 ```yaml
 # Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
 # `params` holds one settings block per policy, so switching policy needs no other edit.
 
-autoscaler:                     # how many replicas
-  policy: static                # implemented: static. Planned: keda, hpa (Stage 5), ewma_ucb (Stage 6)
+autoscaler:                     # how many replicas (bounds: cluster.min_replicas / max_replicas)
+  # static:  a fixed count, no autoscaler
+  # keda:    Kubernetes' HPA fed by KEDA with requests in the system (running + queued) per replica
+  # hpa_cpu: Kubernetes' HPA on CPU utilization (the naive baseline: CPU reads ~60% with one
+  #          request and ~100% when full, so it can't tell "busy" from "overloaded"; NOTES.md, Stage 5)
+  # Planned: ewma_ucb (Stage 6). Both HPA policies run Kubernetes' real controller: its 15 s sync,
+  # 10% tolerance and stabilization windows are part of what is measured.
+  policy: static
   params:
     static:
       replicas: 2               # this many replicas for the whole run
+    keda:
+      target_per_replica: 3     # desired = ceil(requests in system / 3): 75% of 4 slots (latency breaks at ~75-90%)
+      scale_up_window_s: 0      # HPA stabilization windows (Kubernetes' defaults: 0 up, 300 down)
+      scale_down_window_s: 300
+      tail_s: 360               # keep recording after the replay: the scale-down window plus draining
+    hpa_cpu:
+      target_utilization_pct: 70
+      scale_up_window_s: 0
+      scale_down_window_s: 300
+      tail_s: 360
 
 victim_selection:               # which replica to remove on scale-down
   policy: kubernetes_default    # Kubernetes' own choice; ours come with the scale-down research
@@ -236,7 +255,7 @@ routing:                        # which replica gets a request
 - `params` has one block *per policy* (`params.static.replicas`), not one shared block. To try another policy you change only `policy`; its defaults are already here, and the blocks of unused policies are still validated.
 - `victim_selection` and `routing` have only Kubernetes' built-in behaviour today. They are named anyway, so results record which choice produced them once the scale-down research adds alternatives.
 
-### Lines 160–170: `request_action`
+### Lines 179–189: `request_action`
 
 ```yaml
 request_action:                 # what happens to in-flight requests on a removed replica
@@ -415,7 +434,7 @@ class HardwareCfg(_Strict):
 
 `params: dict[str, Any]` is deliberately loose here: only the backend knows its own flags. `load_config` checks it right after (below).
 
-### Lines 86–113: `cluster`
+### Lines 86–115: `cluster`
 
 ```python
 class ClusterCfg(_Strict):
@@ -432,6 +451,8 @@ class ClusterCfg(_Strict):
     prometheus_host_port: int
     grafana_host_port: int
     monitoring_chart_version: str
+    keda_chart_version: str
+    metrics_server_chart_version: str
     emulated_startup_delay_s: float = Field(ge=0)
 
     @model_validator(mode="after")
@@ -451,7 +472,7 @@ class ClusterCfg(_Strict):
 - `@model_validator(mode="after")` checks a rule that involves several fields, once all of them are parsed.
 - `context` gives one spelling of the kubectl context. All kubectl/helm calls pass it explicitly, so `pas` can never change another cluster that happens to be the current one.
 
-### Lines 116–136: `trace` and `slo`
+### Lines 118–138: `trace` and `slo`
 
 ```python
 class TraceCfg(_Strict):
@@ -479,7 +500,7 @@ class SloCfg(_Strict):
 
 `Literal["scaled", "fixed"]` rejects any other mode string at load time.
 
-### Lines 139–163: `profiling`
+### Lines 141–165: `profiling`
 
 ```python
 class StartupProfilingCfg(_Strict):
@@ -511,7 +532,7 @@ class ProfilingCfg(_Strict):
 
 Nested sections are nested classes; each level is strict.
 
-### Lines 166–188: policy sections and the whole config
+### Lines 168–190: policy sections and the whole config
 
 ```python
 class PluginCfg(_Strict):
@@ -542,7 +563,7 @@ class Config(_Strict):
 - All four policy sections share `PluginCfg`: a policy name plus a dict of blocks keyed by policy name. The contents of each block are checked in `plugins.py`, because they differ per policy.
 - `Config` lists the top-level sections; a misspelled section name is an error like any other key.
 
-### Lines 191–198: `server_url`
+### Lines 193–200: `server_url`
 
 ```python
 def server_url(cfg: Config, target: str) -> str:
@@ -557,7 +578,7 @@ def server_url(cfg: Config, target: str) -> str:
 
 One function decides where requests go, so `smoke`, profilers and replay agree on the port for each target.
 
-### Lines 201–220: `deep_merge` and `parse_set`
+### Lines 203–222: `deep_merge` and `parse_set`
 
 ```python
 def deep_merge(base: dict, override: dict) -> dict:
@@ -586,7 +607,7 @@ def parse_set(expr: str) -> dict:
 - It deep-copies, so merging never modifies `base` (the caller may reuse it).
 - `parse_set` reads the value as YAML: `--set cluster.max_replicas=3` gives the integer 3 and `--set trace.models=[ChatGPT]` a list. The key path is split on dots, so keys themselves cannot contain dots.
 
-### Lines 223–240: `load_config` and `dump_config`
+### Lines 225–242: `load_config` and `dump_config`
 
 ```python
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
@@ -666,7 +687,7 @@ if TYPE_CHECKING:
 
 `TYPE_CHECKING` imports `Config` only for type checkers: `config.py` imports this module, so a real import back would be circular.
 
-### Lines 34–49: settings schemas
+### Lines 34–64: settings schemas
 
 ```python
 class _Params(BaseModel):
@@ -681,6 +702,21 @@ class StaticParams(_Params):
     replicas: int = Field(ge=1)       # this many replicas for the whole run
 
 
+class _HpaParams(_Params):
+    """Settings shared by the policies that run Kubernetes' HPA."""
+    scale_up_window_s: int = Field(ge=0, le=3600)     # HPA behavior.scaleUp.stabilizationWindowSeconds
+    scale_down_window_s: int = Field(ge=0, le=3600)   # HPA behavior.scaleDown.stabilizationWindowSeconds
+    tail_s: float = Field(ge=0)                       # recording continues this long after the replay
+
+
+class KedaParams(_HpaParams):
+    target_per_replica: float = Field(gt=0)           # requests in the system (running + queued) per replica
+
+
+class HpaCpuParams(_HpaParams):
+    target_utilization_pct: int = Field(ge=1, le=100)
+
+
 class DrainParams(_Params):
     timeout_s: int = Field(ge=1)      # Kubernetes kills the pod after this long, drained or not
     settle_s: float = Field(ge=0)     # pause before checking: lets kube-proxy stop sending new connections
@@ -691,11 +727,11 @@ class DrainParams(_Params):
 - `NoParams` is the schema of a policy without settings, so it can still be checked (an empty or missing block).
 - `DrainParams.timeout_s` is an integer because it becomes Kubernetes' `terminationGracePeriodSeconds`, which takes whole seconds.
 
-### Lines 52–66: `POLICIES`
+### Lines 67–81: `POLICIES`
 
 ```python
 POLICIES: dict[str, dict[str, type[_Params]]] = {
-    "autoscaler": {"static": StaticParams},
+    "autoscaler": {"static": StaticParams, "keda": KedaParams, "hpa_cpu": HpaCpuParams},
     "victim_selection": {"kubernetes_default": NoParams},
     "routing": {"kube_service": NoParams},
     "request_action": {"drain": DrainParams, "abort": NoParams},
@@ -713,7 +749,7 @@ def _validate(section: str, policy: str, block: dict) -> _Params:
 
 The single list of what is implemented. Adding a policy is one schema plus one line here; the config accepts the new name everywhere at once. The empty-looking entries for `victim_selection` and `routing` are where the scale-down research will add its own choices.
 
-### Lines 69–85: `params` and `validate_plugins`
+### Lines 84–100: `params` and `validate_plugins`
 
 ```python
 def params(cfg: Config, section: str) -> _Params:

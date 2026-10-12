@@ -670,10 +670,10 @@ from contextlib import contextmanager
 import httpx
 
 from pas.backends import get_backend
-from pas.backends.base import Metric
 from pas.config import Config, load_config
 from pas.deploy.manifests import APP_SELECTOR, DEPLOYMENT_REF, llm_manifests, scrape_pool_prefix, to_yaml
-from pas.prom import Prometheus, namespace_selector
+from pas.deploy.monitoring import requests_in_system_query
+from pas.prom import Prometheus
 from pas.util import PasError, run, wait_until
 
 IDLE_TIMEOUT_S = 900   # leftover requests can take minutes each on the laptop (300 s client timeout)
@@ -817,7 +817,7 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
   one are found in seconds.
 - It returns a bool instead of raising, so each caller writes the error that fits it.
 
-### Lines 135–157: `wait_idle`: no leftover work on any replica
+### Lines 135–155: `wait_idle`: no leftover work on any replica
 
 ```python
 def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
@@ -828,9 +828,7 @@ def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
     measurement. Idle must be seen on two checks a full scrape interval apart,
     because Prometheus data is up to one scrape interval old.
     """
-    m = get_backend(cfg).metric_map
-    sel = namespace_selector(cfg)
-    busy = f"sum({m[Metric.RUNNING]}{{{sel}}}) + sum({m[Metric.WAITING]}{{{sel}}})"
+    busy = requests_in_system_query(cfg)
     prom = Prometheus(cfg)
     idle_since: list[float] = []
 
@@ -854,7 +852,7 @@ def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
 - `!= 0` makes "no data" (None) count as busy: it fails closed, like the drain hook (NOTES.md, Stage 2
   code review, finding 2).
 
-### Lines 160–172: `prepare_replicas`: the entry point for every measurement
+### Lines 158–170: `prepare_replicas`: the entry point for every measurement
 
 ```python
 # ---------------------------------------------------------------- experiment helpers
@@ -885,7 +883,7 @@ both: its cost is computed on the client side (replicas × duration), but an uns
 the dashboard and the server-side analysis (`scripts/stage4/server_side.py`) without data. Note that `idle=True` still reads
 Prometheus: with no scrape data, `wait_idle` waits its full `IDLE_TIMEOUT_S` (15 minutes) and fails.
 
-### Lines 175–191: Health check and dropping the page cache
+### Lines 173–189: Health check and dropping the page cache
 
 ```python
 def require_healthy(cfg: Config, url: str, hint: str) -> None:
@@ -912,7 +910,7 @@ def drop_page_cache(cfg: Config) -> None:
 - `drop_page_cache` is used by the startup profiler's "cold" condition. The docstring's caveat matters:
   on WSL the "cold" read still comes mostly from Windows' cache, so laptop cold starts are optimistic.
 
-### Lines 194–231: Restoring the cluster, and `measurement_session`
+### Lines 192–229: Restoring the cluster, and `measurement_session`
 
 ```python
 def restore_base_config() -> None:
