@@ -1,6 +1,7 @@
 # Working on this repo
 
 ## Orientation
+- **New session? Read `docs/HANDOVER.md` first:** current state, Stage 5 next steps, gotchas.
 - Research testbed for elastic LLM serving: measure where GPU-hours are wasted and where SLO violations come from when LLM servers are autoscaled. Read `docs/GUIDE.md` (goals, status, findings, laptop limits), then `docs/ONBOARDING.md` (code map, rules, recipes), then `NOTES.md` (lab notebook; key findings at the top, every measurement with conditions).
 - Plan: Phase 1 (laptop testbed, stages 1–7) → simulator with GPU-like replicas (pulled forward, after Stage 5) → Phase 2 (GPUs, vLLM; calibrate the simulator) → Phase 3 (workloads, baselines) → Phase 4 (waste decomposition study). Current status is in `docs/GUIDE.md` §2; keep that table updated. Simulated results are always labelled as simulated.
 - Every line of code is explained in `docs/walkthrough/` (start at `00-index.md`).
