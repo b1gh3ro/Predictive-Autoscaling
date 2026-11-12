@@ -178,10 +178,10 @@ slo:
 
 A fixed TTFT limit would fail every long prompt even on an idle replica (prefill on CPU is slow), so the default scales the limit with prompt length. See [SLO](00-index.md#concepts-explained-once-here-pages-link-back) and `slo.py`.
 
-### Lines 117–144: `profiling`
+### Lines 117–157: `profiling`
 
 ```yaml
-profiling:                      # `pas profile startup|capacity` (Stage 3)
+profiling:                      # `pas profile startup|capacity` (Stage 3), `pas profile reaction` (Stage 5)
   profiles_dir: profiles        # machine-readable results: profiles/<hardware>/<model>.yaml (committed)
   startup:
     runs: 10                    # replicas started per condition; report median and spread, never one run
@@ -205,16 +205,29 @@ profiling:                      # `pas profile startup|capacity` (Stage 3)
     max_step_s: 360              # 30 requests at 0.1 req/s (the slowest shapes at half load) need ~300 s
     settle_s: 3                 # idle gap between steps so one step's queue can't leak into the next
     prompts_per_mix: 120        # distinct prompts prepared per shape (reused in a cycle if a step needs more)
+  # `pas profile reaction` (Stage 5): how fast Kubernetes' own autoscalers react, step by step.
+  # One run: start at cluster.min_replicas with the policy active, hold a constant load
+  # (closed loop: `concurrency` requests always in the system) for load_s, stop it, and
+  # follow the HPA, the Deployment and the pods until the extra replicas are gone.
+  # The policies' own settings are in autoscaler.params.
+  reaction:
+    policies: [keda, hpa_cpu]
+    runs: 3                     # per policy, in ABBA order (keda, hpa_cpu, hpa_cpu, keda, ...)
+    concurrency: 8              # keda: ceil(8 / target_per_replica 3) = 3 replicas wanted
+    input_tokens: 128
+    output_tokens: 256          # ~10-20 s per request under load: the load stays steady
+    load_s: 120                 # scale-up worst case ~35 s + startup (~52 s with the emulated delay)
+    poll_s: 1                   # how often the HPA, Deployment and pods are read: the timing resolution
   # Session check / drift check: a reference throughput more than this far from the
   # profile's (or from the start of a sweep) is flagged. The laptop varies ~30%
   # between sessions but only 2-5% within one (NOTES.md, Stage 3).
   session_tolerance: 0.10
 ```
-
 - `runs: 10` and `min_requests_per_step: 30` follow the rule "never report one run": a p95 needs enough samples to mean anything.
+- `reaction` (Stage 5) configures `pas profile reaction`: one load step per run against each Kubernetes autoscaler, to time how fast it adds and removes replicas. `concurrency: 8` is chosen against KEDA's target of 3 requests per replica: ceil(8 / 3) = 3 replicas wanted, a clear scale-up from 1 that stays under the 4-replica ceiling. A closed loop keeps exactly 8 requests in the system, so the load is a clean step. `load_s: 120` leaves room for the slowest expected scale-up, and `poll_s: 1` is how finely the timings are resolved.
 - `session_tolerance` exists because the laptop's speed varies ~30% between sessions; an experiment re-measures a reference point first and flags drift ([session check](00-index.md#concepts-explained-once-here-pages-link-back)).
 
-### Lines 146–177: policies: autoscaler, victim selection, routing
+### Lines 159–190: policies: autoscaler, victim selection, routing
 
 ```yaml
 # Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
@@ -255,7 +268,7 @@ routing:                        # which replica gets a request
 - `params` has one block *per policy* (`params.static.replicas`), not one shared block. To try another policy you change only `policy`; its defaults are already here, and the blocks of unused policies are still validated.
 - `victim_selection` and `routing` have only Kubernetes' built-in behaviour today. They are named anyway, so results record which choice produced them once the scale-down research adds alternatives.
 
-### Lines 179–189: `request_action`
+### Lines 192–202: `request_action`
 
 ```yaml
 request_action:                 # what happens to in-flight requests on a removed replica
@@ -500,7 +513,7 @@ class SloCfg(_Strict):
 
 `Literal["scaled", "fixed"]` rejects any other mode string at load time.
 
-### Lines 141–165: `profiling`
+### Lines 141–176: `profiling`
 
 ```python
 class StartupProfilingCfg(_Strict):
@@ -523,16 +536,26 @@ class CapacityProfilingCfg(_Strict):
     prompts_per_mix: int = Field(ge=1)
 
 
+class ReactionProfilingCfg(_Strict):
+    policies: list[str] = Field(min_length=1)   # autoscaler policies; checked against autoscalers.HPA_POLICIES
+    runs: int = Field(ge=1)
+    concurrency: int = Field(ge=1)
+    input_tokens: int = Field(ge=1)
+    output_tokens: int = Field(ge=1)
+    load_s: float = Field(gt=0)
+    poll_s: float = Field(gt=0)
+
+
 class ProfilingCfg(_Strict):
     profiles_dir: str
     startup: StartupProfilingCfg
     capacity: CapacityProfilingCfg
+    reaction: ReactionProfilingCfg
     session_tolerance: float = Field(gt=0)
 ```
+Nested sections are nested classes; each level is strict. `ReactionProfilingCfg.policies` is a plain list of names here: whether each name is a Kubernetes autoscaler is checked by the reaction profiler against `autoscalers.HPA_POLICIES`, so the list of those names exists in only one place.
 
-Nested sections are nested classes; each level is strict.
-
-### Lines 168–190: policy sections and the whole config
+### Lines 179–201: policy sections and the whole config
 
 ```python
 class PluginCfg(_Strict):
@@ -563,7 +586,7 @@ class Config(_Strict):
 - All four policy sections share `PluginCfg`: a policy name plus a dict of blocks keyed by policy name. The contents of each block are checked in `plugins.py`, because they differ per policy.
 - `Config` lists the top-level sections; a misspelled section name is an error like any other key.
 
-### Lines 193–200: `server_url`
+### Lines 204–211: `server_url`
 
 ```python
 def server_url(cfg: Config, target: str) -> str:
@@ -578,7 +601,7 @@ def server_url(cfg: Config, target: str) -> str:
 
 One function decides where requests go, so `smoke`, profilers and replay agree on the port for each target.
 
-### Lines 203–222: `deep_merge` and `parse_set`
+### Lines 214–233: `deep_merge` and `parse_set`
 
 ```python
 def deep_merge(base: dict, override: dict) -> dict:
@@ -607,7 +630,7 @@ def parse_set(expr: str) -> dict:
 - It deep-copies, so merging never modifies `base` (the caller may reuse it).
 - `parse_set` reads the value as YAML: `--set cluster.max_replicas=3` gives the integer 3 and `--set trace.models=[ChatGPT]` a list. The key path is split on dots, so keys themselves cannot contain dots.
 
-### Lines 225–242: `load_config` and `dump_config`
+### Lines 236–253: `load_config` and `dump_config`
 
 ```python
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:

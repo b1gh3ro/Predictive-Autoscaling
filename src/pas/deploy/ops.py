@@ -25,12 +25,14 @@ import httpx
 
 from pas.backends import get_backend
 from pas.config import Config, load_config
+from pas.deploy.autoscalers import autoscaler_manifest, hpa_name
 from pas.deploy.manifests import APP_SELECTOR, DEPLOYMENT_REF, llm_manifests, scrape_pool_prefix, to_yaml
 from pas.deploy.monitoring import requests_in_system_query
 from pas.prom import Prometheus
 from pas.util import PasError, run, wait_until
 
 IDLE_TIMEOUT_S = 900   # leftover requests can take minutes each on the laptop (300 s client timeout)
+KEDA_CRD = "scaledobjects.keda.sh"
 
 
 def kubectl(cfg: Config, *args: str) -> list[str]:
@@ -155,6 +157,53 @@ def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
     return wait_until(idle_long_enough, timeout_s, interval_s=1, retry_on=(httpx.HTTPError,))
 
 
+# ---------------------------------------------------------------- autoscalers
+
+def apply_autoscaler(cfg: Config) -> dict:
+    """Create (or update) the ScaledObject or HPA of the configured policy; returns what was applied."""
+    manifest = autoscaler_manifest(cfg)
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(manifest), echo=False, capture=True)
+    return manifest
+
+
+def remove_autoscalers(cfg: Config) -> None:
+    """Delete every ScaledObject and HPA in the model-server namespace, and wait until they are gone.
+
+    Only one thing may set the replica count: a leftover HPA (e.g. from a
+    crashed run) would fight the next experiment. Deleting also clears the
+    HPA's memory of past recommendations (its stabilization window). The
+    ScaledObject goes first, since KEDA would otherwise recreate its HPA. A
+    cluster without KEDA installed has no ScaledObject type: nothing to delete.
+    """
+    ns = ["-n", cfg.cluster.namespace]
+    if run(kubectl(cfg, "get", "crd", KEDA_CRD), echo=False, capture=True, check=False).returncode == 0:
+        run(kubectl(cfg, *ns, "delete", "scaledobjects", "--all", "--ignore-not-found"), echo=False, capture=True)
+    run(kubectl(cfg, *ns, "delete", "hpa", "--all", "--ignore-not-found"), echo=False, capture=True)
+
+
+def hpa_status(cfg: Config) -> dict:
+    """The status of the configured policy's HPA object (raises CalledProcessError if it doesn't exist yet)."""
+    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "hpa", hpa_name(cfg), "-o", "json"),
+              echo=False, capture=True).stdout
+    return json.loads(out).get("status", {})
+
+
+def wait_autoscaler_active(cfg: Config, timeout_s: float = 180) -> None:
+    """Block until the HPA reports ScalingActive=True: it exists and can read its metric.
+
+    For hpa_cpu this needs metrics-server to have CPU samples of the pods
+    (it collects every 15 s); for keda, KEDA must have created its HPA and
+    answered a first metric query.
+    """
+    def active() -> bool:
+        conditions = hpa_status(cfg).get("conditions", [])
+        return any(c["type"] == "ScalingActive" and c["status"] == "True" for c in conditions)
+
+    if not wait_until(active, timeout_s, interval_s=1, retry_on=(subprocess.CalledProcessError,)):
+        raise PasError(f"autoscaler {hpa_name(cfg)} not active within {timeout_s:g}s; "
+                       f"see: {' '.join(kubectl(cfg, '-n', cfg.cluster.namespace, 'describe', 'hpa'))}")
+
+
 # ---------------------------------------------------------------- experiment helpers
 
 def prepare_replicas(cfg: Config, replicas: int, *, scraped: bool = True, idle: bool = True) -> None:
@@ -192,10 +241,13 @@ def drop_page_cache(cfg: Config) -> None:
 def restore_base_config() -> None:
     """Put the cluster back as configs/base.yaml describes it, including the replica count.
 
-    `kubectl apply` leaves the replica count alone when it hasn't changed in
-    the manifest (it was changed with `kubectl scale`), so it is set explicitly.
+    Autoscalers are removed first, or one would keep changing the replica
+    count. `kubectl apply` leaves the replica count alone when it hasn't
+    changed in the manifest (it was changed with `kubectl scale`), so it is
+    set explicitly.
     """
     base = load_config()
+    remove_autoscalers(base)
     apply_model_server(base)
     scale(base, base.cluster.initial_replicas)
 

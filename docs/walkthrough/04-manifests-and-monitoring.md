@@ -1,9 +1,10 @@
 # Kubernetes objects and monitoring
 
-This page covers the two modules that turn the config into Kubernetes and monitoring objects.
+This page covers the three modules that turn the config into Kubernetes and monitoring objects.
 Read `manifests.py` first: it builds the kind cluster config and the model-server objects. Then
 `monitoring.py`, which imports names from it and builds the Prometheus/Grafana settings, the shared
-replica queries and the dashboard. Neither module runs a command; they return plain dicts, and
+replica queries and the dashboard. Last, `autoscalers.py` (Stage 5), which builds the KEDA and HPA
+objects from both. None of the modules runs a command; they return plain dicts, and
 `deploy/cluster.py` hands them to `kind`, `helm` and `kubectl` (`uv run pas cluster render` prints them).
 
 ## `src/pas/deploy/manifests.py`
@@ -689,3 +690,176 @@ def dashboard_configmap(cfg: Config) -> dict:
 
 Grafana's sidecar (enabled in `helm_values`) loads any ConfigMap with this label, so installing the
 dashboard is one `kubectl apply`, with no clicking in the Grafana UI.
+
+## `src/pas/deploy/autoscalers.py`
+
+**What it's for.** It builds the Kubernetes object for each Stage 5 autoscaler policy: a KEDA
+`ScaledObject` for `keda`, a `HorizontalPodAutoscaler` for `hpa_cpu`. `ops.apply_autoscaler` applies
+it, `pas cluster render` prints it, and the reaction profiler saves it with each run. Why these two
+baselines and these settings: `docs/design/stage5-autoscalers.md`.
+
+### Lines 1–21: module docstring
+
+```python
+"""Kubernetes' own autoscalers as policies (Stage 5): the YAML for KEDA and for the plain CPU HPA.
+
+Both end up running the same controller: Kubernetes' Horizontal Pod Autoscaler
+(HPA). Every 15 s it reads one metric and sets the Deployment's replica count to
+
+    desired = ceil(current replicas x current value / target)
+
+(for KEDA's per-replica average: ceil(total / target)), unless the ratio is
+within 10% of 1 (the tolerance). The two policies differ only in the metric:
+
+  keda     KEDA doesn't scale anything itself. It creates an HPA (named
+           keda-hpa-<ScaledObject name>) and serves it our Prometheus query,
+           requests running + queued, as an "external metric".
+  hpa_cpu  a plain HPA on container CPU, which metrics-server collects from
+           the kubelet (not through Prometheus).
+
+`behavior` sets how fast the HPA may move. It is written out in full here
+(Kubernetes' default rate limits, windows from the config), so the policy
+saved with a result is exactly the one that ran. ops.apply_autoscaler applies
+these objects; this module only builds them.
+"""
+```
+The key idea: both policies are the *same* Kubernetes controller, the HPA, with a different metric.
+Every 15 s it computes `desired = ceil(current × value / target)` and skips changes within 10% (the
+tolerance). KEDA only supplies the metric (our Prometheus query); for the CPU HPA, metrics-server does.
+Writing `behavior` out in full means the saved object says exactly how the autoscaler was allowed to
+move, instead of relying on defaults that a newer Kubernetes might change.
+
+### Lines 23–38: imports and Kubernetes' defaults
+
+```python
+from __future__ import annotations
+
+from pas.config import Config
+from pas.deploy.manifests import APP
+from pas.deploy.monitoring import PROMETHEUS_IN_CLUSTER, requests_in_system_query
+from pas.plugins import params
+
+HPA_POLICIES = ("keda", "hpa_cpu")   # autoscaler policies that run as Kubernetes objects
+# Kubernetes' default HPA rate limits: per 15 s, scale up by whichever allows more,
+# doubling or +4 pods; scale down by up to 100% (i.e. straight to the recommendation).
+K8S_DEFAULT_RATE_PERIOD_S = 15
+K8S_DEFAULT_UP_PODS = 4
+# The HPA ignores a metric/target ratio within 10% of 1 (cluster-wide controller flag; kept at its default).
+K8S_DEFAULT_TOLERANCE = 0.1
+# metrics-server needs this in kind: the kubelet's serving certificate is self-signed.
+METRICS_SERVER_VALUES = {"args": ["--kubelet-insecure-tls"]}
+```
+- `HPA_POLICIES` is the one list of policies that run as Kubernetes objects; `cluster.render` and the
+  reaction profiler check against it.
+- The rate limits and the tolerance are Kubernetes' own defaults, named here rather than in
+  `configs/base.yaml` (like `K8S_DEFAULT_GRACE_S` in `manifests.py`): we record them, we don't tune them.
+  The tolerance is a cluster-wide controller flag, so it can't be set per HPA here anyway.
+- `METRICS_SERVER_VALUES` is the Helm values for metrics-server, used by `cluster.up`.
+
+### Lines 41–65: the HPA's name and `behavior`
+
+```python
+def hpa_name(cfg: Config) -> str:
+    """Name of the HPA object the configured policy runs on (KEDA creates and names its own)."""
+    return f"keda-hpa-{APP}" if cfg.autoscaler.policy == "keda" else APP
+
+
+def _behavior(p) -> dict:
+    """HPA `behavior`: stabilization windows from the config, Kubernetes' default rate limits.
+
+    Stabilization window: the HPA acts on the highest (scale-down) or lowest
+    (scale-up) recommendation of the last N seconds. A 300 s scale-down window
+    means a replica stays at least 5 minutes after the load that needed it is gone.
+    """
+    period = K8S_DEFAULT_RATE_PERIOD_S
+    return {
+        "scaleUp": {
+            "stabilizationWindowSeconds": p.scale_up_window_s,
+            "selectPolicy": "Max",
+            "policies": [{"type": "Percent", "value": 100, "periodSeconds": period},
+                         {"type": "Pods", "value": K8S_DEFAULT_UP_PODS, "periodSeconds": period}],
+        },
+        "scaleDown": {
+            "stabilizationWindowSeconds": p.scale_down_window_s,
+            "policies": [{"type": "Percent", "value": 100, "periodSeconds": period}],
+        },
+    }
+```
+- KEDA creates the HPA itself and names it `keda-hpa-<ScaledObject name>`. Code that reads the HPA's
+  status (`ops.hpa_status`, the reaction profiler) needs that name.
+- A **stabilization window** smooths decisions over time. With a 300 s scale-down window, the HPA uses
+  the *highest* recommendation of the last 5 minutes, so a replica stays at least 5 minutes after the
+  load that needed it has gone. That is a deliberate cost (it avoids flapping), and one the Phase 4
+  study wants to measure. The scale-up window is 0: scale up at once.
+- The rate policies limit each step: every 15 s, up by whichever is more, +100% (doubling) or +4 pods
+  (`selectPolicy: Max`), and down by up to 100%. On the laptop (max 4 replicas) the +4 rule allows
+  1 → 4 in one step; doubling would allow only 1 → 2.
+
+### Lines 68–96: the KEDA ScaledObject
+
+```python
+def autoscaler_manifest(cfg: Config) -> dict:
+    """The ScaledObject (keda) or HorizontalPodAutoscaler (hpa_cpu) for the configured policy."""
+    policy = cfg.autoscaler.policy
+    if policy not in HPA_POLICIES:
+        raise ValueError(f"autoscaler.policy={policy!r} is not a Kubernetes autoscaler")
+    p = params(cfg, "autoscaler")
+    c = cfg.cluster
+    metadata = {"name": APP, "namespace": c.namespace, "labels": {"app": APP}}
+    if policy == "keda":
+        return {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": metadata,
+            "spec": {
+                "scaleTargetRef": {"name": APP},   # the Deployment
+                "minReplicaCount": c.min_replicas,
+                "maxReplicaCount": c.max_replicas,
+                "advanced": {"horizontalPodAutoscalerConfig": {"behavior": _behavior(p)}},
+                "triggers": [{
+                    "type": "prometheus",
+                    # AverageValue: the HPA divides the query's total by the number of
+                    # ready pods and compares that with the threshold.
+                    "metricType": "AverageValue",
+                    "metadata": {
+                        "serverAddress": PROMETHEUS_IN_CLUSTER,
+                        "query": requests_in_system_query(cfg),   # must return one value: it is a sum
+                        "threshold": f"{p.target_per_replica:g}",   # KEDA wants strings here
+                    },
+                }],
+```
+- `scaleTargetRef` names the Deployment; min and max come from `cluster.min_replicas`/`max_replicas`.
+- The trigger asks Prometheus, from inside the cluster (`PROMETHEUS_IN_CLUSTER`), for
+  `requests_in_system_query`: running plus queued requests over all replicas. The query must return
+  a single number, which is why it is a sum.
+- `metricType: AverageValue` with `threshold: 3` means "3 requests per replica": the HPA divides the
+  total by the number of ready pods and compares. 8 requests in the system → ceil(8 / 3) = 3 replicas.
+- KEDA's own `pollingInterval` and `cooldownPeriod` only matter for scaling to and from zero, which
+  we never do (`min_replicas` is 1). They are left out.
+
+### Lines 97–112: the CPU HPA
+
+```python
+            },
+        }
+    return {
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": metadata,
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": APP},
+            "minReplicas": c.min_replicas,
+            "maxReplicas": c.max_replicas,
+            "behavior": _behavior(p),
+            # Utilization = CPU used / CPU requested (4 cores per pod), averaged over pods.
+            "metrics": [{"type": "Resource", "resource": {
+                "name": "cpu", "target": {"type": "Utilization", "averageUtilization": p.target_utilization_pct}}}],
+        },
+    }
+```
+- `autoscaling/v2` is the current HPA API, which has `behavior`.
+- `Utilization` is CPU used divided by CPU *requested* (4 cores per pod), averaged over pods. A target
+  of 70% means "add replicas while pods use more than 2.8 cores on average". On llama.cpp CPU is a poor
+  signal: one request already uses ~62% and a full replica ~96% (NOTES.md, Stage 5), so this policy
+  can't tell "busy" from "overloaded". That is why it is the naive baseline.
+

@@ -35,8 +35,8 @@ start), Llumnix (live request migration).
 | Phase | Content | Status |
 |---|---|---|
 | 1 | Laptop testbed: llama.cpp, kind, Prometheus/Grafana, replayer, autoscalers | **in progress** |
-| 1b | Discrete-event simulator running the same policy code with GPU-like replicas (pulled forward from Phase 3; decided 2026-10-12) | after Stage 5 |
-| 2 | Real GPUs with vLLM: calibrate and validate the simulator; cold start and capacity | not started (GPU access to be arranged) |
+| 1b | Discrete-event simulator running the same policy code with GPU-like replicas (pulled forward from Phase 3; decided 2026-10-12). Replica speed from published GPU profiles (e.g. Vidur; to be fact-checked), autoscaler delays from Stage 5 (decided 2026-10-19) | next |
+| 2 | Real GPUs with vLLM: validate the simulator (a short, targeted run; cold start and capacity) | not started (GPU access to be arranged) |
 | 3 | More workloads (Azure, ServeGen…), published baselines | not started |
 | 4 | The waste decomposition study (main deliverable) | not started |
 
@@ -46,9 +46,9 @@ start), Llumnix (live request migration).
 | 2 | kind cluster, Deployment, Service, Prometheus, Grafana | done (drain vs abort finding) |
 | 3 | Startup breakdown; per-replica capacity | done (decided: length-scaled SLO; runs with and without emulated 50 s startup) |
 | 4 | Trace replay at fixed replica counts | done (laptop replicas barely add capacity) |
-| 5 | Autoscalers on the laptop: KEDA/HPA baselines in `pas replay` | **in progress** (groundwork; plan at the end of NOTES.md) |
-| 6 | EWMA-UCB predictive controller | |
-| 7 | First comparison: violations, TTFT percentiles, replica-seconds | |
+| 5 | Autoscaler reaction times on the laptop (KEDA, CPU HPA): `pas profile reaction`. Reduced 2026-10-19 from a full replay comparison, which would mostly measure laptop CPU contention | **measured once; repeat pending** (clock drift and a start-phase artifact found; NOTES.md) |
+| 6 | EWMA-UCB predictive controller | moved to the simulator (2026-10-19) |
+| 7 | First comparison: violations, TTFT percentiles, replica-seconds | moved to the simulator (2026-10-19) |
 
 Working style: one stage at a time; each ends with a report (what was built,
 how to run it, what to check, what to understand) and waits for confirmation.
@@ -92,6 +92,13 @@ how to run it, what to check, what to understand) and waits for confirmation.
     scraping, Prometheus data is up to one scrape old, Kubernetes timestamps
     have 1 s resolution, the WSL wall clock jumps, and battery throttling
     changes results 1.5–3×. Each is handled in code and noted.
+12. **The WSL Linux clock runs ~9% fast against Windows** (2026-10-19; Stage 4
+    replays +1.2–2.3%). Every duration measured in Linux, and Kubernetes' own
+    timers, run on it. Not fixed yet (NOTES.md, Stage 5).
+13. **Kubernetes' reactive autoscalers (laptop, in the fast clock):** KEDA on
+    requests in the system has a first extra replica serving ~6 s after a load
+    step; the CPU HPA ~38 s, climbing one replica per 15 s sync and overshooting.
+    Both keep extra replicas ~300 s after the load (the scale-down window).
 
 ## 4. What the laptop can and can't tell us
 

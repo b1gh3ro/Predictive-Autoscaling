@@ -158,10 +158,21 @@ class CapacityProfilingCfg(_Strict):
     prompts_per_mix: int = Field(ge=1)
 
 
+class ReactionProfilingCfg(_Strict):
+    policies: list[str] = Field(min_length=1)   # autoscaler policies; checked against autoscalers.HPA_POLICIES
+    runs: int = Field(ge=1)
+    concurrency: int = Field(ge=1)
+    input_tokens: int = Field(ge=1)
+    output_tokens: int = Field(ge=1)
+    load_s: float = Field(gt=0)
+    poll_s: float = Field(gt=0)
+
+
 class ProfilingCfg(_Strict):
     profiles_dir: str
     startup: StartupProfilingCfg
     capacity: CapacityProfilingCfg
+    reaction: ReactionProfilingCfg
     session_tolerance: float = Field(gt=0)
 
 

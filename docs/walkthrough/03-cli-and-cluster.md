@@ -205,7 +205,7 @@ def cmd_smoke(cfg: Config, args) -> None:
 - `smoke` reads `/metrics` straight from the server, not through Prometheus, so it does not suffer the
   scrape lag described in NOTES.md ("Prometheus lag").
 
-### Lines 146–192: Cluster, profiling, trace, replay, analysis commands
+### Lines 146–194: Cluster, profiling, trace, replay, analysis commands
 
 ```python
 # ---------------------------------------------------------------- cluster, measurements, analysis
@@ -223,10 +223,12 @@ def cmd_cluster(cfg: Config, args) -> None:
 
 
 def cmd_profile(cfg: Config, args) -> None:
-    from pas.profiling import capacity, startup
+    from pas.profiling import capacity, reaction, startup
 
     if args.what == "startup":
         startup.profile_startup(cfg)
+    elif args.what == "reaction":
+        reaction.profile_reaction(cfg)
     else:
         capacity.profile_capacity(cfg, args.target)
 
@@ -256,12 +258,12 @@ def cmd_analyze(cfg: Config, args) -> None:
 
     analyze(cfg, [Path(p) for p in args.runs])
 ```
-
 - Each function imports its module inside the function (the comment says why). They only translate
   arguments; the real work is in `deploy/cluster.py` (below) and the measurement pages.
 - `cmd_cluster` uses `getattr` so the action name is the function name: `up`, `status`, `down`.
+- `cmd_profile` picks one of three measurements: `startup` and `capacity` (Stage 3), and `reaction` (Stage 5: how fast Kubernetes' autoscalers add and remove replicas, `profiling/reaction.py`).
 
-### Lines 195–236: The argument parser
+### Lines 197–238: The argument parser
 
 ```python
 # ---------------------------------------------------------------- argument parsing
@@ -296,8 +298,8 @@ def _parser() -> argparse.ArgumentParser:
     sm.add_argument("--max-tokens", type=int, default=64)
     command("cluster", cmd_cluster, "local Kubernetes: create/update, inspect, print generated YAML, delete",
             ("action", "what to do", ["up", "status", "render", "down"]))
-    command("profile", cmd_profile, "measure replica startup phases, or one replica's capacity under load",
-            ("what", "which measurement", ["startup", "capacity"]))
+    command("profile", cmd_profile, "measure replica startup phases, one replica's capacity under load, "
+            "or how fast Kubernetes' autoscalers react", ("what", "which measurement", ["startup", "capacity", "reaction"]))
     command("trace", cmd_trace, "describe the configured trace window (rate, burstiness, lengths)",
             ("action", "what to do", ["stats"]))
     command("replay", cmd_replay, "replay the trace window against the configured replica count").add_argument(
@@ -307,7 +309,6 @@ def _parser() -> argparse.ArgumentParser:
         "runs", nargs="+", help="replay results folders, e.g. results/*_replay_stage4")
     return p
 ```
-
 - `common` holds the flags every command accepts, attached through `parents=[common]`. `-c` and `--set`
   feed `load_config`, the same override system experiment scripts use. `--target` is accepted
   everywhere but only read by `smoke`, `profile capacity` and `replay`.
@@ -316,7 +317,7 @@ def _parser() -> argparse.ArgumentParser:
 - The flag defaults here (`--timeout 120`, the smoke prompt, `--max-tokens 64`) are command-line
   conveniences, not experiment settings, so they are not in `configs/base.yaml`.
 
-### Lines 239–261: `main`: one place that turns expected failures into one-line errors
+### Lines 241–263: `main`: one place that turns expected failures into one-line errors
 
 ```python
 def main(argv: list[str] | None = None) -> int:
@@ -357,7 +358,7 @@ the model-server image into it, install the monitoring stack with Helm, apply th
 objects, and wait until Prometheus records them. It runs once per working session (Stage 2). Everything
 an experiment does to the replicas afterwards is in `ops.py`.
 
-### Lines 1–39: Docstring, imports, the Helm repository
+### Lines 1–42: Docstring, imports, the Helm repositories
 
 ```python
 """Create, inspect and delete the local kind cluster (`pas cluster up|status|render|down`).
@@ -387,6 +388,7 @@ import httpx
 
 from pas.config import Config
 from pas.deploy import monitoring
+from pas.deploy.autoscalers import HPA_POLICIES, METRICS_SERVER_VALUES, autoscaler_manifest
 from pas.deploy.manifests import DEPLOYMENT_REF, kind_config, llm_manifests, to_yaml
 from pas.deploy.ops import (
     apply_model_server,
@@ -399,13 +401,15 @@ from pas.deploy.ops import (
 from pas.util import PasError, run
 
 HELM_REPO = ("prometheus-community", "https://prometheus-community.github.io/helm-charts")
+KEDA_REPO = ("kedacore", "https://kedacore.github.io/charts")
+METRICS_SERVER_REPO = ("metrics-server", "https://kubernetes-sigs.github.io/metrics-server/")
 ```
-
 The docstring gives the two rules of this module: running `up` again is safe (idempotent), and every
 command names the `kind-<name>` context, so `pas` can never change another cluster. The kubectl helpers
-come from `ops.py`, which both modules share.
+come from `ops.py`, which both modules share. The three Helm repositories are where the charts come
+from: the monitoring stack, KEDA, and metrics-server (the last two for the Stage 5 autoscalers).
 
-### Lines 42–48: `_yaml_file`: YAML for tools that want a path
+### Lines 45–51: `_yaml_file`: YAML for tools that want a path
 
 ```python
 @contextmanager
@@ -416,11 +420,10 @@ def _yaml_file(obj: dict) -> Iterator[str]:
         f.flush()
         yield f.name
 ```
-
 kubectl can read YAML from stdin (`-f -`), but `kind create` and `helm -f` need a file. The file is
 deleted when the `with` block ends.
 
-### Lines 51–72: `cluster_drift`: settings kind cannot change later
+### Lines 54–75: `cluster_drift`: settings kind cannot change later
 
 ```python
 def cluster_drift(cfg: Config) -> list[str]:
@@ -446,14 +449,13 @@ def cluster_drift(cfg: Config) -> list[str]:
         problems.append(f"node image is {info['Config']['Image']}, config wants {cfg.cluster.node_image}")
     return problems
 ```
-
 - kind fixes port mappings, mounts and the node image when it creates the node container. Before this
   check, editing a port in the config was silently ignored on an existing cluster, and `up` printed a
   URL that didn't work (NOTES.md, Stage 2 code review, finding 6).
 - It compares what the config wants (`kind_config`) with what `docker inspect` says the node container
   really has. `[0]` because `docker inspect` returns a list.
 
-### Lines 75–113: `image_in_node` and `load_image`: put the server image inside the node
+### Lines 78–116: `image_in_node` and `load_image`: put the server image inside the node
 
 ```python
 def image_in_node(cfg: Config, image: str) -> bool:
@@ -496,7 +498,6 @@ def load_image(cfg: Config, image: str) -> None:
     if not image_in_node(cfg, image):
         raise PasError(f"import reported success but {image} is not in the node")
 ```
-
 - Pods in kind pull images from inside the node, not from your Docker. Loading the image once means
   replica startup never includes a download; startup times measure loading the model, not the network.
 - `image_in_node` asks the node's container runtime (`crictl`) and compares whole tags (the docstring
@@ -506,24 +507,49 @@ def load_image(cfg: Config, image: str) -> None:
 - Both ends of the pipe are checked, and then the result itself is checked with `image_in_node`, so a
   broken import cannot pass on exit codes alone.
 
-### Lines 116–124: `render`
+### Lines 119–135: `render`
 
 ```python
 # ----------------------------------------------------------------- commands
 
 def render(cfg: Config) -> str:
-    """All generated YAML, for reading and learning (`pas cluster render`)."""
-    return "\n".join([
+    """All generated YAML, for reading and learning (`pas cluster render`).
+
+    The autoscaler object appears only for a policy that runs as one, e.g.
+    `pas cluster render --set autoscaler.policy=keda`.
+    """
+    parts = [
         "# ---- kind cluster config ----", to_yaml(kind_config(cfg)),
         "# ---- Helm values for kube-prometheus-stack ----", to_yaml(monitoring.helm_values(cfg)),
         "# ---- model-server objects (kubectl apply) ----", to_yaml(*llm_manifests(cfg)),
-    ])
+    ]
+    if cfg.autoscaler.policy in HPA_POLICIES:
+        parts += [f"# ---- autoscaler ({cfg.autoscaler.policy}; applied by experiments) ----",
+                  to_yaml(autoscaler_manifest(cfg))]
+    return "\n".join(parts)
 ```
-
 `pas cluster render` prints every generated object without touching anything; the generators are on
-[04-manifests-and-monitoring.md](04-manifests-and-monitoring.md).
+[04-manifests-and-monitoring.md](04-manifests-and-monitoring.md). The autoscaler object (KEDA
+ScaledObject or HPA) is shown only when the configured policy is one of them, e.g.
+`pas cluster render --set autoscaler.policy=keda`. `cluster up` never applies it: experiments do,
+for exactly as long as they run.
 
-### Lines 127–152: `up`, part 1: checks and the kind node
+### Lines 138–144: `_helm_install`
+
+```python
+def _helm_install(cfg: Config, release: str, chart: str, version: str, namespace: str,
+                  values: dict | None = None, timeout: str = "5m") -> None:
+    """`helm upgrade --install`: install the pinned chart version, or bring an existing release in line."""
+    with _yaml_file(values or {}) as path:
+        run(["helm", "upgrade", "--install", release, chart, "--version", version,
+             "--kube-context", cfg.cluster.context, "--namespace", namespace, "--create-namespace",
+             "-f", path, "--wait", "--timeout", timeout])
+```
+One function for the three Helm installs. `helm upgrade --install` installs the chart if the release
+doesn't exist and otherwise brings it in line with the given version and values, so it is idempotent
+like the rest of `up`. `--wait` blocks until the chart's pods are ready; `--kube-context` pins the cluster.
+
+### Lines 147–172: `up`, part 1: checks and the kind node
 
 ```python
 def up(cfg: Config) -> None:
@@ -538,7 +564,7 @@ def up(cfg: Config) -> None:
     manifests = llm_manifests(cfg)
     dashboard = monitoring.dashboard_configmap(cfg)
 
-    print("[1/6] kind cluster (a Kubernetes node running as a Docker container)")
+    print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
     if cluster_exists(cfg):
         print(f"  cluster '{c.name}' already exists, keeping it")
         drift = cluster_drift(cfg)
@@ -553,17 +579,16 @@ def up(cfg: Config) -> None:
                      echo=False, capture=True).stdout.strip()
     print(f"  node image: {node_image}")
 ```
-
 - All manifests and the dashboard are built before anything is created, so a config mistake (such as
   a typo in `request_action.params`) fails in a second, not after five minutes of setup.
 - An existing cluster is kept, but only if `cluster_drift` finds nothing; otherwise the error says how
   to recreate it.
 - The node image is printed because it pins the Kubernetes version, which belongs with any result.
 
-### Lines 154–186: `up`, part 2: image, monitoring, model server, scraping
+### Lines 174–209: `up`, part 2: image, monitoring, autoscaling components, model server, scraping
 
 ```python
-    print("[2/6] load the model-server image into the node (so pods never download it)")
+    print("[2/7] load the model-server image into the node (so pods never download it)")
     image = cfg.backend.image
     if image_in_node(cfg, image):
         print(f"  {image} already in node")
@@ -572,21 +597,24 @@ def up(cfg: Config) -> None:
             run(["docker", "pull", image])
         load_image(cfg, image)
 
-    print("[3/6] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
-    run(["helm", "repo", "add", *HELM_REPO, "--force-update"], echo=False, capture=True)
-    with _yaml_file(monitoring.helm_values(cfg)) as values:
-        run(["helm", "upgrade", "--install", monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack",
-             "--version", c.monitoring_chart_version, "--kube-context", c.context,
-             "--namespace", monitoring.NAMESPACE, "--create-namespace",
-             "-f", values, "--wait", "--timeout", "10m"])
+    print("[3/7] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
+    for repo in (HELM_REPO, KEDA_REPO, METRICS_SERVER_REPO):
+        run(["helm", "repo", "add", *repo, "--force-update"], echo=False, capture=True)
+    _helm_install(cfg, monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack", c.monitoring_chart_version,
+                  monitoring.NAMESPACE, monitoring.helm_values(cfg), timeout="10m")
 
-    print("[4/6] Grafana dashboard")
+    print("[4/7] autoscaling components: KEDA (scales on a Prometheus query), metrics-server (CPU for the HPA)")
+    _helm_install(cfg, "keda", f"{KEDA_REPO[0]}/keda", c.keda_chart_version, "keda")
+    _helm_install(cfg, "metrics-server", f"{METRICS_SERVER_REPO[0]}/metrics-server",
+                  c.metrics_server_chart_version, "kube-system", METRICS_SERVER_VALUES)
+
+    print("[5/7] Grafana dashboard")
     run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(dashboard))
 
-    print("[5/6] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
+    print("[6/7] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
     apply_model_server(cfg, manifests)
 
-    print("[6/6] wait until Prometheus is actually scraping every model-server pod")
+    print("[7/7] wait until Prometheus is actually scraping every model-server pod")
     if not wait_for_scrape_targets(cfg):
         raise PasError("Prometheus is not scraping all model-server pods yet; dashboards would be empty")
 
@@ -597,15 +625,19 @@ ready.
   Grafana                    : http://localhost:{c.grafana_host_port}/d/{monitoring.DASHBOARD_UID}   (no login)
   scale by hand              : {" ".join(kubectl(cfg, "-n", c.namespace, "scale", DEPLOYMENT_REF, "--replicas=3"))}""")
 ```
-
 - Each step is "make it look like this": the image is loaded only if missing, `helm upgrade --install`
   installs or updates, `kubectl apply` creates or updates. That is why `up` can be re-run after any change.
-- The chart version comes from the config (pinned, per the engineering rules).
-- Step 5 goes through `ops.apply_model_server`, the same function experiments use.
-- Step 6 waits until Prometheus scrapes every pod. Until then requests are served but not recorded,
+- The chart versions come from the config (pinned, per the engineering rules).
+- Step 4 installs what the Stage 5 autoscalers need. KEDA (namespace `keda`) runs an operator that
+  turns a ScaledObject into an HPA, plus a metrics server that answers the HPA's metric queries by
+  asking Prometheus. metrics-server (in `kube-system`) collects each container's CPU from the kubelet
+  every 15 s, which the CPU HPA reads. Its `--kubelet-insecure-tls` flag comes from
+  `autoscalers.METRICS_SERVER_VALUES`: kind's kubelet certificate is self-signed.
+- Step 6 goes through `ops.apply_model_server`, the same function experiments use.
+- Step 7 waits until Prometheus scrapes every pod. Until then requests are served but not recorded,
   and a new PodMonitor takes about 3 minutes to take effect (NOTES.md, Stage 2).
 
-### Lines 189–207: `status` and `down`
+### Lines 212–230: `status` and `down`
 
 ```python
 def status(cfg: Config) -> None:
@@ -628,7 +660,6 @@ def down(cfg: Config) -> None:
         return
     run(["kind", "delete", "cluster", "--name", cfg.cluster.name])
 ```
-
 - `status` shows nodes, the model-server Deployment, pods and Service, the monitoring pods, and which
   model-server pods Prometheus scrapes. Prometheus being unreachable is reported, not fatal.
 - `down` deletes the whole cluster (the node container and everything in it); there is no partial undo.
@@ -641,7 +672,7 @@ profilers, the replayer and the scale-down script call `prepare_replicas`, and e
 script that changes the cluster runs inside `measurement_session`. Later, an autoscaler experiment will change the replica count
 through `scale`, and that one number is what this whole project is about.
 
-### Lines 1–33: Docstring, imports
+### Lines 1–35: Docstring, imports
 
 ```python
 """Runtime operations on the model-server replicas: what experiments call.
@@ -671,18 +702,21 @@ import httpx
 
 from pas.backends import get_backend
 from pas.config import Config, load_config
+from pas.deploy.autoscalers import autoscaler_manifest, hpa_name
 from pas.deploy.manifests import APP_SELECTOR, DEPLOYMENT_REF, llm_manifests, scrape_pool_prefix, to_yaml
 from pas.deploy.monitoring import requests_in_system_query
 from pas.prom import Prometheus
 from pas.util import PasError, run, wait_until
 
 IDLE_TIMEOUT_S = 900   # leftover requests can take minutes each on the laptop (300 s client timeout)
+KEDA_CRD = "scaledobjects.keda.sh"
 ```
-
 The docstring shows the intended use: a `measurement_session` around one or more `prepare_replicas` calls.
 `IDLE_TIMEOUT_S` is named once because both `wait_idle` and the error message in `prepare_replicas` use it.
+`KEDA_CRD` is the name of the resource type KEDA adds to Kubernetes (a CustomResourceDefinition); its
+presence tells whether KEDA is installed.
 
-### Lines 36–48: kubectl pinned to our context, the node, does the cluster exist
+### Lines 38–50: kubectl pinned to our context, the node, does the cluster exist
 
 ```python
 def kubectl(cfg: Config, *args: str) -> list[str]:
@@ -705,7 +739,7 @@ def cluster_exists(cfg: Config) -> bool:
 - A kind node is a Docker container named `<cluster>-control-plane`; `docker exec` into it reaches the node.
 - `cluster_exists` uses `check=False`: if `kind` itself fails, the answer is just "no".
 
-### Lines 51–71: Scale, wait for a rollout, apply the model-server objects
+### Lines 53–73: Scale, wait for a rollout, apply the model-server objects
 
 ```python
 # ---------------------------------------------------------------- replicas
@@ -736,7 +770,7 @@ def apply_model_server(cfg: Config, manifests: list[dict] | None = None) -> None
 - `apply_model_server` applies the manifests generated from `cfg` and waits until the rollout is done.
   If `cfg` changed the pod template (say, a different `request_action`), this replaces every pod.
 
-### Lines 74–104: Pods, readiness, and settling at an exact count
+### Lines 76–106: Pods, readiness, and settling at an exact count
 
 ```python
 def pods(cfg: Config) -> list[dict]:
@@ -780,7 +814,7 @@ def scale_and_settle(cfg: Config, replicas: int, timeout_s: float = 300) -> None
   terminating. A measurement that starts while an old pod still drains would share the machine's CPUs
   with it. kubectl errors count as "not yet".
 
-### Lines 107–132: Is Prometheus scraping every ready pod?
+### Lines 109–134: Is Prometheus scraping every ready pod?
 
 ```python
 # ---------------------------------------------------------------- monitoring state
@@ -817,7 +851,7 @@ def wait_for_scrape_targets(cfg: Config, timeout_s: float = 300) -> bool:
   one are found in seconds.
 - It returns a bool instead of raising, so each caller writes the error that fits it.
 
-### Lines 135–155: `wait_idle`: no leftover work on any replica
+### Lines 137–157: `wait_idle`: no leftover work on any replica
 
 ```python
 def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
@@ -852,7 +886,78 @@ def wait_idle(cfg: Config, timeout_s: float = IDLE_TIMEOUT_S) -> bool:
 - `!= 0` makes "no data" (None) count as busy: it fails closed, like the drain hook (NOTES.md, Stage 2
   code review, finding 2).
 
-### Lines 158–170: `prepare_replicas`: the entry point for every measurement
+### Lines 160–181: Applying and removing an autoscaler
+
+```python
+# ---------------------------------------------------------------- autoscalers
+
+def apply_autoscaler(cfg: Config) -> dict:
+    """Create (or update) the ScaledObject or HPA of the configured policy; returns what was applied."""
+    manifest = autoscaler_manifest(cfg)
+    run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(manifest), echo=False, capture=True)
+    return manifest
+
+
+def remove_autoscalers(cfg: Config) -> None:
+    """Delete every ScaledObject and HPA in the model-server namespace, and wait until they are gone.
+
+    Only one thing may set the replica count: a leftover HPA (e.g. from a
+    crashed run) would fight the next experiment. Deleting also clears the
+    HPA's memory of past recommendations (its stabilization window). The
+    ScaledObject goes first, since KEDA would otherwise recreate its HPA. A
+    cluster without KEDA installed has no ScaledObject type: nothing to delete.
+    """
+    ns = ["-n", cfg.cluster.namespace]
+    if run(kubectl(cfg, "get", "crd", KEDA_CRD), echo=False, capture=True, check=False).returncode == 0:
+        run(kubectl(cfg, *ns, "delete", "scaledobjects", "--all", "--ignore-not-found"), echo=False, capture=True)
+    run(kubectl(cfg, *ns, "delete", "hpa", "--all", "--ignore-not-found"), echo=False, capture=True)
+
+```
+The [Stage 5](../GUIDE.md) autoscalers run as Kubernetes objects; `deploy/autoscalers.py` builds them
+([04-manifests-and-monitoring.md](04-manifests-and-monitoring.md)), these functions apply them.
+
+- `apply_autoscaler` sends the ScaledObject or HPA through `kubectl apply` and returns the object, so the
+  caller can save exactly what was applied with its results.
+- `remove_autoscalers` enforces "only one thing sets the replica count". Without it, an HPA left over from
+  a crashed run would keep resizing the Deployment during the next experiment. Deleting the HPA also
+  throws away its memory of recent recommendations (the stabilization window), so every run starts fresh.
+- The ScaledObject is deleted before the HPAs: KEDA owns the HPA it created and would recreate it while
+  the ScaledObject still exists. On a cluster without KEDA, `kubectl get crd` fails, and only HPAs are deleted.
+
+### Lines 184–204: Is the autoscaler active?
+
+```python
+def hpa_status(cfg: Config) -> dict:
+    """The status of the configured policy's HPA object (raises CalledProcessError if it doesn't exist yet)."""
+    out = run(kubectl(cfg, "-n", cfg.cluster.namespace, "get", "hpa", hpa_name(cfg), "-o", "json"),
+              echo=False, capture=True).stdout
+    return json.loads(out).get("status", {})
+
+
+def wait_autoscaler_active(cfg: Config, timeout_s: float = 180) -> None:
+    """Block until the HPA reports ScalingActive=True: it exists and can read its metric.
+
+    For hpa_cpu this needs metrics-server to have CPU samples of the pods
+    (it collects every 15 s); for keda, KEDA must have created its HPA and
+    answered a first metric query.
+    """
+    def active() -> bool:
+        conditions = hpa_status(cfg).get("conditions", [])
+        return any(c["type"] == "ScalingActive" and c["status"] == "True" for c in conditions)
+
+    if not wait_until(active, timeout_s, interval_s=1, retry_on=(subprocess.CalledProcessError,)):
+        raise PasError(f"autoscaler {hpa_name(cfg)} not active within {timeout_s:g}s; "
+                       f"see: {' '.join(kubectl(cfg, '-n', cfg.cluster.namespace, 'describe', 'hpa'))}")
+```
+- `hpa_status` reads the HPA's `status`: how many replicas it wants (`desiredReplicas`), the last metric
+  value it read (`currentMetrics`), and its `conditions`.
+- `wait_autoscaler_active` waits for the condition `ScalingActive=True`, which the HPA sets once it has
+  read its metric successfully. Before that it does nothing at all, so starting a load earlier would
+  add a startup delay that isn't the autoscaler's reaction time.
+- Not found yet (`CalledProcessError`, e.g. KEDA hasn't created its HPA) counts as "not yet"; after
+  `timeout_s` the error says which command shows why (`kubectl describe hpa`).
+
+### Lines 207–219: `prepare_replicas`: the entry point for every measurement
 
 ```python
 # ---------------------------------------------------------------- experiment helpers
@@ -883,7 +988,7 @@ both: its cost is computed on the client side (replicas × duration), but an uns
 the dashboard and the server-side analysis (`scripts/stage4/server_side.py`) without data. Note that `idle=True` still reads
 Prometheus: with no scrape data, `wait_idle` waits its full `IDLE_TIMEOUT_S` (15 minutes) and fails.
 
-### Lines 173–189: Health check and dropping the page cache
+### Lines 222–238: Health check and dropping the page cache
 
 ```python
 def require_healthy(cfg: Config, url: str, hint: str) -> None:
@@ -910,16 +1015,19 @@ def drop_page_cache(cfg: Config) -> None:
 - `drop_page_cache` is used by the startup profiler's "cold" condition. The docstring's caveat matters:
   on WSL the "cold" read still comes mostly from Windows' cache, so laptop cold starts are optimistic.
 
-### Lines 192–229: Restoring the cluster, and `measurement_session`
+### Lines 241–281: Restoring the cluster, and `measurement_session`
 
 ```python
 def restore_base_config() -> None:
     """Put the cluster back as configs/base.yaml describes it, including the replica count.
 
-    `kubectl apply` leaves the replica count alone when it hasn't changed in
-    the manifest (it was changed with `kubectl scale`), so it is set explicitly.
+    Autoscalers are removed first, or one would keep changing the replica
+    count. `kubectl apply` leaves the replica count alone when it hasn't
+    changed in the manifest (it was changed with `kubectl scale`), so it is
+    set explicitly.
     """
     base = load_config()
+    remove_autoscalers(base)
     apply_model_server(base)
     scale(base, base.cluster.initial_replicas)
 
@@ -952,9 +1060,9 @@ def measurement_session() -> Iterator[None]:
                 raise
             print(f"WARNING: could not restore the cluster to the base config: {e}", file=sys.stderr)
 ```
-
-- `restore_base_config` loads `configs/base.yaml` with no overrides, applies it, and sets the replica
-  count explicitly (the docstring says why `apply` alone is not enough; NOTES.md, 2026-10-11).
+- `restore_base_config` loads `configs/base.yaml` with no overrides, removes any autoscaler (one would
+  otherwise keep changing the replica count), applies the config, and sets the replica count explicitly
+  (the docstring says why `apply` alone is not enough; NOTES.md, 2026-10-11).
 - `measurement_session` wraps a whole script. The restore runs in `finally`, so a crash or Ctrl-C does
   not leave, say, 4 replicas holding 16 CPUs. That is the cost this project measures, and it would also
   slow down whatever runs next.

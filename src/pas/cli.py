@@ -158,10 +158,12 @@ def cmd_cluster(cfg: Config, args) -> None:
 
 
 def cmd_profile(cfg: Config, args) -> None:
-    from pas.profiling import capacity, startup
+    from pas.profiling import capacity, reaction, startup
 
     if args.what == "startup":
         startup.profile_startup(cfg)
+    elif args.what == "reaction":
+        reaction.profile_reaction(cfg)
     else:
         capacity.profile_capacity(cfg, args.target)
 
@@ -224,8 +226,8 @@ def _parser() -> argparse.ArgumentParser:
     sm.add_argument("--max-tokens", type=int, default=64)
     command("cluster", cmd_cluster, "local Kubernetes: create/update, inspect, print generated YAML, delete",
             ("action", "what to do", ["up", "status", "render", "down"]))
-    command("profile", cmd_profile, "measure replica startup phases, or one replica's capacity under load",
-            ("what", "which measurement", ["startup", "capacity"]))
+    command("profile", cmd_profile, "measure replica startup phases, one replica's capacity under load, "
+            "or how fast Kubernetes' autoscalers react", ("what", "which measurement", ["startup", "capacity", "reaction"]))
     command("trace", cmd_trace, "describe the configured trace window (rate, burstiness, lengths)",
             ("action", "what to do", ["stats"]))
     command("replay", cmd_replay, "replay the trace window against the configured replica count").add_argument(

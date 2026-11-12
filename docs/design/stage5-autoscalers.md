@@ -1,6 +1,15 @@
 # Stage 5 design: KEDA/HPA baselines and a one-command experiment runner
 
-Status: **proposal**, not implemented. Chart versions were checked with `helm search repo` on 2026-10-11.
+Status: **partly implemented, scope reduced (2026-10-19).** Chart versions were checked with `helm search repo` on 2026-10-11.
+
+**Decision 2026-10-19:** on the laptop, extra replicas add little capacity (Stage 4), so a full
+trace-replay comparison of the policies here would mostly measure laptop CPU contention. Stage 5 was
+reduced to what carries over to a GPU cluster: the control-plane reaction times of KEDA and the CPU
+HPA (`pas profile reaction`, `src/pas/profiling/reaction.py`), which the simulator will use. Built as
+designed: §1 (both baselines, settings, behavior) and the native-HPA choice of §2. Not built: the
+experiment runner of §3 and the session methodology of §4; the policy comparison moves to the
+simulator. §3's results layout and cost accounting remain the plan if a policy comparison on real
+replicas (GPUs) is run later.
 
 ## 1. The baselines
 

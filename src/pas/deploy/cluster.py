@@ -25,6 +25,7 @@ import httpx
 
 from pas.config import Config
 from pas.deploy import monitoring
+from pas.deploy.autoscalers import HPA_POLICIES, METRICS_SERVER_VALUES, autoscaler_manifest
 from pas.deploy.manifests import DEPLOYMENT_REF, kind_config, llm_manifests, to_yaml
 from pas.deploy.ops import (
     apply_model_server,
@@ -37,6 +38,8 @@ from pas.deploy.ops import (
 from pas.util import PasError, run
 
 HELM_REPO = ("prometheus-community", "https://prometheus-community.github.io/helm-charts")
+KEDA_REPO = ("kedacore", "https://kedacore.github.io/charts")
+METRICS_SERVER_REPO = ("metrics-server", "https://kubernetes-sigs.github.io/metrics-server/")
 
 
 @contextmanager
@@ -116,12 +119,29 @@ def load_image(cfg: Config, image: str) -> None:
 # ----------------------------------------------------------------- commands
 
 def render(cfg: Config) -> str:
-    """All generated YAML, for reading and learning (`pas cluster render`)."""
-    return "\n".join([
+    """All generated YAML, for reading and learning (`pas cluster render`).
+
+    The autoscaler object appears only for a policy that runs as one, e.g.
+    `pas cluster render --set autoscaler.policy=keda`.
+    """
+    parts = [
         "# ---- kind cluster config ----", to_yaml(kind_config(cfg)),
         "# ---- Helm values for kube-prometheus-stack ----", to_yaml(monitoring.helm_values(cfg)),
         "# ---- model-server objects (kubectl apply) ----", to_yaml(*llm_manifests(cfg)),
-    ])
+    ]
+    if cfg.autoscaler.policy in HPA_POLICIES:
+        parts += [f"# ---- autoscaler ({cfg.autoscaler.policy}; applied by experiments) ----",
+                  to_yaml(autoscaler_manifest(cfg))]
+    return "\n".join(parts)
+
+
+def _helm_install(cfg: Config, release: str, chart: str, version: str, namespace: str,
+                  values: dict | None = None, timeout: str = "5m") -> None:
+    """`helm upgrade --install`: install the pinned chart version, or bring an existing release in line."""
+    with _yaml_file(values or {}) as path:
+        run(["helm", "upgrade", "--install", release, chart, "--version", version,
+             "--kube-context", cfg.cluster.context, "--namespace", namespace, "--create-namespace",
+             "-f", path, "--wait", "--timeout", timeout])
 
 
 def up(cfg: Config) -> None:
@@ -136,7 +156,7 @@ def up(cfg: Config) -> None:
     manifests = llm_manifests(cfg)
     dashboard = monitoring.dashboard_configmap(cfg)
 
-    print("[1/6] kind cluster (a Kubernetes node running as a Docker container)")
+    print("[1/7] kind cluster (a Kubernetes node running as a Docker container)")
     if cluster_exists(cfg):
         print(f"  cluster '{c.name}' already exists, keeping it")
         drift = cluster_drift(cfg)
@@ -151,7 +171,7 @@ def up(cfg: Config) -> None:
                      echo=False, capture=True).stdout.strip()
     print(f"  node image: {node_image}")
 
-    print("[2/6] load the model-server image into the node (so pods never download it)")
+    print("[2/7] load the model-server image into the node (so pods never download it)")
     image = cfg.backend.image
     if image_in_node(cfg, image):
         print(f"  {image} already in node")
@@ -160,21 +180,24 @@ def up(cfg: Config) -> None:
             run(["docker", "pull", image])
         load_image(cfg, image)
 
-    print("[3/6] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
-    run(["helm", "repo", "add", *HELM_REPO, "--force-update"], echo=False, capture=True)
-    with _yaml_file(monitoring.helm_values(cfg)) as values:
-        run(["helm", "upgrade", "--install", monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack",
-             "--version", c.monitoring_chart_version, "--kube-context", c.context,
-             "--namespace", monitoring.NAMESPACE, "--create-namespace",
-             "-f", values, "--wait", "--timeout", "10m"])
+    print("[3/7] monitoring stack (Prometheus, kube-state-metrics, Grafana) via Helm; first install takes a few minutes")
+    for repo in (HELM_REPO, KEDA_REPO, METRICS_SERVER_REPO):
+        run(["helm", "repo", "add", *repo, "--force-update"], echo=False, capture=True)
+    _helm_install(cfg, monitoring.RELEASE, f"{HELM_REPO[0]}/kube-prometheus-stack", c.monitoring_chart_version,
+                  monitoring.NAMESPACE, monitoring.helm_values(cfg), timeout="10m")
 
-    print("[4/6] Grafana dashboard")
+    print("[4/7] autoscaling components: KEDA (scales on a Prometheus query), metrics-server (CPU for the HPA)")
+    _helm_install(cfg, "keda", f"{KEDA_REPO[0]}/keda", c.keda_chart_version, "keda")
+    _helm_install(cfg, "metrics-server", f"{METRICS_SERVER_REPO[0]}/metrics-server",
+                  c.metrics_server_chart_version, "kube-system", METRICS_SERVER_VALUES)
+
+    print("[5/7] Grafana dashboard")
     run(kubectl(cfg, "apply", "-f", "-"), input=to_yaml(dashboard))
 
-    print("[5/6] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
+    print("[6/7] model server: Namespace, Deployment, Service, PodMonitor; wait until the replicas are ready")
     apply_model_server(cfg, manifests)
 
-    print("[6/6] wait until Prometheus is actually scraping every model-server pod")
+    print("[7/7] wait until Prometheus is actually scraping every model-server pod")
     if not wait_for_scrape_targets(cfg):
         raise PasError("Prometheus is not scraping all model-server pods yet; dashboards would be empty")
 

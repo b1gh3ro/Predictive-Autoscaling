@@ -1,8 +1,9 @@
 """Read data back out of Prometheus over its HTTP API.
 
-Prometheus stores every scraped metric as time series. Two API endpoints are used:
-  /api/v1/query    evaluate a PromQL expression *now*, e.g. sum(rate(x[30s]))
-  /api/v1/targets  what Prometheus is scraping, and whether each scrape succeeds
+Prometheus stores every scraped metric as time series. Three API endpoints are used:
+  /api/v1/query        evaluate a PromQL expression *now*, e.g. sum(rate(x[30s]))
+  /api/v1/query_range  evaluate it at every step of a time range: a series to save with results
+  /api/v1/targets      what Prometheus is scraping, and whether each scrape succeeds
 
 (pas/metrics.py is different: it reads one server's /metrics page directly,
 without Prometheus.)
@@ -57,6 +58,18 @@ class Prometheus:
         """Instant query expected to return one series (e.g. a sum). None if there is none."""
         result = self.query(promql, at)
         return result[0][1] if result else None
+
+    def query_range(self, promql: str, start: float, end: float,
+                    step_s: float) -> list[tuple[dict[str, str], list[tuple[float, float]]]]:
+        """Evaluate at start, start + step, ..., end (Unix times) -> [(labels, [(time, value), ...]), ...].
+
+        Each point is the latest scraped value at or before that time, so a
+        step finer than the scrape interval shows *when* a new value became
+        visible, to within the step. Prometheus refuses more than 11,000 points per series.
+        """
+        result = self._get("/api/v1/query_range",
+                           {"query": promql, "start": start, "end": end, "step": step_s})["result"]
+        return [(s["metric"], [(float(t), float(v)) for t, v in s["values"]]) for s in result]
 
     def targets(self, scrape_pool_prefix: str) -> dict[str, str]:
         """{pod name: health ('up' / 'down' / 'unknown')} for active targets in matching scrape pools."""

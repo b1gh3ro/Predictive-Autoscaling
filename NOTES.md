@@ -13,6 +13,8 @@ learned, and what surprised us. Numbers are single runs unless a spread is given
 6. BurstGPT is very bursty (inter-arrival CV 13 over the whole trace, 3-5.4 in the 20-minute windows used); its timestamps are whole seconds and must be spread within the second (Stage 4).
 7. **On the laptop, more replicas barely add capacity: 4 replicas use 3.4x the CPU of 1 but generate only 1.26-1.34x the tokens** (server-side counters, all run pairs), measured under overload. Likely cause: replicas share memory bandwidth and the 6 performance cores (not separable from these data). The laptop can validate the machinery but cannot show autoscaling gains; those need GPUs or a calibrated simulator (Stage 4).
 8. The default 20-minute window asks for ~1.7x what even 4 laptop replicas deliver, so every fixed count was overloaded: 5-11% SLO attainment; 41-57% of requests were given up after 300 s without data (Stage 4).
+9. **The WSL Linux clock runs fast: monotonic time advanced 60.4 s while Windows' clock advanced 55.5 s (+9%, 2026-10-19, idle).** WSL steps the wall clock back by 1-2 s every ~32 s. Stage 4 replays show +1.2-2.3% over 20 min. Every duration measured in Linux (ours and Kubernetes' timers) is in this fast clock; not yet fixed (Stage 5).
+10. The CPU HPA reacts ~6x slower than KEDA on requests in the system (first extra replica serving after p50 38 s vs ~6 s) and overshoots (4 replicas where KEDA chose 3); both keep extra replicas ~300 s after the load (the scale-down window) plus ~5 s of draining (Stage 5, laptop, 3 runs each; KEDA's decision delay is biased low, see there).
 
 ## Environment
 
@@ -565,3 +567,58 @@ Next, in order:
    against the `holding` series; per deleted pod, its in-flight requests at deletion (from requests.jsonl).
 5. `analysis.py`: group by policy, not only replica count. `scripts/stage5/compare.py`: ABCCBA session.
 6. Laptop-sized window: `trace.rate_scale` 0.3-0.5 (0.3 gave 75% attainment on 1 replica, 60 s check).
+
+### 2026-10-19: scope reduced (user decision)
+Laptop replicas barely add capacity (Stage 4), so a trace-replay comparison of autoscalers here would mostly
+measure CPU contention. Stage 5 is reduced to what carries over to a GPU cluster: the control-plane reaction
+times of KEDA and the CPU HPA, for the simulator. Stages 6-7 (EWMA-UCB, first comparison) move to the
+simulator; GPU replica speed is to come from published profiles (e.g. Vidur; to be fact-checked), with a short
+GPU run later to validate. Items 2-6 of the handover list above are dropped (kept in the design doc).
+
+### Built: `pas profile reaction`
+`deploy/autoscalers.py` (ScaledObject, CPU HPA, explicit behavior), `ops.apply_autoscaler / remove_autoscalers /
+wait_autoscaler_active` (restore also removes autoscalers), `cluster up` installs KEDA 2.21.0 and metrics-server
+3.14.0, `Prometheus.query_range`, `profiling/reaction.py`. One run = remove autoscalers, 1 ready idle replica,
+apply the policy, wait for ScalingActive + 2 scrapes, closed loop of 8 requests (128 in / 256 out) for 120 s,
+then wait until back at 1 replica. A thread snapshots HPA + Deployment + pods every 1 s (kubectl call ~0.25-0.3 s;
+0 failed calls). Kubernetes v1.37.0 (kind), sync period 15 s and tolerance 0.1 at their defaults.
+
+Pilot (30 s scale-down window, 1 run each, discarded) found an analysis bug: the CPU HPA wanted its 3rd replica
+6 s *after* the load had ended (CPU reaches it late), so "first drop below the overall peak" fired at once.
+Fixed: the scale-down decision is the first drop below the highest count wanted so far; `last_up` is recorded.
+
+### 2026-10-19: reaction times (results/20261019-101532_reaction_stage5, AC, ABBA x3, 300 s window, laptop startup)
+Seconds in the (fast) Linux clock; median [min-max] over 3 runs.
+
+| | KEDA (in-system, target 3) | CPU HPA (70%) |
+|---|---|---|
+| peak replicas wanted | 3, 3, 3 | 3, 4, 4 |
+| load -> visible in Prometheus | 1.0 [1.0-5.0] | (not via Prometheus) |
+| load -> HPA decides | **2.9 [1.9-6.8], biased low (below)** | 34.9 [17.8-48.0] |
+| decision -> pod exists | 0 (within one poll) | 0 |
+| pod -> Ready | 3.0 [2.0-3.1] | 3.1 [3.0-4.1] |
+| load -> first extra replica serving | 5.9 [5.0-8.8] | 38.0 [21.8-51.0] |
+| load -> all wanted replicas ready | 5.9 [5.0-8.8] (one step) | 96.9 [69.0-113.2] (1->2->3->4, a sync each) |
+| load ended -> HPA wants fewer | 286 [266-291] | 309 [300-313] |
+| load ended -> back at 1 replica | 298 [291-302] | 315 [305-333] |
+| drain of a removed pod (idle) | 5.0 (6 pods) | 5.5 (8 pods) |
+
+All 263 requests ok. What it shows:
+- The CPU HPA is slow and climbs one step per sync: CPU is averaged by metrics-server (15 s resolution) and
+  each sync only adds what the current utilization justifies (110% of request -> 2 pods, then 3, then 4).
+  It ended at 4 replicas for a load KEDA served with 3 (CPU stays ~90%+ with 2-3 requests per pod).
+- Scale-down is the window: both hold the extra replicas ~300 s after the load. KEDA's drop comes 9-34 s
+  *before* 300 s after the last request ended, because the in-system count falls as the final requests
+  finish (the load tapers over 8-18 s after clients stop); the 266 s run is not fully explained by that.
+- **Artifact: KEDA's decision delay is biased low.** `wait_autoscaler_active` returns just after an HPA sync,
+  then the run waits 2 scrapes (12 s) and starts the load, so the load starts ~13-14 s into a 15 s sync
+  period and the next sync comes ~1-2 s later. The expected wait for a sync is uniform over 0-15 s (pilot:
+  10.8 s). Fix: start the load at a random phase. The CPU HPA's longer, variable pipeline hides it.
+- **Clock: Linux runs fast vs Windows (+9% over 60 s, idle; wall clock stepped back 1-2 s every ~32 s,
+  28-37 s per run).** All durations above, and Kubernetes' own timers (sync, windows, probes), run on this
+  clock, so their ratios are consistent, but in real time they are ~6-9% shorter. Stage 4 replays drifted
+  +1.2-2.3% (computed afterwards from sent_at vs sent_mono). Clocksource is `tsc`; on WSL2 with a hybrid
+  (P/E-core) CPU it is known to be unreliable; `hyperv_clocksource_tsc_page` is available. Not changed yet.
+- The profile file was NOT updated with these numbers (reverted) until the two issues above are fixed and
+  the measurement is repeated.
+

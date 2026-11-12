@@ -12,12 +12,12 @@ changing code, `docs/ONBOARDING.md`.
 | 1 | [01-config.md](01-config.md) | `configs/base.yaml`, `pyproject.toml`, `config.py`, `plugins.py`, `util.py`, `stats.py` |
 | 2 | [02-backends-and-clients.md](02-backends-and-clients.md) | `backends/*`, `client.py`, `metrics.py`, `prom.py`, `interfaces.py` |
 | 3 | [03-cli-and-cluster.md](03-cli-and-cluster.md) | `cli.py`, `deploy/cluster.py`, `deploy/ops.py`, `deploy/kube.py` |
-| 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `deploy/manifests.py`, `deploy/monitoring.py` |
+| 4 | [04-manifests-and-monitoring.md](04-manifests-and-monitoring.md) | `deploy/manifests.py`, `deploy/monitoring.py`, `deploy/autoscalers.py` |
 | 5 | [05-measurement.md](05-measurement.md) | `results.py`, `prompts.py`, `loadgen.py`, `profiling/store.py`, `profiling/session.py` |
-| 6 | [06-profilers.md](06-profilers.md) | `profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/` |
+| 6 | [06-profilers.md](06-profilers.md) | `profiling/startup.py`, `profiling/capacity.py`, `scripts/stage3/`, `profiling/reaction.py` |
 | 7 | [07-replay-and-analysis.md](07-replay-and-analysis.md) | `slo.py`, `trace.py`, `replay.py`, `analysis.py`, `scripts/stage4/` (replays, server-side view) |
 | 8 | [08-scripts.md](08-scripts.md) | `scripts/stage2/`, `scripts/docs_sync.py` |
-| 9 | [09-tests-setup-and-cluster.md](09-tests-setup-and-cluster.md) | tests of config, backend, manifests, ops, CLI, the drain hook, this walkthrough |
+| 9 | [09-tests-setup-and-cluster.md](09-tests-setup-and-cluster.md) | tests of config, backend, manifests, ops, autoscalers and the reaction profiler, CLI, the drain hook, this walkthrough |
 | 10 | [10-tests-measurement.md](10-tests-measurement.md) | tests of load generation, results, profilers, SLO, trace, replay, analysis |
 
 (`src/pas/` is left out of paths in the table.)
@@ -30,8 +30,9 @@ changing code, `docs/ONBOARDING.md`.
      │                          └── checks backend params (backends/) and policy params (plugins.py)
      ├─ serve / stop / smoke ──► docker run ContainerSpec; client.py sends one timed request
      ├─ cluster up|status|down ► deploy/cluster.py: kind node, Helm monitoring (monitoring.py),
-     │                           model-server objects (manifests.py)
-     ├─ profile startup|capacity ► profiling/ ──► results/<run>/ and profiles/<hw>/<model>.yaml
+     │                           KEDA + metrics-server, model-server objects (manifests.py)
+     ├─ profile startup|capacity|reaction ► profiling/ ──► results/<run>/ and profiles/<hw>/<model>.yaml
+     │                           (reaction applies KEDA/HPA objects from autoscalers.py via ops.py)
      ├─ trace / replay ────────► trace.py ─► replay.py ─► loadgen.py ─► model servers
      └─ analyze ───────────────► analysis.py: finished replays ─► table and charts
 
@@ -48,6 +49,7 @@ changing code, `docs/ONBOARDING.md`.
 | Server-specific metric names | `backend.metric_map` | dashboard, drain hook, smoke test, `ops.wait_idle` |
 | Replica and cost queries (PromQL) | `monitoring.replica_queries` | dashboard, scripts |
 | Getting replicas ready to measure | `ops.prepare_replicas` | profilers, replay, scripts |
+| Kubernetes autoscaler objects (KEDA, CPU HPA) | `autoscalers.autoscaler_manifest`; applied/removed by `ops.apply_autoscaler` / `ops.remove_autoscalers` | reaction profiler, `cluster render`, `ops.restore_base_config` |
 | Running a shell command / waiting | `util.run` / `util.wait_until` | everything |
 | What "meets the SLO" means | `slo.SloModel.judge` (one request); `capacity._meets_slo` (one load step, by its p95) | replay and analysis; capacity verdicts |
 | One step's throughput and latency | `loadgen.step_summary` | profilers, session check, replay |
@@ -70,6 +72,8 @@ changing code, `docs/ONBOARDING.md`.
 - **Ready / readiness probe:** Kubernetes sends traffic to a pod only after its health check passes.
 - **preStop hook / grace period:** a command run before a pod is stopped; Kubernetes kills the pod anyway after the grace period.
 - **Drain / abort:** on scale-down, let in-flight requests finish (drain) or cut them off (abort).
+- **HPA (Horizontal Pod Autoscaler):** Kubernetes' built-in controller that sets a Deployment's replica count from a metric, every 15 s: `desired = ceil(current × value / target)`, ignoring changes within 10%. Its **stabilization window** makes it act on the highest (scale-down) recommendation of the last N seconds, so replicas stay at least N seconds after the load is gone.
+- **KEDA:** an add-on that feeds the HPA a metric from outside Kubernetes, here a Prometheus query. A **ScaledObject** is KEDA's object saying "scale this Deployment on this query"; KEDA creates the HPA for it. **metrics-server** supplies container CPU to a plain CPU-based HPA.
 - **Helm chart / values / release:** a package of Kubernetes YAML templates / the settings filled into them / one installed copy.
 
 **Monitoring.**

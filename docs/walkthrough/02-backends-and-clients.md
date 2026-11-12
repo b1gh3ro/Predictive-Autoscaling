@@ -754,16 +754,17 @@ Comments and unparsable lines are skipped. Samples with the same name are summed
 
 ## `src/pas/prom.py`
 
-**What it's for.** The one way the code reads Prometheus (CLAUDE.md: "Prometheus access through `pas.prom.Prometheus`"). Used by `deploy/ops.py` (scrape-target health, waiting for idle replicas), the dashboard queries in `deploy/monitoring.py` (`namespace_selector`) and the Stage 2 scripts.
+**What it's for.** The one way the code reads Prometheus (CLAUDE.md: "Prometheus access through `pas.prom.Prometheus`"). Used by `deploy/ops.py` (scrape-target health, waiting for idle replicas), the dashboard queries in `deploy/monitoring.py` (`namespace_selector`), the reaction profiler (series saved with results) and the Stage 2 scripts.
 
-### Lines 1–15: docstring and imports
+### Lines 1–16: docstring and imports
 
 ```python
 """Read data back out of Prometheus over its HTTP API.
 
-Prometheus stores every scraped metric as time series. Two API endpoints are used:
-  /api/v1/query    evaluate a PromQL expression *now*, e.g. sum(rate(x[30s]))
-  /api/v1/targets  what Prometheus is scraping, and whether each scrape succeeds
+Prometheus stores every scraped metric as time series. Three API endpoints are used:
+  /api/v1/query        evaluate a PromQL expression *now*, e.g. sum(rate(x[30s]))
+  /api/v1/query_range  evaluate it at every step of a time range: a series to save with results
+  /api/v1/targets      what Prometheus is scraping, and whether each scrape succeeds
 
 (pas/metrics.py is different: it reads one server's /metrics page directly,
 without Prometheus.)
@@ -775,10 +776,9 @@ import httpx
 
 from pas.config import Config
 ```
-
 Unlike the backend modules, this imports `Config` at runtime; there is no cycle here.
 
-### Lines 18–30: namespace selector and the client
+### Lines 19–31: namespace selector and the client
 
 ```python
 def namespace_selector(cfg: Config) -> str:
@@ -795,12 +795,11 @@ class Prometheus:
         # scrape that happened entirely after whatever we are waiting for.
         self.settle_s = cfg.cluster.scrape_interval_s * 2 + 2
 ```
-
 - `namespace_selector` is the one place the label matcher for "our" pods is written.
 - Prometheus is reached through a host port of the kind cluster.
 - `settle_s` encodes the measurement rule "wait two scrape intervals before reading counters" (NOTES.md, Stage 2, "Prometheus lag"): with a 5 s interval that is 12 s.
 
-### Lines 32–65: queries
+### Lines 33–60: instant queries
 
 ```python
     def _get(self, path: str, params: dict) -> dict:
@@ -831,6 +830,24 @@ class Prometheus:
         """Instant query expected to return one series (e.g. a sum). None if there is none."""
         result = self.query(promql, at)
         return result[0][1] if result else None
+```
+- `_get` turns HTTP errors, a body that isn't JSON (e.g. a proxy's error page) and Prometheus-level errors (`status` not `success`, for example a PromQL syntax error) into `httpx.HTTPError`, so a bad query never looks like "no data" and callers that retry on `HTTPError` (`wait_idle`) handle all three.
+- `query` returns `(labels, value)` pairs; `query_by` and `query_scalar` are shapes callers need often. An empty result means no matching series, which `query_scalar` reports as `None`, not 0.
+
+### Lines 62–78: range queries and targets
+
+```python
+    def query_range(self, promql: str, start: float, end: float,
+                    step_s: float) -> list[tuple[dict[str, str], list[tuple[float, float]]]]:
+        """Evaluate at start, start + step, ..., end (Unix times) -> [(labels, [(time, value), ...]), ...].
+
+        Each point is the latest scraped value at or before that time, so a
+        step finer than the scrape interval shows *when* a new value became
+        visible, to within the step. Prometheus refuses more than 11,000 points per series.
+        """
+        result = self._get("/api/v1/query_range",
+                           {"query": promql, "start": start, "end": end, "step": step_s})["result"]
+        return [(s["metric"], [(float(t), float(v)) for t, v in s["values"]]) for s in result]
 
     def targets(self, scrape_pool_prefix: str) -> dict[str, str]:
         """{pod name: health ('up' / 'down' / 'unknown')} for active targets in matching scrape pools."""
@@ -838,9 +855,9 @@ class Prometheus:
         return {t["labels"].get("pod", "?"): t["health"]
                 for t in active if t["scrapePool"].startswith(scrape_pool_prefix)}
 ```
-
-- `_get` turns HTTP errors, a body that isn't JSON (e.g. a proxy's error page) and Prometheus-level errors (`status` not `success`, for example a PromQL syntax error) into `httpx.HTTPError`, so a bad query never looks like "no data" and callers that retry on `HTTPError` (`wait_idle`) handle all three.
-- `query` returns `(labels, value)` pairs; `query_by` and `query_scalar` are shapes callers need often. An empty result means no matching series, which `query_scalar` reports as `None`, not 0.
+- `query_range` evaluates the same PromQL at every `step_s` between `start` and `end`, giving one list of `(time, value)` points per series. Experiments call it after a run to save the series they need with their results, because Prometheus here keeps data for only 3 days.
+- Each point is "the latest scraped value at or before that time". So with a 1 s step, the point where a value changes tells you, to within a second, when the new value became visible in Prometheus. The reaction profiler uses exactly that to time the metric pipeline.
+- Prometheus refuses more than 11,000 points per series, which a 1 s step over a ~10-minute run is far below.
 - `targets` answers "is Prometheus actually scraping each replica?", keyed by pod name.
 
 ## `src/pas/interfaces.py`
