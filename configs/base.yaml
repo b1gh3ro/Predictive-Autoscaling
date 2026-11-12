@@ -186,11 +186,12 @@ sim:                            # discrete-event simulator (`pas sim ...`). Its 
   max_replicas: 64              # the simulated fleet's limit (cluster.max_replicas is the laptop's: 4)
   benchmark:
     - {name: "static", policy: static, grid: {replicas: [1, 2, 3, 4, 6, 8, 12]}}
-    - {name: "CPU HPA", policy: hpa_cpu, grid: {target_utilization_pct: [30, 50, 70, 90]}}
-    - {name: "KEDA (300 s scale-down window)", policy: keda, grid: {target_per_replica: [0.5, 1, 1.5, 2, 3]}}
+    - {name: "CPU HPA", policy: hpa_cpu, grid: {target_utilization_pct: [20, 30, 40, 50, 60, 70, 80]}}
+    - {name: "KEDA (300 s scale-down window)", policy: keda,
+       grid: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}}
     - {name: "KEDA (60 s scale-down window)", policy: keda,
-       grid: {target_per_replica: [0.5, 1, 1.5, 2, 3], scale_down_window_s: [60]}}
-    - {name: "EWMA-UCB", policy: ewma_ucb, grid: {k: [0, 1, 2, 4, 8]}}
+       grid: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], scale_down_window_s: [60]}}
+    - {name: "EWMA-UCB", policy: ewma_ucb, grid: {k: [0, 1, 2, 4, 8, 16]}}
     - {name: "predictive (rate)", policy: predictive,
        grid: {variant: [rate], quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}}
     - {name: "predictive (rate + length)", policy: predictive,

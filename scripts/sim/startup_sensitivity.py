@@ -18,7 +18,7 @@ from pas.sim.report import LEVELS, equal_slo_table, load_runs
 
 STARTUP_S = [10, 50, 120]
 QUANTILES = [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]
-FAMILIES = ("[{name: KEDA, policy: keda, grid: {target_per_replica: [0.5, 1, 1.5, 2, 3]}}, "
+FAMILIES = ("[{name: KEDA, policy: keda, grid: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}}, "
             f"{{name: predictive, policy: predictive, grid: {{variant: [rate_length], quantile: {QUANTILES}}}}}, "
             "{name: oracle, policy: oracle, grid: {target_per_replica: [1.5, 2, 3, 4]}}]")
 
