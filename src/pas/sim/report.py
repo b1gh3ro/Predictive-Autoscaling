@@ -8,8 +8,9 @@ whose frontier does not reach a level gets no number there, rather than an
 extrapolated one.
 
 Charts are PNGs in the project's validated palette (analysis.SERIES, four
-colors): at most four colored series per chart; the oracle, a bound and not a
-policy one could run, is drawn in ink.
+colors). A policy keeps its color in every chart (COLORS, by role), so the
+orange line is always our controller; the oracle, a bound and not a policy one
+could run, is drawn in ink.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ from pas.util import PasError
 
 LEVELS = (0.97, 0.98, 0.99)   # SLO attainment levels at which costs are compared
 ORACLE = "oracle"
+# Role of a family in the charts -> its color, the same in every chart.
+COLORS = {"keda": SERIES[0], "ours": SERIES[1], "ewma": SERIES[2], "cpu": SERIES[3], "ours_rate": SERIES[2]}
 
 
 def load_runs(path: Path) -> list[dict]:
@@ -93,12 +96,12 @@ def _save(plt, fig, path: Path) -> Path:
     return path
 
 
-def frontier_chart(rows: list[dict], names: list[str], title: str, path: Path) -> Path:
-    """Cost against SLO violations, one frontier per family in `names` (plus the oracle, in ink)."""
+def frontier_chart(rows: list[dict], series: list[tuple[str, str]], title: str, path: Path) -> Path:
+    """Cost against SLO violations, one frontier per (family name, color) in `series`, plus the oracle in ink."""
     plt = _plt()
     fig, ax = plt.subplots(figsize=(7, 4.2), facecolor=SURFACE)
     fams = families(rows)
-    for name, color in [*zip(names, SERIES, strict=False), (ORACLE, INK)]:
+    for name, color in [*series, (ORACLE, INK)]:
         front = frontier(fams.get(name, []))
         if not front:
             continue
@@ -120,17 +123,18 @@ def nearest(rows: list[dict], family: str, level: float) -> dict:
     return min(frontier(families(rows)[family]), key=lambda r: abs(r["slo_attainment"] - level))
 
 
-def timeline_chart(bench: Path, picks: list[tuple[str, dict]], path: Path, minutes: float = 40) -> Path:
-    """Replicas held (starting + serving + draining) around the fortnight's largest surge, per picked run."""
+def timeline_chart(bench: Path, picks: list[tuple[str, str, dict]], path: Path, minutes: float = 40) -> Path:
+    """Replicas held (starting + serving + draining) around the fortnight's largest surge,
+    per picked run: (label, color, benchmark row)."""
     plt = _plt()
-    series = [(label, np.load(bench / f"timeline_{row['run']:03d}.npz")) for label, row in picks]
-    t = series[0][1]["t"]
-    load = series[0][1]["in_system"].astype(float)
+    series = [(label, color, np.load(bench / f"timeline_{row['run']:03d}.npz")) for label, color, row in picks]
+    t = series[0][2]["t"]
+    load = series[0][2]["in_system"].astype(float)
     k = int(60 / (t[1] - t[0]))                                   # one-minute smoothing: find a surge, not a blip
     peak = t[np.argmax(np.convolve(load, np.ones(k) / k, mode="same"))]
     lo, hi = peak - 60 * minutes * 0.4, peak + 60 * minutes * 0.6
     fig, ax = plt.subplots(figsize=(7, 4.2), facecolor=SURFACE)
-    for (label, z), color in zip(series, [*SERIES[:len(series) - 1], INK], strict=False):
+    for label, color, z in series:
         keep = (z["t"] >= lo) & (z["t"] <= hi)
         held = (z["starting"] + z["ready"] + z["draining"])[keep]
         ax.step((z["t"][keep] - lo) / 60, held, where="post", color=color, linewidth=2,
@@ -151,7 +155,7 @@ def forecast_chart(report: dict, path: Path) -> Path:
                [m["pinball"] for m in report["models"] if m["variant"] == "rate_length"])]
     fig, ax = plt.subplots(figsize=(7, 4.2), facecolor=SURFACE)
     x, width = np.arange(len(quantiles)), 0.26
-    for i, ((label, values), color) in enumerate(zip(groups, [GRID, SERIES[0], SERIES[1]], strict=True)):
+    for i, ((label, values), color) in enumerate(zip(groups, [GRID, COLORS["ours_rate"], COLORS["ours"]], strict=True)):
         ax.bar(x + (i - 1) * width, values, width - 0.03, color=color, label=label,
                edgecolor=INK_2 if color == GRID else SURFACE, linewidth=0.6)
     ax.set_xticks(x, quantiles)
@@ -172,12 +176,12 @@ def report(bench: Path, forecast: Path | None, names: dict[str, str]) -> None:
     (bench / "equal_slo.md").write_text(md + "\n")
     (bench / "equal_slo.json").write_text(json.dumps(equal_slo_table(rows), indent=2) + "\n")
     paths = [
-        frontier_chart(rows, [names["cpu"], names["keda"], names["ewma"], names["ours"]],
+        frontier_chart(rows, [(names[k], COLORS[k]) for k in ("keda", "cpu", "ewma", "ours")],
                        "Cost against SLO violations, 14 held-out days (simulated)", bench / "frontier.png"),
-        frontier_chart(rows, [names["ours_rate"], names["ours"]],
+        frontier_chart(rows, [(names[k], COLORS[k]) for k in ("ours_rate", "ours")],
                        "What the sequence-length features add (simulated)", bench / "ablation.png"),
-        timeline_chart(bench, [(f"{names[k]}", nearest(rows, names[k], 0.98)) for k in ("keda", "ours")]
-                       + [("oracle", nearest(rows, ORACLE, 0.999))], bench / "timeline.png"),
+        timeline_chart(bench, [(names[k], COLORS[k], nearest(rows, names[k], 0.98)) for k in ("keda", "ours")]
+                       + [("oracle", INK, nearest(rows, ORACLE, 0.999))], bench / "timeline.png"),
     ]
     if forecast:
         paths.append(forecast_chart(json.loads((forecast / "report.json").read_text()), bench / "forecast.png"))

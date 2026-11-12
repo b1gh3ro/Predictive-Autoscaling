@@ -44,7 +44,7 @@ def test_benchmark_runs_every_grid_point_and_reports(burstgpt, results_root, mon
     assert all(r["simulated"] and r["requests"] == 200 for r in runs)
     assert runs[1]["replica_hours"] == pytest.approx(48)             # 2 replicas x 24 h
     assert (out.path / "timeline_002.npz").exists()
-    path = report.timeline_chart(out.path, [("static", runs[0]), ("oracle", runs[2])], tmp_path / "t.png")
+    path = report.timeline_chart(out.path, [("static", "#2a78d6", runs[0]), ("oracle", "#0b0b0b", runs[2])], tmp_path / "t.png")
     assert path.exists()
-    assert report.frontier_chart(runs, ["static"], "t", tmp_path / "f.png").exists()
+    assert report.frontier_chart(runs, [("static", "#2a78d6")], "t", tmp_path / "f.png").exists()
     assert json.loads((out.path / "runs.jsonl").read_text().splitlines()[0])["run"] == 0
