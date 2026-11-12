@@ -207,15 +207,10 @@ def cmd_sim(cfg: Config, args) -> None:
         bench.benchmark(cfg, args.config, args.set)
 
 
-# The benchmark families the report's charts show, by role (names as in sim.benchmark).
-REPORT_FAMILIES = {"cpu": "CPU HPA", "keda": "KEDA (300 s scale-down window)", "ewma": "EWMA-UCB",
-                   "ours": "predictive (rate + length)", "ours_rate": "predictive (rate)"}
-
-
 def cmd_report(cfg: Config, args) -> None:
     from pas.sim.report import report
 
-    report(Path(args.benchmark), Path(args.forecast) if args.forecast else None, REPORT_FAMILIES)
+    report(Path(args.benchmark), Path(args.forecast) if args.forecast else None)
 
 
 def cmd_analyze(cfg: Config, args) -> None:
@@ -260,7 +255,7 @@ def _parser() -> argparse.ArgumentParser:
             "or how fast Kubernetes' autoscalers react", ("what", "which measurement", ["startup", "capacity", "reaction"]))
     command("trace", cmd_trace, "describe the configured trace window (rate, burstiness, lengths)",
             ("action", "what to do", ["stats"]))
-    command("replay", cmd_replay, "replay the trace window against the configured replica count").add_argument(
+    command("replay", cmd_replay, "replay the trace window under the configured autoscaling policy").add_argument(
         "--session-check", action="store_true",
         help="first re-measure the profile's reference point and save it with the results (~2 min)")
     command("forecast", cmd_forecast, "fit the load forecasters on the training days and score them on held-out days",

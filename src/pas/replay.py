@@ -15,7 +15,8 @@ What one replay does:
 Cost: with a fixed count, N replicas are held for the whole replay, so
 replica-seconds = N x duration. With an autoscaler it is the area under the
 "pods that exist" curve (starting, serving and draining pods all hold their
-CPUs), read from the cluster once per second during the replay.
+CPUs), read from the cluster once per second during the replay and for the
+policy's `tail_s` after it, while the autoscaler still holds extra replicas.
 """
 
 from __future__ import annotations
@@ -69,10 +70,12 @@ def check_kv_capacity(cfg: Config) -> None:
 
 
 def replay_summary(records: list[dict], replicas: int | None, max_lag_s: float,
-                   snapshots: list[dict] | None = None) -> dict:
+                   snapshots: list[dict] | None = None, tail_s: float = 0.0) -> dict:
     """Everything one replay produced, in one dict: load, latency, SLO attainment, placement, cost.
 
-    `replicas`: the fixed count, or None for an autoscaled run, whose cost comes from `snapshots`.
+    `replicas`: the fixed count, or None for an autoscaled run, whose cost comes from `snapshots`
+    and also covers the `tail_s` seconds after the last request ended: replicas an autoscaler
+    still holds then (Kubernetes' HPA: for 300 s) are part of what the traffic cost.
     """
     n = len(records)
     # The replay's span, from the first send until the LAST request ended, successful or not
@@ -82,8 +85,10 @@ def replay_summary(records: list[dict], replicas: int | None, max_lag_s: float,
     share = (lambda key: sum(r[key] for r in records) / n) if n else (lambda key: 0.0)
     if replicas is None:
         first = min(r["sent_mono"] for r in records)
-        replica_seconds = held_replica_seconds(snapshots, first, first + makespan)
+        cost_window = makespan + tail_s
+        replica_seconds = held_replica_seconds(snapshots, first, first + cost_window)
     else:
+        cost_window = makespan
         replica_seconds = replicas * makespan
     return {
         **step_summary(records, max_lag_s),
@@ -101,7 +106,8 @@ def replay_summary(records: list[dict], replicas: int | None, max_lag_s: float,
         # From the first send to the last request's end. (Deploying and settling before the
         # clock starts are not counted; they are the same for every policy.)
         "replica_seconds": replica_seconds,
-        "mean_replicas": replica_seconds / makespan if makespan else 0.0,
+        "cost_window_s": cost_window,
+        "mean_replicas": replica_seconds / cost_window if cost_window else 0.0,
         "goodput_req_per_s": share("slo_ok") * n / makespan if makespan else 0.0,   # requests meeting the SLO
     }
 
@@ -144,8 +150,13 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
     check_kv_capacity(cfg)
     policy = cfg.autoscaler.policy
     autoscaled = target == "cluster" and policy != "static"
+    own_policy = None
     if autoscaled:
         replicas = None
+        if policy not in HPA_POLICIES:
+            if policy == "oracle":
+                raise PasError("autoscaler.policy=oracle needs the future: it exists only in the simulator")
+            own_policy = build_policy(cfg)   # now, so a missing forecaster stops the run before it starts
         remove_autoscalers(cfg)     # only one thing may set the replica count
         prepare_replicas(cfg, cfg.cluster.min_replicas)
     elif target == "cluster":
@@ -201,18 +212,24 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
                 wait_autoscaler_active(cfg)
                 time.sleep(cfg.cluster.scrape_interval_s * 2)   # let the HPA see the idle state first
             else:
-                controller = Controller(cfg, build_policy(cfg), counters, lambda: poller.snapshots[-1]["pods"],
+                controller = Controller(cfg, own_policy, counters, lambda: poller.snapshots[-1]["pods"],
                                         on_decision=lambda d: out.append_jsonl("decisions.jsonl", d))
                 controller.start()
             print(f"replaying under policy {policy} ...")
             records = send()
+            tail_s = params(cfg, "autoscaler").tail_s
+            print(f"requests done; recording the autoscaler for {tail_s:g} s more (what it still holds is cost) ...")
+            time.sleep(tail_s)
         finally:
-            if controller:
-                controller.stop()
-            remove_autoscalers(cfg)
-            poller.stop()
+            try:
+                if controller:
+                    controller.stop()        # raises the error that ended its loop, if one did
+            finally:                         # either way, leave no autoscaler and no thread behind
+                remove_autoscalers(cfg)
+                poller.stop()
         snapshots = poller.snapshots
-    summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s, snapshots)
+    summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s, snapshots,
+                             params(cfg, "autoscaler").tail_s if autoscaled else 0.0)
     out.write_json("summary.json", summary)
     _print_summary(summary, session)
     return out

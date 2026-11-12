@@ -1,4 +1,4 @@
-"""Trace replay (pas.replay): summaries, cost, the static policy and pre-flight checks."""
+"""Trace replay (pas.replay): summaries, cost with a fixed count and with an autoscaler, pre-flight checks."""
 
 import pytest
 
@@ -52,6 +52,15 @@ def test_an_autoscaled_replay_costs_its_pod_seconds(record):
     s = replay_summary([record(sent=10.0, e2e=4.0)], None, MAX_LAG, snaps(1, 1, 3, 3, 2))
     assert s["replica_seconds"] == pytest.approx(8.0) and s["mean_replicas"] == pytest.approx(2.0)
     assert s["replicas"] is None
+    # With a tail, the replicas still held after the last request are counted too (the last count holds).
+    tail = replay_summary([record(sent=10.0, e2e=4.0)], None, MAX_LAG, snaps(1, 1, 3, 3, 2), tail_s=3.0)
+    assert tail["replica_seconds"] == pytest.approx(8.0 + 2 + 2 * 2) and tail["cost_window_s"] == pytest.approx(7.0)
+
+
+def test_oracle_is_refused_on_the_cluster():
+    cfg = load_config(sets=["autoscaler.policy=oracle", "experiment.require_ac_power=false"])
+    with pytest.raises(PasError, match="only in the simulator"):
+        replay(cfg, "cluster")
 
 
 def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):

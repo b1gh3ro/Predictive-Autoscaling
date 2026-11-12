@@ -40,8 +40,8 @@ def _line(label: str, s: dict) -> str:
 
 
 def _timeline_arrays(result: SimResult) -> dict[str, np.ndarray]:
-    """The replica timeline in small integer types (a fortnight at 5 s is 240,000 samples per series)."""
-    return {k: v.astype(np.float32 if k == "t" else np.int16) for k, v in result.timeline.items()}
+    """The replica timeline in compact types (a fortnight at 5 s is 240,000 samples per series)."""
+    return {k: v.astype(np.float32 if k == "t" else np.int32) for k, v in result.timeline.items()}
 
 
 def run(cfg: Config) -> RunDir:
@@ -56,18 +56,18 @@ def run(cfg: Config) -> RunDir:
     return out
 
 
-def _one(job: tuple[list[str], list[str], str, str, dict]) -> tuple[dict, dict]:
+def _one(job: tuple[list[str], list[str], str, str | None, str, dict]) -> tuple[dict, dict]:
     """One benchmark point, in a worker process: (row for runs.jsonl, timeline arrays)."""
-    files, sets, family, policy, settings = job
+    files, sets, family, role, policy, settings = job
     overrides = [f"autoscaler.policy={policy}"] + [f"autoscaler.params.{policy}.{k}={v}" for k, v in settings.items()]
     result = simulate(load_config(files, [*sets, *overrides]))
-    return {"family": family, "policy": policy, "settings": settings, **result.summary}, _timeline_arrays(result)
+    return {"family": family, "role": role, "policy": policy, "settings": settings, **result.summary}, _timeline_arrays(result)
 
 
 def benchmark(cfg: Config, files: list[str], sets: list[str]) -> RunDir:
     """`pas sim benchmark`: every family of sim.benchmark across its grid, in parallel."""
     out = RunDir(cfg, "sim")
-    jobs = [(files, sets, fam.name, fam.policy, dict(zip(fam.grid, values, strict=True)))
+    jobs = [(files, sets, fam.name, fam.role, fam.policy, dict(zip(fam.grid, values, strict=True)))
             for fam in cfg.sim.benchmark for values in itertools.product(*fam.grid.values())]
     print(f"SIMULATED benchmark: {len(jobs)} simulations of trace days {cfg.forecast.test_days} -> {out.path}")
     with ProcessPoolExecutor(cfg.sim.workers) as pool:

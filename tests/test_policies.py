@@ -98,3 +98,8 @@ def test_ewma_ucb_adds_headroom_for_spread_and_trend():
 def test_simulated_hpa_refuses_a_scale_up_window():
     with pytest.raises(PasError, match="scale-up stabilization"):
         policy("keda", "autoscaler.params.keda.scale_up_window_s=30")
+
+
+def test_a_quantile_without_a_model_is_refused_when_the_config_loads():
+    with pytest.raises(PasError, match="has no model"):
+        load_config(sets=["autoscaler.params.predictive.quantile=0.85"])

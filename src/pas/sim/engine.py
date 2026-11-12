@@ -12,7 +12,7 @@ arrives, a request produces its first token or finishes, a replica becomes
 ready, metrics are scraped, the policy decides) instead of advancing in small
 steps: days of traffic simulate in seconds.
 
-One replica (the model is `sim.replica_models` in configs/base.yaml):
+One replica (the model is `sim.replica` in configs/base.yaml):
   - up to `slots` requests run at once; the rest wait in the replica's queue;
   - a request alone needs prefill (base + per-token x prompt tokens) until its
     first token, then tpot per further token;

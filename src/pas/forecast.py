@@ -51,6 +51,8 @@ from pas.trace import Workload, load_workload
 from pas.util import PasError
 
 VARIANTS = {"rate": False, "rate_length": True}   # name -> uses the sequence-length features?
+# Windows (seconds) some features are always computed over, besides forecast.windows_s.
+LONGEST_FIXED_WINDOW_S = 900
 COUNTERS = ("requests", "prompt_tokens", "completed", "generation_tokens")
 DAY_S = 86400
 
@@ -68,6 +70,16 @@ def offline_grid(workload: Workload, cfg: Config) -> dict[str, np.ndarray]:
     return {"requests": arrived, "prompt_tokens": total(workload.input_tokens, arrived),
             "completed": finished, "generation_tokens": total(workload.output_tokens[by_end], finished),
             "in_system": arrived - finished}
+
+
+def check_windows(cfg: Config) -> None:
+    """The history kept by a running Forecaster is sized by the longest configured window, and
+    windows are counted in whole scrapes: refuse settings under which training and the running
+    controller would silently compute different features."""
+    step, windows = cfg.cluster.scrape_interval_s, cfg.forecast.windows_s
+    if any(w % step for w in windows) or max(windows) < LONGEST_FIXED_WINDOW_S:
+        raise PasError(f"forecast.windows_s must be multiples of cluster.scrape_interval_s ({step} s) "
+                       f"and reach at least {LONGEST_FIXED_WINDOW_S} s")
 
 
 def _columns(cfg: Config, variant: str, in_system_now, over, recent_max, divide) -> list:
@@ -134,7 +146,9 @@ def model_path(cfg: Config, variant: str, quantile: float) -> Path:
 
 
 def _fingerprint(cfg: Config) -> dict:
-    """Everything a fitted model depends on: a model is refused if any of it has changed since."""
+    """What the features and the target are computed from: a model is refused if any of it has
+    changed since it was fitted. (Not the training days or the tree settings: refitting with
+    those changed simply replaces the model.)"""
     return {"horizon_s": cfg.forecast.horizon_s, "windows_s": cfg.forecast.windows_s,
             "scrape_interval_s": cfg.cluster.scrape_interval_s, "replica_model": cfg.sim.replica.model_dump()}
 
@@ -162,12 +176,14 @@ def train(cfg: Config) -> dict:
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     fc = cfg.forecast
-    rng = np.random.default_rng(cfg.experiment.seed)
+    check_windows(cfg)
     report = {"horizon_s": fc.horizon_s, "train_days": fc.train_days, "test_days": fc.test_days,
               "models": []}
     for variant in VARIANTS:
         x, ref, y = dataset(cfg, fc.train_days, variant)
         # Nights are long and empty: keep only a share of the moments with nothing in sight.
+        # Seeded per variant, so both variants are fitted on the same moments.
+        rng = np.random.default_rng(cfg.experiment.seed)
         keep = (ref > 0) | (y > 0) | (rng.random(len(y)) < fc.idle_keep_fraction)
         x, ratio = x[keep], np.log((y[keep] + 1) / (ref[keep] + 1))
         xt, ref_t, yt = dataset(cfg, fc.test_days, variant)
@@ -176,6 +192,8 @@ def train(cfg: Config) -> dict:
             report.update(train_rows=int(keep.sum()), test_rows=int(busy.sum()),
                           reactive={f"{q:g}": score(yt[busy], ref_t[busy], q) for q in fc.quantiles})
         for q in fc.quantiles:
+            # max_iter is an upper limit: with this many rows scikit-learn holds out 10% of
+            # them and stops adding trees when that share stops improving (early stopping).
             model = HistGradientBoostingRegressor(
                 loss="quantile", quantile=q, max_iter=fc.max_iter, learning_rate=fc.learning_rate,
                 max_leaf_nodes=fc.max_leaf_nodes, random_state=cfg.experiment.seed).fit(x, ratio)
@@ -228,6 +246,7 @@ class Forecaster:
     """A fitted model plus the history it needs, fed one Observation at a time by the controller."""
 
     def __init__(self, cfg: Config, variant: str, model):
+        check_windows(cfg)
         self.cfg, self.variant, self.model = cfg, variant, FastTrees(model)
         self.step = cfg.cluster.scrape_interval_s
         self.rows = max(cfg.forecast.windows_s) // self.step + 1     # history needed by the longest window

@@ -212,6 +212,7 @@ class ReplicaModelCfg(_Strict):
 
 class BenchmarkFamilyCfg(_Strict):
     name: str                          # label in tables and charts
+    role: str | None = None            # what `pas report` draws it as (sim/report.py); absent = table only
     policy: str
     grid: dict[str, list[Any]]         # policy setting -> values to try (all combinations)
 

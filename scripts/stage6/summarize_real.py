@@ -12,30 +12,29 @@ import yaml
 
 from pas.analysis import INK, SERIES, SURFACE, _style
 from pas.config import REPO_ROOT
-from pas.loadgen import ttft_or_giveup
-from pas.stats import summarize
 
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
 out = REPO_ROOT / "docs" / "figures" / "real"
 out.mkdir(parents=True, exist_ok=True)
 runs = []
 for path in map(Path, sys.argv[1:]):
     s = json.loads((path / "summary.json").read_text())
-    records = [json.loads(line) for line in (path / "requests.jsonl").read_text().splitlines()]
     session = json.loads((path / "session_check.json").read_text()) if (path / "session_check.json").exists() else {}
     runs.append({
         "run": path.name, "policy": yaml.safe_load((path / "config.yaml").read_text())["autoscaler"]["policy"],
         "requests": s["requests"], "ok": s["ok"], "slo_attainment": s["slo_attainment"],
         "ttft_p50_s": s["ttft_incl_failures_s"]["p50"], "ttft_p95_s": s["ttft_incl_failures_s"]["p95"],
-        "ttft_p99_s": summarize(ttft_or_giveup(r) for r in records)["p99"],
+        "ttft_p99_s": s["ttft_incl_failures_s"]["p99"],
         "replica_seconds": s["replica_seconds"], "mean_replicas": s["mean_replicas"],
         "machine_ratio": session.get("ratio"), "path": path})
 
-lines = ["| run | policy | ok | SLO attainment | TTFT p50 / p95 (s) | replica-seconds | mean replicas | machine |",
+lines = ["| run | policy | ok | SLO attainment | TTFT p50 / p95 / p99 (s) | replica-seconds | mean replicas | machine |",
          "|---|---|---|---|---|---|---|---|"]
 for r in runs:
     machine = f"{r['machine_ratio']:.0%}" if r["machine_ratio"] else "?"
     lines.append(f"| {r['run'][:15]} | {r['policy']} | {r['ok']}/{r['requests']} | {r['slo_attainment']:.1%} | "
-                 f"{r['ttft_p50_s']:.1f} / {r['ttft_p95_s']:.1f} | {r['replica_seconds']:.0f} | "
+                 f"{r['ttft_p50_s']:.1f} / {r['ttft_p95_s']:.1f} / {r['ttft_p99_s']:.1f} | {r['replica_seconds']:.0f} | "
                  f"{r['mean_replicas']:.2f} | {machine} |")
 print("\n".join(lines))
 (out / "summary.md").write_text("\n".join(lines) + "\n")

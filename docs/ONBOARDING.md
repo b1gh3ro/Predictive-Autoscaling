@@ -2,7 +2,8 @@
 
 You're taking over a research testbed that runs real LLM servers on Kubernetes,
 changes how many there are, and measures cost (replica-seconds) and latency
-(TTFT/TPOT against an SLO). About 3,000 lines of Python plus tests. Read this
+(TTFT/TPOT against an SLO); and a simulator that runs the same autoscaling
+policies on days of traffic. About 4,500 lines of Python plus tests. Read this
 page, run `uv sync && uv run pytest -q`, then pick a recipe. The *why* and the
 findings are in `docs/GUIDE.md`; every line is explained in `docs/walkthrough/`
 (its index also has the concepts glossary and the "one home per fact" table).
@@ -14,8 +15,16 @@ findings are in `docs/GUIDE.md`; every line is explained in `docs/walkthrough/`
       (when)       (orchestrate)  (open/closed loop)  (one timed stream)   (kube-proxy picks a pod)
 
     CONTROL PATH (what decides how many pods)
-      config `autoscaler:` ──► plugins.params (only "static" so far) ──► deploy/ops.prepare_replicas
-      Stage 5+: AutoscalingPolicy / VictimSelector / RequestAction from interfaces.py
+      config `autoscaler:` ──► plugins.params ──► one of
+        static                 deploy/ops.prepare_replicas (a fixed count)
+        keda, hpa_cpu          Kubernetes' own HPA (deploy/autoscalers.py builds the object)
+        predictive, ewma_ucb   OUR controller: policies.py (the decision, fed by forecast.py)
+                               run by controller.py on the cluster, by sim/engine.py in simulation
+      policies.py also re-implements Kubernetes' HPA, so the simulator can run keda and hpa_cpu.
+
+    SIMULATION PATH (days of traffic in seconds; results are labelled simulated)
+      trace.load_workload ──► sim/engine.py (replicas, queues, startup, scrapes) ◄──► policies.py
+      sim/bench.py: every policy family across its knob ──► sim/report.py: cost at equal SLO, charts
 
     MEASUREMENT PATH (what we record)
       per-request records ──► results/<time>_<kind>_<name>/requests.jsonl   (the truth)
@@ -36,13 +45,17 @@ saved with every result.
 | `cli.py` | the `pas` command: one thin `cmd_*` per subcommand |
 | `backends/` | model-server adapters: `base.py` is the interface, `llamacpp.py` the only one so far |
 | `client.py`, `loadgen.py`, `prompts.py` | one timed request; many requests (closed/open loop); exact-length prompts |
-| `trace.py`, `slo.py`, `replay.py`, `analysis.py` | traffic windows; "too slow"; replay at a replica count; compare runs |
+| `trace.py`, `slo.py`, `replay.py`, `analysis.py` | traffic windows (and whole days as arrays); "too slow"; replay under any autoscaling policy; compare fixed-count runs |
 | `profiling/` | startup and capacity profilers, the session check, the profile file |
 | `deploy/cluster.py` | `pas cluster up/status/render/down` (create and delete) |
 | `deploy/ops.py`, `deploy/kube.py` | operate the replicas: scale, wait, `prepare_replicas`, `measurement_session`; pod watch, port-forward |
 | `deploy/manifests.py`, `deploy/monitoring.py` | generated Kubernetes objects; Helm values, dashboard, shared replica queries |
 | `results.py`, `stats.py`, `prom.py`, `metrics.py`, `util.py` | results folders and provenance; percentiles; Prometheus API; /metrics parser; shell, polling, errors |
-| `interfaces.py` | plug-in points for the autoscaling research (no implementations yet) |
+| `interfaces.py` | plug-in points: `AutoscalingPolicy` (implemented), victim selection, routing, request action (Kubernetes' behaviours only) |
+| `policies.py` | the autoscaling decisions: static, Kubernetes' HPA (KEDA / CPU) re-implemented, predictive, EWMA-UCB, oracle |
+| `forecast.py` | the load forecaster: features, training on held-out-checked days, the fast single-row predictor |
+| `controller.py` | runs a policy against the real cluster (`kubectl scale`), fed by request counters |
+| `sim/engine.py`, `sim/bench.py`, `sim/report.py` | the discrete-event simulator; the benchmark sweep; equal-SLO tables and charts |
 
 ## The rules
 
@@ -70,9 +83,16 @@ and limits (no default) to the matching class in `config.py`, and read it as
 **Add a policy (autoscaler, victim selection, routing, request action).** Write
 its settings schema in `plugins.py` and add one line to `POLICIES`; put its
 defaults in `base.yaml` under `<section>.params.<policy>`; read them with
-`plugins.params(cfg, "<section>")`. Autoscalers: see `docs/design/stage5-autoscalers.md`;
-keep the decision a pure function of an `Observation` (`interfaces.py`) so the
-same code runs on the cluster and in the simulator.
+`plugins.params(cfg, "<section>")`. An autoscaler is a class in `policies.py`
+with `desired_replicas(obs)` and a line in `build_policy`; it may keep memory
+between calls but reads only its `Observation` (`interfaces.py`), so the same
+code runs on the cluster and in the simulator. Add it to `sim.benchmark` in
+`base.yaml` to have it benchmarked.
+
+**Change the forecaster.** Feature formulas live once, in `forecast._columns`
+(training and the running controller both call it). After any change:
+`uv run pas forecast train`, then `uv run pas sim benchmark` and `uv run pas report`.
+Tune on other days than `forecast.test_days` (`--set forecast.test_days=[40,47]`).
 
 **Add a `pas` subcommand.** Write `cmd_<name>(cfg, args)` in `cli.py` (thin:
 call into a module) and register it with one `command(...)` line in `_parser()`;
@@ -100,6 +120,7 @@ findings in `NOTES.md`.
 
 ## Where things stand
 
-Phase 1 (laptop), Stage 4 of 7 done. Next: Stage 5, autoscalers on the laptop,
-then a simulator running the same policy code with GPU-like replicas. Status
-table: `docs/GUIDE.md` §2; key findings: top of `NOTES.md`.
+The four course deliverables exist: predictive controller, forecaster,
+benchmark against HPA and KEDA, cost-latency analysis (`docs/REPORT.md`).
+Savings are simulated; the real cluster validates the machinery. Next: GPUs
+(Phase 2). Status table: `docs/GUIDE.md` §2; key findings: top of `NOTES.md`.

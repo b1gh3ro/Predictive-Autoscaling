@@ -5,10 +5,11 @@ import json
 import pytest
 
 from pas.sim import bench, report
+from pas.util import PasError
 
 
-def row(family, hours, slo, run=0):
-    return {"family": family, "replica_hours": hours, "slo_attainment": slo, "run": run}
+def row(family, hours, slo, run=0, role=None):
+    return {"family": family, "role": role, "replica_hours": hours, "slo_attainment": slo, "run": run}
 
 
 def test_frontier_drops_points_beaten_on_both_counts():
@@ -34,8 +35,8 @@ def test_benchmark_runs_every_grid_point_and_reports(burstgpt, results_root, mon
     rows = [(t, "ChatGPT", 100, 20) for t in range(0, 600, 3)]
     burstgpt(rows)   # writes the trace file the sets below point at
     sets = ["trace.path=t.csv", "trace.spread_within_second=false", "forecast.test_days=[0, 1]", "sim.workers=1",
-            'sim.benchmark=[{name: static, policy: static, grid: {replicas: [1, 2]}}, '
-            '{name: oracle, policy: oracle, grid: {target_per_replica: [3]}}]']
+            'sim.benchmark=[{name: static, role: keda, policy: static, grid: {replicas: [1, 2]}}, '
+            '{name: oracle, role: oracle, policy: oracle, grid: {target_per_replica: [3]}}]']
     from pas.config import load_config
 
     out = bench.benchmark(load_config(sets=sets), [], sets)
@@ -45,7 +46,10 @@ def test_benchmark_runs_every_grid_point_and_reports(burstgpt, results_root, mon
     assert all(r["simulated"] and r["requests"] == 200 for r in runs)
     assert runs[1]["replica_hours"] == pytest.approx(48)             # 2 replicas x 24 h
     assert (out.path / "timeline_002.npz").exists()
-    path = report.timeline_chart(out.path, [("static", "#2a78d6", runs[0]), ("oracle", "#0b0b0b", runs[2])], tmp_path / "t.png")
-    assert path.exists()
-    assert report.frontier_chart(runs, [("static", "#2a78d6")], "t", tmp_path / "f.png").exists()
+    assert runs[0]["role"] == "keda" and report.by_role(runs) == {"keda": "static", "oracle": "oracle"}
+    assert report.timeline_chart(out.path, [runs[0], runs[2]], tmp_path / "t.png").exists()
+    assert report.frontier_chart(runs, ["keda", "ours"], "t", tmp_path / "f.png").exists()   # no "ours": skipped
+    assert report.nearest(runs, "keda", 0.5)["family"] == "static"
+    with pytest.raises(PasError, match="no family with role"):
+        report.nearest(runs, "ours", 0.98)
     assert json.loads((out.path / "runs.jsonl").read_text().splitlines()[0])["run"] == 0

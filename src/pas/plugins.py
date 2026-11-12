@@ -63,6 +63,7 @@ class _ControllerParams(_Params):
     target_per_replica: float = Field(gt=0)           # requests in the system one replica should hold
     scale_down_window_s: float = Field(ge=0)          # act on the highest recommendation of the last N s
     control_period_s: float = Field(gt=0)             # how often the controller decides
+    tail_s: float = Field(ge=0)                       # recording (and cost) continue this long after a replay
 
 
 class PredictiveParams(_ControllerParams):
@@ -114,6 +115,10 @@ def params(cfg: Config, section: str) -> _Params:
 
 def validate_plugins(cfg: Config) -> None:
     """Every section names a known policy, and every params block belongs to one and is valid."""
+    quantile = cfg.autoscaler.params.get("predictive", {}).get("quantile")
+    if quantile is not None and quantile not in cfg.forecast.quantiles:
+        raise PasError(f"autoscaler.params.predictive.quantile={quantile} has no model: forecast.quantiles "
+                       f"are {cfg.forecast.quantiles}")
     for section, known in POLICIES.items():
         params(cfg, section)
         for name, block in getattr(cfg, section).params.items():

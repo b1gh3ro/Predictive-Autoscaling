@@ -14,6 +14,14 @@ Settings that differ from configs/base.yaml (SETS), and why:
   prompts capped at 1024     a 2048-token prompt alone takes ~17 s to prefill at 2 threads
   TPOT limit 150 ms          the 100 ms limit was set for 4-thread replicas
 
+The forecaster is the one fitted for the simulated benchmark (full trace rate,
+4-thread replica speed), used unchanged: its load features are therefore off
+for these slower replicas, one more reason the numbers are machinery only.
+
+Cost is counted the same way for both: every pod-second from the first request
+until `tail_s` (360 s for both policies) after the last one ended, so replicas
+an autoscaler keeps after the traffic count against it.
+
 Order keda, predictive, predictive, keda ("ABBA"), each with a session check,
 so a drift of the machine cannot pass for a difference between policies.
 About 2 hours, plugged in, nothing else running.

@@ -48,6 +48,9 @@ def load_run(path: Path) -> dict:
     if not (path / "requests.jsonl").exists():
         raise PasError(f"{path} is not a replay results folder (no requests.jsonl)")
     session = path / "session_check.json"
+    if json.loads((path / "summary.json").read_text()).get("replicas") is None:
+        raise PasError(f"{path} is an autoscaled replay: `pas analyze` compares fixed replica counts; "
+                       "use scripts/stage6/summarize_real.py")
     return {
         "name": path.name,
         "config": yaml.safe_load((path / "config.yaml").read_text()),

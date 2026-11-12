@@ -67,7 +67,7 @@ def test_describe_handles_copies_past_the_window_end(burstgpt):
     assert describe(cfg, load_trace(cfg))["requests"] == 3
 
 
-def test_workload_arrays_match_load_trace_when_nothing_is_random(burstgpt, monkeypatch):
+def test_workload_arrays_match_load_trace_when_nothing_is_random(burstgpt):
     from pas.trace import load_workload
 
     cfg = burstgpt(ROWS, window_start_s=10, window_duration_s=40, max_input_tokens=2048, max_output_tokens=512,

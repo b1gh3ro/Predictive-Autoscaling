@@ -24,9 +24,10 @@ from pas.analysis import GRID, INK, INK_2, SERIES, SURFACE, _style
 from pas.util import PasError
 
 LEVELS = (0.97, 0.98, 0.99)   # SLO attainment levels at which costs are compared
-ORACLE = "oracle"
-# Role of a family in the charts -> its color, the same in every chart.
-COLORS = {"keda": SERIES[0], "ours": SERIES[1], "ewma": SERIES[2], "cpu": SERIES[3], "ours_rate": SERIES[2]}
+# Role of a benchmark family (sim.benchmark[].role) -> its color, the same in every chart.
+# ewma and ours_rate share a color: no chart shows both.
+COLORS = {"keda": SERIES[0], "ours": SERIES[1], "ewma": SERIES[2], "cpu": SERIES[3], "ours_rate": SERIES[2],
+          "oracle": INK}
 
 
 def load_runs(path: Path) -> list[dict]:
@@ -46,7 +47,8 @@ def frontier(rows: list[dict]) -> list[dict]:
 
 
 def cost_at(front: list[dict], level: float) -> float | None:
-    """Replica-hours the frontier needs for `level` attainment (interpolated); None if it never gets there."""
+    """Replica-hours the frontier needs for `level` attainment: interpolated between its points,
+    its cheapest point's cost if that already attains the level, None if it never gets there."""
     if front and level <= front[0]["slo_attainment"]:
         return front[0]["replica_hours"]      # its cheapest point already attains the level
     for a, b in zip(front, front[1:], strict=False):
@@ -98,20 +100,26 @@ def _save(plt, fig, path: Path) -> Path:
     return path
 
 
-def frontier_chart(rows: list[dict], series: list[tuple[str, str]], title: str, path: Path) -> Path:
-    """Cost against SLO violations, one frontier per (family name, color) in `series`, plus the oracle in ink."""
+def by_role(rows: list[dict]) -> dict[str, str]:
+    """role -> family name, for the families the benchmark gave a role."""
+    return {r["role"]: r["family"] for r in rows if r.get("role")}
+
+
+def frontier_chart(rows: list[dict], roles: list[str], title: str, path: Path) -> Path:
+    """Cost against SLO violations: the frontier of each family with one of `roles` (and the oracle's)."""
     plt = _plt()
     fig, ax = plt.subplots(figsize=(7, 4.2), facecolor=SURFACE)
-    fams = families(rows)
-    for name, color in [*series, (ORACLE, INK)]:
-        front = frontier(fams.get(name, []))
-        if not front:
-            continue
+    fams, names = families(rows), by_role(rows)
+    for role in [*roles, "oracle"]:
+        if role not in names:
+            continue            # this benchmark has no such family
+        name, color = names[role], COLORS[role]
+        front = frontier(fams[name])
         x = [100 * (1 - r["slo_attainment"]) for r in front]
         y = [r["replica_hours"] for r in front]
         ax.plot(x, y, color=color, linewidth=2, marker="o", markersize=6, markeredgecolor=SURFACE,
-                linestyle="--" if name == ORACLE else "-",
-                label=name + (" (perfect forecast: a bound)" if name == ORACLE else ""))
+                linestyle="--" if role == "oracle" else "-",
+                label=name + (" (perfect forecast: a bound)" if role == "oracle" else ""))
     ax.set_xscale("log")
     ax.set_xlim(0.08, 8)
     ax.set_xticks([0.1, 0.3, 1, 3], ["0.1", "0.3", "1", "3"])
@@ -120,16 +128,20 @@ def frontier_chart(rows: list[dict], series: list[tuple[str, str]], title: str, 
     return _save(plt, fig, path)
 
 
-def nearest(rows: list[dict], family: str, level: float) -> dict:
-    """The family's frontier point closest to `level` attainment."""
-    return min(frontier(families(rows)[family]), key=lambda r: abs(r["slo_attainment"] - level))
+def nearest(rows: list[dict], role: str, level: float) -> dict:
+    """The frontier point closest to `level` attainment, of the family with this role."""
+    names = by_role(rows)
+    if role not in names:
+        raise PasError(f"the benchmark has no family with role {role!r} (roles: {', '.join(names) or 'none'})")
+    return min(frontier(families(rows)[names[role]]), key=lambda r: abs(r["slo_attainment"] - level))
 
 
-def timeline_chart(bench: Path, picks: list[tuple[str, str, dict]], path: Path, minutes: float = 40) -> Path:
-    """Replicas held (starting + serving + draining) around the fortnight's largest surge,
-    per picked run: (label, color, benchmark row)."""
+def timeline_chart(bench: Path, picks: list[dict], path: Path, minutes: float = 40) -> Path:
+    """Replicas held (starting + serving + draining) around the largest surge of the test days,
+    one line per picked benchmark row (colored by its role)."""
     plt = _plt()
-    series = [(label, color, np.load(bench / f"timeline_{row['run']:03d}.npz")) for label, color, row in picks]
+    series = [(row["family"], COLORS.get(row.get("role"), INK_2), np.load(bench / f"timeline_{row['run']:03d}.npz"))
+              for row in picks]
     t = series[0][2]["t"]
     load = series[0][2]["in_system"].astype(float)
     k = int(60 / (t[1] - t[0]))                                   # one-minute smoothing: find a surge, not a blip
@@ -167,23 +179,20 @@ def forecast_chart(report: dict, path: Path) -> Path:
     return _save(plt, fig, path)
 
 
-def report(bench: Path, forecast: Path | None, names: dict[str, str]) -> None:
-    """`pas report`: print the equal-SLO table; write it and the charts into the benchmark folder.
-
-    `names`: the roles of the families in the charts -> their names in sim.benchmark.
-    """
+def report(bench: Path, forecast: Path | None) -> None:
+    """`pas report`: print the equal-SLO table; write it and the charts into the benchmark folder."""
     rows = load_runs(bench)
     md = markdown(rows)
     print("SIMULATED. Replica-hours needed for the same SLO attainment, per policy family:\n\n" + md)
     (bench / "equal_slo.md").write_text(md + "\n")
     (bench / "equal_slo.json").write_text(json.dumps(equal_slo_table(rows), indent=2) + "\n")
     paths = [
-        frontier_chart(rows, [(names[k], COLORS[k]) for k in ("keda", "cpu", "ewma", "ours")],
-                       "Cost against SLO violations, 14 held-out days (simulated)", bench / "frontier.png"),
-        frontier_chart(rows, [(names[k], COLORS[k]) for k in ("ours_rate", "ours")],
+        frontier_chart(rows, ["keda", "cpu", "ewma", "ours"],
+                       "Cost against SLO violations on the held-out days (simulated)", bench / "frontier.png"),
+        frontier_chart(rows, ["ours_rate", "ours"],
                        "What the sequence-length features add (simulated)", bench / "ablation.png"),
-        timeline_chart(bench, [(names[k], COLORS[k], nearest(rows, names[k], 0.98)) for k in ("keda", "ours")]
-                       + [("oracle", INK, nearest(rows, ORACLE, 0.999))], bench / "timeline.png"),
+        timeline_chart(bench, [nearest(rows, "keda", 0.98), nearest(rows, "ours", 0.98),
+                               nearest(rows, "oracle", 0.999)], bench / "timeline.png"),
     ]
     if forecast:
         paths.append(forecast_chart(json.loads((forecast / "report.json").read_text()), bench / "forecast.png"))
