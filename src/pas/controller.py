@@ -24,6 +24,7 @@ from collections.abc import Callable
 from pas.config import Config
 from pas.deploy.ops import scale
 from pas.interfaces import AutoscalingPolicy, Observation, ReplicaPhase, ReplicaState
+from pas.util import PasError
 
 
 class GatewayCounters:
@@ -64,6 +65,11 @@ class Controller:
 
     def __init__(self, cfg: Config, policy: AutoscalingPolicy, counters: GatewayCounters,
                  pods: Callable[[], dict[str, dict]], on_decision: Callable[[dict], None] | None = None):
+        # Here every decision reads the counters afresh, so one control period is one metric
+        # sample. The forecasters count history in samples one scrape interval apart.
+        if policy.period_s != cfg.cluster.scrape_interval_s:
+            raise PasError(f"on the cluster the control period ({policy.period_s:g} s) must equal "
+                           f"cluster.scrape_interval_s ({cfg.cluster.scrape_interval_s} s)")
         self.cfg, self.policy, self.counters, self.pods, self.on_decision = cfg, policy, counters, pods, on_decision
         self.current = cfg.cluster.min_replicas      # the replica count last set (the run starts at the minimum)
         self.error: Exception | None = None

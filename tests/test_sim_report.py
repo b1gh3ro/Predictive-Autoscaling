@@ -19,7 +19,8 @@ def test_frontier_drops_points_beaten_on_both_counts():
 def test_cost_at_interpolates_and_never_extrapolates():
     front = report.frontier([row("a", 100, 0.96), row("a", 200, 0.98)])
     assert report.cost_at(front, 0.97) == pytest.approx(150)
-    assert report.cost_at(front, 0.99) is None and report.cost_at(front, 0.95) is None
+    assert report.cost_at(front, 0.99) is None           # beyond its best point: no number
+    assert report.cost_at(front, 0.95) == 100            # its cheapest point already attains 95%
 
 
 def test_equal_slo_table_and_markdown():

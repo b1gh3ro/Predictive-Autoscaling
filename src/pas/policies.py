@@ -64,6 +64,8 @@ class _HpaPolicy(AutoscalingPolicy):
     """Kubernetes' Horizontal Pod Autoscaler; subclasses supply the metric's recommendation."""
 
     def __init__(self, cfg: Config, p):
+        if p.scale_up_window_s:
+            raise PasError("the simulated HPA has no scale-up stabilization window; set scale_up_window_s to 0")
         self.period_s = cfg.sim.hpa_sync_s
         self.p = p
         self.window = _Window(p.scale_down_window_s)
@@ -180,4 +182,6 @@ def build_policy(cfg: Config) -> AutoscalingPolicy:
         return PredictivePolicy(cfg, p)
     if name == "ewma_ucb":
         return EwmaUcbPolicy(cfg, p)
-    return OraclePolicy(p)
+    if name == "oracle":
+        return OraclePolicy(p)
+    raise PasError(f"autoscaler.policy={name!r} has no policy object")

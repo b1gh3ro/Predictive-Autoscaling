@@ -8,6 +8,7 @@ from pas.interfaces import AutoscalingPolicy
 from pas.policies import StaticPolicy
 from pas.sim.engine import Simulation, demand_series, service_s
 from pas.trace import Workload
+from pas.util import PasError
 
 # A replica with round numbers: 1 s prefill, 0.1 s per token, 2 slots, 50% slowdown per extra request.
 SETS = ["sim.replica.prefill_base_s=1", "sim.replica.prefill_s_per_token=0", "sim.replica.tpot_s=0.1",
@@ -96,5 +97,20 @@ def test_demand_is_the_ideal_concurrency_per_second():
 
 
 def test_scale_to_zero_is_refused():
-    with pytest.raises(Exception, match="min_replicas"):
+    with pytest.raises(PasError, match="min_replicas"):
         simulate([1.0], sets=["cluster.min_replicas=0", "cluster.initial_replicas=0"])
+
+
+def test_simulated_verdicts_equal_the_slo_model():
+    """The simulator judges all requests at once with arrays; the result must be SloModel.judge's."""
+    from pas.sim.engine import sim_slo
+
+    for sets in ([], ["slo.mode=scaled", "slo.ttft_scale=1.2"]):
+        cfg = load_config(sets=[*SETS, *sets])
+        w = Workload(np.array([0.0, 0.0, 0.0, 50.0]), np.array([10, 10, 10, 10]), np.array([11, 11, 11, 1]), 100.0)
+        r = Simulation(cfg, StaticPolicy(1), w).run()
+        slo = sim_slo(cfg)
+        for i in range(len(w)):
+            tpot = None if np.isnan(r.tpot_s[i]) else float(r.tpot_s[i])
+            assert r.slo_ok[i] == slo.judge(10, float(r.ttft_s[i]), tpot)["slo_ok"]
+        assert not r.slo_ok.all() and r.slo_ok.any()

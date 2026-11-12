@@ -22,8 +22,14 @@ One replica (the model is `sim.replica_models` in configs/base.yaml):
     V0 + prefill and finishes at V0 + total work. Changing b only changes how
     fast V runs, never the milestones themselves.
 
-What the policy can see is what a real controller could see: metrics as of
-the last scrape (up to one scrape interval old), never the simulator's state.
+What the policy can see is what a real controller could see: which replicas
+exist and their phase (as from the Kubernetes API), and load metrics as of the
+last scrape (up to one scrape interval old), never the simulator's own queues.
+
+Requests go to the ready replica with the fewest requests in its system, as an
+LLM gateway routes. A plain Kubernetes Service picks a pod per connection and
+is less even (measured: NOTES.md, Stage 2); the same router serves every
+policy here, so it does not favour one.
 """
 
 from __future__ import annotations
@@ -245,7 +251,9 @@ class Simulation:
                 continue
             running, waiting, integral = per_replica.get(r.id, (0, 0, 0.0))
             states.append(ReplicaState(str(r.id), r.phase, r.created, r.ready_at, running, waiting))
-            if r.phase is ReplicaPhase.READY and r.id in per_replica0:
+            # Only replicas ready for the whole window: one that was still starting during part
+            # of it would be averaged with that idle time (Kubernetes also leaves new pods out).
+            if r.phase is ReplicaPhase.READY and r.ready_at <= t0:
                 utilization[str(r.id)] = (integral - per_replica0[r.id][2]) / span
         rate = lambda key: (counters[key] - counters0[key]) / span   # noqa: E731
         horizon = self.cfg.forecast.horizon_s
@@ -254,7 +262,7 @@ class Simulation:
             prompt_token_rate=rate("prompt_tokens"), gen_token_rate=rate("generation_tokens"),
             extra={"scrape_s": t, "in_system": in_system, "counters": counters, "utilization": utilization,
                    # ORACLE ONLY: the true peak demand of the coming horizon. No real controller has it.
-                   "future_peak": float(self.demand[int(now): int(now) + horizon + 1].max(initial=0.0))})
+                   "future_peak": float(self.demand[int(now): int(now) + horizon].max(initial=0.0))})
 
     # ------------------------------------------------------------ the run
 

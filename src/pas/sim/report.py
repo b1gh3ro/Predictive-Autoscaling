@@ -47,6 +47,8 @@ def frontier(rows: list[dict]) -> list[dict]:
 
 def cost_at(front: list[dict], level: float) -> float | None:
     """Replica-hours the frontier needs for `level` attainment (interpolated); None if it never gets there."""
+    if front and level <= front[0]["slo_attainment"]:
+        return front[0]["replica_hours"]      # its cheapest point already attains the level
     for a, b in zip(front, front[1:], strict=False):
         if a["slo_attainment"] <= level <= b["slo_attainment"]:
             share = (level - a["slo_attainment"]) / (b["slo_attainment"] - a["slo_attainment"])

@@ -1,5 +1,7 @@
 """The cluster controller: counters, the Observation it builds, and when it scales."""
 
+import time
+
 import pytest
 
 from pas import controller as ctl
@@ -8,7 +10,7 @@ from pas.interfaces import AutoscalingPolicy, ReplicaPhase
 
 
 class Wants(AutoscalingPolicy):
-    period_s = 0.01
+    period_s = 5.0
 
     def __init__(self, *answers):
         self.answers, self.seen = list(answers), []
@@ -50,10 +52,13 @@ def test_step_scales_only_on_change_and_within_the_bounds(scaled):
 def test_loop_reports_decisions_and_stop_raises_a_policy_error(scaled):
     cfg = load_config()
     seen = []
-    c = ctl.Controller(cfg, Wants(2), ctl.GatewayCounters(), dict, on_decision=seen.append)
+    policy = Wants(2)
+    c = ctl.Controller(cfg, policy, ctl.GatewayCounters(), dict, on_decision=seen.append)
+    policy.period_s = 0.01                               # after the check: the test should not wait 5 s
     c.start()
-    while not seen:
-        pass
+    deadline = time.monotonic() + 5
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.001)
     c.stop()
     assert seen[0]["desired"] == 2 and scaled == [2]
 
@@ -61,7 +66,19 @@ def test_loop_reports_decisions_and_stop_raises_a_policy_error(scaled):
         def desired_replicas(self, obs):
             raise RuntimeError("no forecast")
 
+    Broken.period_s = 5.0
     c = ctl.Controller(cfg, Broken(), ctl.GatewayCounters(), dict)
     c.start()
+    while c.error is None and time.monotonic() < deadline:   # let the loop reach its first decision
+        time.sleep(0.001)
     with pytest.raises(RuntimeError, match="no forecast"):
         c.stop()
+
+
+def test_control_period_must_match_the_scrape_interval():
+    from pas.util import PasError
+
+    slow = Wants(1)
+    slow.period_s = 15.0
+    with pytest.raises(PasError, match="control period"):
+        ctl.Controller(load_config(), slow, ctl.GatewayCounters(), dict)

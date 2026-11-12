@@ -93,3 +93,8 @@ def test_ewma_ucb_adds_headroom_for_spread_and_trend():
     for t in range(6):
         up = rising.desired_replicas(obs(float(5 * t), in_system=3 * t))
     assert up > 5                                        # above ceil(15 / 3): the trend is extrapolated
+
+
+def test_simulated_hpa_refuses_a_scale_up_window():
+    with pytest.raises(PasError, match="scale-up stabilization"):
+        policy("keda", "autoscaler.params.keda.scale_up_window_s=30")

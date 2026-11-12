@@ -20,7 +20,8 @@ both environments: the simulator (sim/engine.py) and the real cluster
 (controller.py). The other three still have only Kubernetes' behaviours,
 selected in config (registry: plugins.py): the ReplicaSet's own victim
 choice, the Service's routing, and drain (preStop hook) or abort on
-scale-down; the simulator imitates those.
+scale-down. The simulator imitates the victim choice and drain; it routes
+to the least-loaded replica (sim/engine.py says why).
 
 Why the victim selector and request action are separate interfaces even
 though only defaults exist: the field map suggests the biggest recoverable
