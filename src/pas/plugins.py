@@ -63,7 +63,6 @@ class _ControllerParams(_Params):
     target_per_replica: float = Field(gt=0)           # requests in the system one replica should hold
     scale_down_window_s: float = Field(ge=0)          # act on the highest recommendation of the last N s
     control_period_s: float = Field(gt=0)             # how often the controller decides
-    tail_s: float = Field(ge=0)
 
 
 class PredictiveParams(_ControllerParams):

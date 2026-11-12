@@ -124,7 +124,8 @@ def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> li
 
 
 async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], *, timeout_s: float,
-                    on_record: Callable[[dict], None] | None = None, **tags) -> list[dict]:
+                    on_record: Callable[[dict], None] | None = None,
+                    on_send: Callable[[Planned], None] | None = None, **tags) -> list[dict]:
     """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
     `lag_s` records how late each request actually left compared with its
@@ -133,7 +134,8 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], 
 
     `on_record` is called with each record as soon as its request ends, so a
     caller can write it to disk immediately: a crash 19 minutes into a replay
-    then keeps 19 minutes of data. Any unexpected error inside one request
+    then keeps 19 minutes of data. `on_send` is called just before each
+    request leaves (the autoscaling controller counts arrivals with it). Any unexpected error inside one request
     becomes a failed record for that request instead of ending the whole run.
     """
     t0 = time.monotonic()
@@ -142,6 +144,8 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], 
     async def one(client: httpx.AsyncClient, p: Planned) -> None:
         sent = now()
         lag = sent.mono - t0 - p.offset
+        if on_send:
+            on_send(p)
         try:
             res = await stream_completion(client, url, backend, p.prompt, p.max_tokens)
         except Exception as e:   # deliberately broad: one bad request must not lose the others

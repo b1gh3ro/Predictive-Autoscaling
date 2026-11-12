@@ -3,7 +3,7 @@
 import pytest
 
 from pas.config import load_config
-from pas.replay import replay, replay_summary, replicas_for
+from pas.replay import held_replica_seconds, replay, replay_summary
 from pas.util import PasError
 
 MAX_LAG = 0.1
@@ -36,10 +36,22 @@ def test_summary_of_an_all_failed_replay_has_every_field(record):
     assert set(ok) == set(failed) and failed["slo_attainment"] == 0.0
 
 
-def test_static_policy():
-    assert replicas_for(load_config(sets=["autoscaler.params.static.replicas=3"])) == 3
-    with pytest.raises(PasError):                      # autoscalers arrive in Stage 5
-        replicas_for(load_config(sets=["autoscaler.policy=keda", "autoscaler.params={}"]))
+def snaps(*counts, start=10.0):
+    """One snapshot per second from `start`, with that many pods each."""
+    return [{"mono": start + i, "pods": {f"p{k}": {} for k in range(n)}} for i, n in enumerate(counts)]
+
+
+def test_held_replica_seconds_is_the_area_under_the_pod_count():
+    s = snaps(1, 1, 3, 3, 2)                               # at t = 10, 11, 12, 13, 14
+    assert held_replica_seconds(s, 10.0, 15.0) == pytest.approx(10.0)
+    assert held_replica_seconds(s, 11.5, 13.5) == pytest.approx(0.5 + 3 + 1.5)   # clipped at both ends
+    assert held_replica_seconds(s, 14.0, 20.0) == pytest.approx(12.0)            # the last count holds to the end
+
+
+def test_an_autoscaled_replay_costs_its_pod_seconds(record):
+    s = replay_summary([record(sent=10.0, e2e=4.0)], None, MAX_LAG, snaps(1, 1, 3, 3, 2))
+    assert s["replica_seconds"] == pytest.approx(8.0) and s["mean_replicas"] == pytest.approx(2.0)
+    assert s["replicas"] is None
 
 
 def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):

@@ -244,19 +244,16 @@ autoscaler:                     # how many replicas (bounds: cluster.min_replica
       target_per_replica: 3     # requests in the system one replica should hold (as for keda)
       scale_down_window_s: 60   # remove a replica only if no forecast of the last N s needed it
       control_period_s: 5       # how often the controller decides (Kubernetes' HPA: every 15 s)
-      tail_s: 120
     ewma_ucb:
       alpha: 0.3                # smoothing of level, trend and spread per sample (1 = no memory)
       k: 2.0                    # provision for level + trend x horizon + k x spread: the cost/latency knob
       target_per_replica: 3
       scale_down_window_s: 60
       control_period_s: 5
-      tail_s: 120
     oracle:
       target_per_replica: 3
       scale_down_window_s: 60
       control_period_s: 5
-      tail_s: 120
 
 victim_selection:               # which replica to remove on scale-down
   policy: kubernetes_default    # Kubernetes' own choice; ours come with the scale-down research
