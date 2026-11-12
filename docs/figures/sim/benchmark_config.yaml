@@ -1,0 +1,299 @@
+experiment:
+  name: benchmark
+  seed: 0
+  results_dir: results
+  require_ac_power: true
+  max_generator_lag_s: 0.1
+  request_timeout_s: 300.0
+model:
+  name: qwen2.5-0.5b-instruct
+  hf_repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF
+  file: qwen2.5-0.5b-instruct-q4_k_m.gguf
+  local_dir: data/models
+backend:
+  kind: llamacpp
+  local_host_port: 18080
+  image: ghcr.io/ggml-org/llama.cpp:server-b11382
+  port: 8080
+  params:
+    threads: 4
+    parallel: 4
+    ctx_size: 10240
+    cache_prompt: false
+hardware:
+  profile: laptop-cpu
+  cpus_per_replica: 4.0
+  memory_per_replica: 1Gi
+  cpuset: null
+cluster:
+  provider: kind
+  name: pas
+  namespace: llm
+  initial_replicas: 1
+  min_replicas: 1
+  max_replicas: 4
+  node_image: null
+  scrape_interval_s: 5
+  llm_host_port: 8000
+  prometheus_host_port: 9090
+  grafana_host_port: 3000
+  monitoring_chart_version: 91.9.0
+  keda_chart_version: 2.21.0
+  metrics_server_chart_version: 3.14.0
+  emulated_startup_delay_s: 0.0
+trace:
+  name: burstgpt
+  url: https://github.com/HPMLL/BurstGPT/releases/download/v2.0/BurstGPT_1.csv
+  path: data/traces/BurstGPT_1.csv
+  window_start_s: 2406000.0
+  window_duration_s: 1200.0
+  time_compression: 1.0
+  rate_scale: 1.0
+  duplicate_jitter_s: 1.0
+  skip_failed: true
+  spread_within_second: true
+  models: []
+  max_input_tokens: 2048
+  max_output_tokens: 512
+slo:
+  mode: scaled
+  ttft_scale: 5.0
+  ttft_ms: 2000.0
+  tpot_ms: 100.0
+profiling:
+  profiles_dir: profiles
+  startup:
+    runs: 10
+    drop_page_cache: false
+    probe_prompt_tokens: 16
+    probe_output_tokens: 16
+    ready_timeout_s: 180.0
+    max_clock_jump_s: 0.02
+  capacity:
+    mixes:
+    - - 128
+      - 128
+    - - 512
+      - 128
+    - - 1024
+      - 64
+    - - 128
+      - 512
+    concurrency:
+    - 1
+    - 2
+    - 4
+    - 8
+    rate_fractions:
+    - 0.5
+    - 0.75
+    - 0.9
+    - 1.0
+    - 1.2
+    min_requests_per_step: 30
+    min_step_s: 20.0
+    max_step_s: 360.0
+    settle_s: 3.0
+    prompts_per_mix: 120
+  reaction:
+    policies:
+    - keda
+    - hpa_cpu
+    runs: 3
+    concurrency: 8
+    input_tokens: 128
+    output_tokens: 256
+    load_s: 120.0
+    poll_s: 1.0
+  session_tolerance: 0.1
+forecast:
+  horizon_s: 60
+  windows_s:
+  - 5
+  - 15
+  - 30
+  - 60
+  - 120
+  - 300
+  - 900
+  train_days:
+  - 0
+  - 40
+  test_days:
+  - 47
+  - 61
+  quantiles:
+  - 0.5
+  - 0.7
+  - 0.8
+  - 0.9
+  - 0.95
+  - 0.98
+  - 0.99
+  idle_keep_fraction: 0.1
+  max_iter: 200
+  learning_rate: 0.1
+  max_leaf_nodes: 31
+  models_dir: data/forecasters
+sim:
+  workers: 12
+  max_replicas: 64
+  benchmark:
+  - name: static
+    role: null
+    policy: static
+    grid:
+      replicas:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 6
+      - 8
+      - 12
+  - name: CPU HPA
+    role: cpu
+    policy: hpa_cpu
+    grid:
+      target_utilization_pct:
+      - 20
+      - 30
+      - 40
+      - 50
+      - 60
+      - 70
+      - 80
+  - name: KEDA (300 s scale-down window)
+    role: keda
+    policy: keda
+    grid:
+      target_per_replica:
+      - 0.5
+      - 0.75
+      - 1
+      - 1.25
+      - 1.5
+      - 2
+      - 2.5
+      - 3
+  - name: KEDA (60 s scale-down window)
+    role: null
+    policy: keda
+    grid:
+      target_per_replica:
+      - 0.5
+      - 0.75
+      - 1
+      - 1.25
+      - 1.5
+      - 2
+      - 2.5
+      - 3
+      scale_down_window_s:
+      - 60
+  - name: EWMA-UCB
+    role: ewma
+    policy: ewma_ucb
+    grid:
+      k:
+      - 0
+      - 1
+      - 2
+      - 4
+      - 8
+      - 16
+  - name: predictive (rate)
+    role: ours_rate
+    policy: predictive
+    grid:
+      variant:
+      - rate
+      quantile:
+      - 0.5
+      - 0.7
+      - 0.8
+      - 0.9
+      - 0.95
+      - 0.98
+      - 0.99
+  - name: predictive (rate + length)
+    role: ours
+    policy: predictive
+    grid:
+      variant:
+      - rate_length
+      quantile:
+      - 0.5
+      - 0.7
+      - 0.8
+      - 0.9
+      - 0.95
+      - 0.98
+      - 0.99
+  - name: oracle
+    role: oracle
+    policy: oracle
+    grid:
+      target_per_replica:
+      - 1.5
+      - 2
+      - 3
+      - 4
+  hpa_sync_s: 15.0
+  utilization_window_s: 15.0
+  replica:
+    startup_s: 50.0
+    startup_jitter_s: 5.0
+    slots: 4
+    prefill_base_s: 0.11
+    prefill_s_per_token: 0.0045
+    tpot_s: 0.022
+    batch_slowdown: 0.37
+    utilization_one_request: 0.62
+autoscaler:
+  policy: static
+  params:
+    static:
+      replicas: 2
+    keda:
+      target_per_replica: 3
+      scale_up_window_s: 0
+      scale_down_window_s: 300
+      tail_s: 360
+    hpa_cpu:
+      target_utilization_pct: 70
+      scale_up_window_s: 0
+      scale_down_window_s: 300
+      tail_s: 360
+    predictive:
+      variant: rate_length
+      quantile: 0.9
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 360
+    ewma_ucb:
+      alpha: 0.3
+      k: 2.0
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 360
+    oracle:
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 360
+victim_selection:
+  policy: kubernetes_default
+  params: {}
+routing:
+  policy: kube_service
+  params: {}
+request_action:
+  policy: drain
+  params:
+    drain:
+      timeout_s: 600
+      settle_s: 3
+      poll_s: 1
