@@ -516,7 +516,7 @@ def test_saved_slo_judges_like_the_original(slo):
 
 ## `tests/test_trace.py`
 
-**What it's for.** Tests `pas.trace`: loading a window of the BurstGPT trace and describing it. Uses the
+**What it's for.** Tests `pas.trace`: loading a window of the BurstGPT trace and describing it, and that the array loader (`load_workload`) agrees with `load_trace`. Uses the
 `burstgpt` fixture, which writes a tiny CSV in BurstGPT format and returns a config pointing at it (with
 `spread_within_second` off unless a test turns it on, so times are exact).
 
@@ -611,24 +611,60 @@ def test_describe_handles_copies_past_the_window_end(burstgpt):
 - Copies jittered past the window's end must not crash `describe` (its 10-second buckets are sized by the
   last arrival); this was an edge case found in the 2026-10-09 review.
 
+### Lines 70–80: The array loader agrees with `load_trace`
+
+```python
+def test_workload_arrays_match_load_trace_when_nothing_is_random(burstgpt):
+    from pas.trace import load_workload
+
+    cfg = burstgpt(ROWS, window_start_s=10, window_duration_s=40, max_input_tokens=2048, max_output_tokens=512,
+                   time_compression=2, rate_scale=2, duplicate_jitter_s=0)
+    reqs, w = load_trace(cfg), load_workload(cfg)
+    assert w.t.tolist() == [r.t for r in reqs] and w.duration_s == 20
+    assert w.input_tokens.tolist() == [r.input_tokens for r in reqs]
+    assert w.output_tokens.tolist() == [r.output_tokens for r in reqs]
+    whole_day = load_workload(cfg, 0, 100)               # an explicit window overrides the configured one
+    assert len(whole_day) == 2 * 5 and whole_day.duration_s == 50
+```
+
+- `load_workload` (arrays, for the simulator and the forecaster) repeats the transformations of
+  `load_trace`. Two copies of the same logic can drift apart, so this test runs both on the same file
+  and requires identical times, prompt lengths and output lengths.
+- The config is chosen so that nothing is random: no sub-second spread (the fixture's default), a
+  whole-number `rate_scale=2` (every request exactly twice) and `duplicate_jitter_s=0`. The two loaders
+  use different random generators, so with randomness they would agree only on average, and an exact
+  comparison would be impossible. Window, filters, clamping, compression and duplication are all
+  exercised.
+- `duration_s == 20`: the 40 s window divided by `time_compression=2`.
+- The last two lines check the explicit window that the forecaster uses to load whole days:
+  `load_workload(cfg, 0, 100)` ignores the configured window. Five of the six rows survive (one has zero
+  response tokens and is skipped as failed), each twice: 10 requests over 100 / 2 = 50 s.
+- The first run also writes the `.npz` cache next to the CSV and the second reads it back, so the cache
+  path is exercised too.
+
 ## `tests/test_replay.py`
 
 **What it's for.** Tests `pas.replay`: the summary of one replay (attainment, placement, cost, timeouts),
-the static policy, and a pre-flight check. The summary is the Stage 4 result, and its cost field
-(replica-seconds) is the cost measure the later scale-down research compares policies by.
+the cost of an autoscaled replay with and without a tail, and two pre-flight checks. Cost
+(replica-seconds) is the measure policies are compared by, so both ways of computing it are tested:
+fixed count × time, and the area under a changing pod count. Nothing here needs a cluster: the functions
+under test take plain records and snapshots, and the two `replay` calls are refused before the cluster
+is touched.
 
 ### Lines 1–9: Imports
+
 ```python
-"""Trace replay (pas.replay): summaries, cost, the static policy and pre-flight checks."""
+"""Trace replay (pas.replay): summaries, cost with a fixed count and with an autoscaler, pre-flight checks."""
 
 import pytest
 
 from pas.config import load_config
-from pas.replay import replay, replay_summary, replicas_for
+from pas.replay import held_replica_seconds, replay, replay_summary
 from pas.util import PasError
 
 MAX_LAG = 0.1
 ```
+
 Imports and the lag limit, as in `test_loadgen.py`.
 
 ### Lines 12–36: Summary and cost
@@ -667,14 +703,66 @@ def test_summary_of_an_all_failed_replay_has_every_field(record):
   covers successes only.
 - An all-failed replay still has every field.
 
-### Lines 39–50: Static policy and the KV-cache check
+### Lines 39–66: Cost of an autoscaled replay
+
 ```python
-def test_static_policy():
-    assert replicas_for(load_config(sets=["autoscaler.params.static.replicas=3"])) == 3
-    with pytest.raises(PasError):                      # autoscalers arrive in Stage 5
-        replicas_for(load_config(sets=["autoscaler.policy=keda", "autoscaler.params={}"]))
+def snaps(*counts, start=10.0):
+    """One snapshot per second from `start`, with that many pods each."""
+    return [{"mono": start + i, "pods": {f"p{k}": {} for k in range(n)}} for i, n in enumerate(counts)]
 
 
+def test_held_replica_seconds_is_the_area_under_the_pod_count():
+    s = snaps(1, 1, 3, 3, 2)                               # at t = 10, 11, 12, 13, 14
+    assert held_replica_seconds(s, 10.0, 15.0) == pytest.approx(10.0)
+    assert held_replica_seconds(s, 11.5, 13.5) == pytest.approx(0.5 + 3 + 1.5)   # clipped at both ends
+    assert held_replica_seconds(s, 14.0, 20.0) == pytest.approx(12.0)            # the last count holds to the end
+
+
+def test_an_autoscaled_replay_costs_its_pod_seconds(record):
+    s = replay_summary([record(sent=10.0, e2e=4.0)], None, MAX_LAG, snaps(1, 1, 3, 3, 2))
+    assert s["replica_seconds"] == pytest.approx(8.0) and s["mean_replicas"] == pytest.approx(2.0)
+    assert s["replicas"] is None
+    # With a tail, the replicas still held after the last request are counted too (the last count holds).
+    tail = replay_summary([record(sent=10.0, e2e=4.0)], None, MAX_LAG, snaps(1, 1, 3, 3, 2), tail_s=3.0)
+    assert tail["replica_seconds"] == pytest.approx(8.0 + 2 + 2 * 2) and tail["cost_window_s"] == pytest.approx(7.0)
+
+
+def test_oracle_is_refused_on_the_cluster(monkeypatch):
+    cfg = load_config(sets=["autoscaler.policy=oracle", "experiment.require_ac_power=false"])
+    monkeypatch.setattr("pas.replay.load_trace", lambda cfg: [object()])     # no trace file or profile needed
+    monkeypatch.setattr("pas.replay.SloModel.from_profile", lambda cfg: None)
+    monkeypatch.setattr("pas.replay.check_kv_capacity", lambda cfg: None)
+    with pytest.raises(PasError, match="only in the simulator"):
+        replay(cfg, "cluster")
+```
+
+- `snaps` builds fake cluster snapshots in the shape the `Poller` produces: one per second, each with a
+  time (`mono`) and a dict of pods. Only the number of pods matters for cost, so the pods are empty dicts.
+- The pod counts 1, 1, 3, 3, 2 at t = 10..14 describe a scale-up and a partial scale-down. Each count
+  holds until the next snapshot:
+  - over [10, 15] the area is 1 + 1 + 3 + 3 + 2 = 10 replica-seconds;
+  - over [11.5, 13.5] only parts of the first and last interval count: 0.5 × 1 + 1 × 3 + 0.5 × 3;
+  - over [14, 20] the last count (2) holds to the end: 2 × 6 = 12.
+- `replay_summary` with `replicas=None` takes its cost from the snapshots, over the replay's own span.
+  One request sent at t = 10 that takes 4 s gives the span [10, 14]: 1 + 1 + 3 + 3 = 8 replica-seconds,
+  a mean of 2 replicas. `replicas` stays `None` in the summary, marking the run as autoscaled.
+- The same replay with `tail_s=3.0` is charged over [10, 17]: the 8 replica-seconds of the span, plus
+  what was still held in the 3 s after the last request ended. The snapshot at t = 14 (2 pods) holds
+  for its own second (2) and, being the last one, for the 2 s after it (2 × 2), so the tail adds 6.
+  `cost_window_s` is 4 + 3 = 7. This is the behaviour the tail exists for: replicas an autoscaler keeps
+  after the traffic are part of the cost.
+- `test_oracle_is_refused_on_the_cluster`: `oracle` needs the true future, which only the simulator
+  has, so `replay` must raise a `PasError` saying so before it deploys anything. The refusal comes
+  after `replay` has loaded the trace window, built the SLO from the capacity profile and checked the
+  KV-cache size. Like the KV-cache test below, this test replaces those three steps with stand-ins
+  (`monkeypatch`), so it needs neither the trace file nor a profile and fails only if the oracle check
+  itself is wrong.
+- The rest of an autoscaled `replay` needs a real cluster and has no unit test (the controller it
+  starts is tested in `tests/test_controller.py`, page 13).
+
+### Lines 69–74: The KV-cache check
+
+```python
 def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):
     cfg = load_config(sets=["backend.params.ctx_size=4096", "experiment.require_ac_power=false"])
     monkeypatch.setattr("pas.replay.load_trace", lambda cfg: [object()])
@@ -682,7 +770,7 @@ def test_replay_refuses_a_kv_cache_too_small_for_the_trace(monkeypatch):
     with pytest.raises(PasError, match="KV cache too small"):
         replay(cfg, "local")
 ```
-- Only the static policy exists; any other must fail loudly until autoscalers arrive in Stage 5.
+
 - With `ctx_size=4096` the trace's worst case (slots × (2048 + 512) tokens) doesn't fit, and `replay`
   must refuse before sending anything (NOTES.md, 2026-10-11). The trace and the SLO are faked, so the
   check is reached without a trace file or a profile.

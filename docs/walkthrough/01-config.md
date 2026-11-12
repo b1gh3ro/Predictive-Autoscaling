@@ -10,7 +10,7 @@ summary statistics.
 ## `configs/base.yaml`
 
 **What it's for.** The only place where default values live: model, server image, CPU threads,
-cluster layout, ports, trace window, SLO, profiling and policies. Every command loads it first;
+cluster layout, ports, trace window, SLO, profiling, the forecaster, the simulator and policies. Every command loads it first;
 an experiment changes only what it needs with `-c FILE` or `--set key.path=value`. The resolved
 result is saved with every run, so a result folder always says exactly what was measured.
 
@@ -227,7 +227,95 @@ profiling:                      # `pas profile startup|capacity` (Stage 3), `pas
 - `reaction` (Stage 5) configures `pas profile reaction`: one load step per run against each Kubernetes autoscaler, to time how fast it adds and removes replicas. `concurrency: 8` is chosen against KEDA's target of 3 requests per replica: ceil(8 / 3) = 3 replicas wanted, a clear scale-up from 1 that stays under the 4-replica ceiling. A closed loop keeps exactly 8 requests in the system, so the load is a clean step. `load_s: 120` leaves room for the slowest expected scale-up, and `poll_s: 1` is how finely the timings are resolved.
 - `session_tolerance` exists because the laptop's speed varies ~30% between sessions; an experiment re-measures a reference point first and flags drift ([session check](00-index.md#concepts-explained-once-here-pages-link-back)).
 
-### Lines 159–190: policies: autoscaler, victim selection, routing
+### Lines 159–176: `forecast`
+
+```yaml
+forecast:                       # the load forecaster of the predictive controller (src/pas/forecast.py)
+  # What is forecast: the PEAK number of requests in the system during the next horizon_s.
+  # horizon = how long a scale-up takes to help (replica startup + metric and decision delay):
+  # capacity for a burst must be ordered that long before the burst.
+  horizon_s: 60
+  # Trailing windows (seconds) the features are computed over; multiples of cluster.scrape_interval_s.
+  windows_s: [5, 15, 30, 60, 120, 300, 900]
+  # Days of the trace (0-based, end exclusive). Models are fitted on train_days and judged on
+  # test_days, which they have never seen: a forecast is only as good as its held-out error.
+  train_days: [0, 40]
+  test_days: [47, 61]
+  quantiles: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]   # one model per quantile
+  idle_keep_fraction: 0.1       # training keeps this share of fully idle moments (nights dominate otherwise)
+  # Gradient-boosted trees (scikit-learn HistGradientBoostingRegressor, quantile loss).
+  max_iter: 200                 # at most; fitting stops earlier when a held-out 10% of the rows stops improving
+  learning_rate: 0.1
+  max_leaf_nodes: 31
+  models_dir: data/forecasters  # fitted models (gitignored; rebuilt by `pas forecast train`)
+```
+
+Settings of the load forecaster (`forecast.py`, page 12). A reactive autoscaler orders replicas for the load it sees now; since a new replica needs about a minute to help, it is always one startup time behind during a surge. The predictive controller orders replicas for the load a forecaster expects instead.
+
+- `horizon_s: 60` is how far ahead the forecast looks. It is set to the time a scale-up takes to help (the simulated replica's 50 s startup plus the delay of metrics and of the decision). Looking less far ahead would order capacity too late; looking further would make the forecast less accurate for no gain. What is forecast is the *peak* number of [requests in the system](00-index.md#concepts-explained-once-here-pages-link-back) (running + queued) within that horizon, because capacity has to cover the worst moment, not the average.
+- `windows_s`: the forecaster's inputs ("features") are summaries of recent traffic, such as the arrival rate over the last 5 s, 15 s, ... 900 s. Short windows show a burst that has just begun; long ones show the level it started from. Each must be a multiple of the scrape interval (5 s), because the history is recorded once per scrape.
+- `train_days` / `test_days` split the trace by day number (`[0, 40]` = days 0 to 39). The models are fitted on the first and scored on the second, days they have never seen. A model scored on its own training data looks better than it is, because it can memorize; only the held-out score says how it would do on new traffic. Days 40 to 46 are used by neither. The simulator's benchmark also runs on `test_days`, for the same reason.
+- `quantiles`: one model is fitted per quantile. The 0.9 model is trained to be at or above the true peak 90% of the time. A high quantile over-provisions more often (costs replicas); a low one under-provisions more often (costs SLO violations). The list is what the benchmark can sweep over.
+- `idle_keep_fraction: 0.1`: most moments of the trace are nights with no traffic at all. Training on all of them would spend most of the model's effort on "nothing now, nothing soon", so only 10% of those moments are kept.
+- `max_iter`, `learning_rate`, `max_leaf_nodes` are passed to scikit-learn's gradient-boosted trees: the number of trees, how much each tree corrects the ones before it, and how large one tree may grow. `max_iter` is an upper limit, not the number of trees a model ends up with. With as many rows as this trace gives, scikit-learn sets 10% of them aside, checks the model on them after each new tree, and stops when that share no longer improves ("early stopping"). More trees after that point would only fit noise in the training rows.
+- `models_dir`: where `pas forecast train` saves the fitted models. They are not committed: they can be rebuilt from the trace and this config.
+
+### Lines 178–214: `sim`
+
+```yaml
+sim:                            # discrete-event simulator (`pas sim ...`). Its results are SIMULATED, always labelled so
+  hpa_sync_s: 15                # Kubernetes' HPA decides once per sync period (measured: Stage 5)
+  utilization_window_s: 15      # metrics-server's CPU resolution: the CPU HPA sees an average this old
+  # `pas sim benchmark`: every family below is simulated on forecast.test_days once per
+  # combination of its grid values (overrides of that policy's autoscaler.params). Each family
+  # then gets its own cost-vs-SLO curve, so policies are compared at their best settings, not
+  # at one arbitrary setting each. `role` marks the families `pas report` draws, and as what
+  # (keda, cpu, ewma, ours, ours_rate, oracle); families without one appear in the table only.
+  workers: 12                   # simulations run in parallel processes
+  max_replicas: 64              # the simulated fleet's limit (cluster.max_replicas is the laptop's: 4)
+  benchmark:
+    - {name: "static", policy: static, grid: {replicas: [1, 2, 3, 4, 6, 8, 12]}}
+    - {name: "CPU HPA", role: cpu, policy: hpa_cpu, grid: {target_utilization_pct: [20, 30, 40, 50, 60, 70, 80]}}
+    - {name: "KEDA (300 s scale-down window)", role: keda, policy: keda,
+       grid: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}}
+    - {name: "KEDA (60 s scale-down window)", policy: keda,
+       grid: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], scale_down_window_s: [60]}}
+    - {name: "EWMA-UCB", role: ewma, policy: ewma_ucb, grid: {k: [0, 1, 2, 4, 8, 16]}}
+    - {name: "predictive (rate)", role: ours_rate, policy: predictive,
+       grid: {variant: [rate], quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}}
+    - {name: "predictive (rate + length)", role: ours, policy: predictive,
+       grid: {variant: [rate_length], quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}}
+    - {name: "oracle", role: oracle, policy: oracle, grid: {target_per_replica: [1.5, 2, 3, 4]}}
+  # One simulated replica. Its SPEED is fitted to this laptop's measured capacity profile
+  # (profiles/laptop-cpu; NOTES.md, Stage 3): idle TTFT 0.11 s + 4.5 ms per prompt token, 22 ms
+  # per output token alone, ~46 ms with 4 running. What differs from the laptop, on purpose:
+  # every simulated replica has its own hardware (laptop replicas share one CPU: Stage 4), and
+  # startup_s is GPU-like, ASSUMED from the literature (the laptop's own is 2.3 s).
+  replica:
+    startup_s: 50
+    startup_jitter_s: 5
+    slots: 4
+    prefill_base_s: 0.11
+    prefill_s_per_token: 0.0045
+    tpot_s: 0.022
+    batch_slowdown: 0.37        # each extra running request slows all of them by this fraction
+    utilization_one_request: 0.62   # CPU utilization with one request running (measured: Stage 5)
+```
+
+Settings of the discrete-event simulator (`sim/engine.py`, page 11) and of its benchmark (`sim/bench.py`, page 12). The simulator exists because the laptop's replicas share one CPU, so adding replicas there adds almost no capacity (NOTES.md, Stage 4). Everything it produces is simulated and is labelled so.
+
+- `hpa_sync_s` and `utilization_window_s` describe Kubernetes, not our code: the HPA decides once every 15 s, and the CPU figure it gets from metrics-server is an average over about the last 15 s. The simulator's re-implementation of the HPA (`policies.py`) uses these delays, so the simulated KEDA and CPU-HPA baselines are as slow as the real ones.
+- `workers`: the benchmark runs many independent simulations; this many run at once, each in its own process.
+- `max_replicas: 64` is the simulated fleet's upper bound. `cluster.max_replicas` (4) is the limit of the laptop and applies only to the real cluster; the lower bound, `cluster.min_replicas`, is shared.
+- `benchmark` is a list of policy *families*. A family is one policy plus a `grid`: for each setting named there, the values to try. Every combination of the grid's values is one simulation, with those values replacing the policy's settings in `autoscaler.params`. Each family sweeps the setting that trades cost for latency (the static count, KEDA's target per replica, the forecast quantile, EWMA-UCB's `k`), because one setting per policy would compare arbitrary points. With a sweep each family gives a curve of cost against SLO violations, and the curves can be compared at equal SLO attainment.
+  - The two KEDA families differ only in the scale-down window: a grid entry with a single value (`scale_down_window_s: [60]`) is an override, not a sweep. The pair shows how much of KEDA's cost is the 300 s default window.
+  - The two predictive families use the two feature sets of the forecaster (`variant`), to show what the sequence-length features add.
+  - `oracle` is the predictive controller given the true future: no real policy can beat it, so it bounds what better forecasting could still gain.
+  - `role` says what `pas report` draws a family as. The report's charts are written in terms of roles ("the KEDA baseline", "ours", "the oracle"), and each role has a fixed color (`sim/report.py`, page 12). A family's `name` is only a label, so it can be reworded without breaking the charts, and this file is the one place that says which family plays which role. The two families without a role (`static` and the 60 s KEDA) are simulated and listed in the report's table, but drawn in no chart.
+- `replica` describes how fast one simulated replica is. The speed numbers are fitted to the laptop's measured capacity profile: a request alone gets its first token after `prefill_base_s + prefill_s_per_token × prompt tokens`, then needs `tpot_s` per output token. `slots: 4` requests run at once; more wait in a queue. `batch_slowdown: 0.37` means each extra running request slows all of them by 37%: with 4 running, 1 + 0.37 × 3 = 2.11 times slower, which turns 22 ms per token into the measured ~46 ms. `utilization_one_request: 0.62` reproduces the Stage 5 finding that CPU reads ~60% with a single request running, which is why CPU is a poor scaling signal.
+- Two things are deliberately *not* the laptop's: every simulated replica has its own hardware (as GPU replicas do), and `startup_s: 50` is a GPU-like startup time taken from the literature, an assumption until Phase 2 measures it. `startup_jitter_s: 5` makes each startup take 45 to 55 s, so results don't depend on replicas becoming ready at exactly the same instant.
+
+### Lines 216–269: policies: autoscaler, victim selection, routing
 
 ```yaml
 # Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
@@ -238,8 +326,11 @@ autoscaler:                     # how many replicas (bounds: cluster.min_replica
   # keda:    Kubernetes' HPA fed by KEDA with requests in the system (running + queued) per replica
   # hpa_cpu: Kubernetes' HPA on CPU utilization (the naive baseline: CPU reads ~60% with one
   #          request and ~100% when full, so it can't tell "busy" from "overloaded"; NOTES.md, Stage 5)
-  # Planned: ewma_ucb (Stage 6). Both HPA policies run Kubernetes' real controller: its 15 s sync,
-  # 10% tolerance and stabilization windows are part of what is measured.
+  # predictive: OUR controller: forecast the peak load one startup time ahead, provision for it now
+  # ewma_ucb:   a forecaster without training (smoothed level + trend + k x spread), same controller
+  # oracle:     the predictive controller with a perfect forecast (simulator only: an upper bound)
+  # On the cluster both HPA policies run Kubernetes' real controller (15 s sync, 10% tolerance,
+  # stabilization windows); the simulator runs our re-implementation of it (src/pas/policies.py).
   policy: static
   params:
     static:
@@ -248,11 +339,30 @@ autoscaler:                     # how many replicas (bounds: cluster.min_replica
       target_per_replica: 3     # desired = ceil(requests in system / 3): 75% of 4 slots (latency breaks at ~75-90%)
       scale_up_window_s: 0      # HPA stabilization windows (Kubernetes' defaults: 0 up, 300 down)
       scale_down_window_s: 300
-      tail_s: 360               # keep recording after the replay: the scale-down window plus draining
+      tail_s: 360               # keep recording (and counting cost) after a replay: the scale-down window plus draining
     hpa_cpu:
       target_utilization_pct: 70
       scale_up_window_s: 0
       scale_down_window_s: 300
+      tail_s: 360
+    predictive:
+      variant: rate_length      # which trained forecaster: rate (request-rate features) or rate_length (+ sequence lengths)
+      quantile: 0.9             # provision for this quantile of the forecast peak: the cost/latency knob
+      target_per_replica: 3     # requests in the system one replica should hold (as for keda)
+      scale_down_window_s: 60   # remove a replica only if no forecast of the last N s needed it
+      control_period_s: 5       # how often the controller decides (Kubernetes' HPA: every 15 s)
+      tail_s: 360               # as for keda: every policy's cost is counted over the same time after a replay
+    ewma_ucb:
+      alpha: 0.3                # smoothing of level, trend and spread per sample (1 = no memory)
+      k: 2.0                    # provision for level + trend x horizon + k x spread: the cost/latency knob
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 360
+    oracle:
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
       tail_s: 360
 
 victim_selection:               # which replica to remove on scale-down
@@ -266,9 +376,17 @@ routing:                        # which replica gets a request
 
 - Each section is one decision an autoscaling system makes; `plugins.py` lists what is implemented.
 - `params` has one block *per policy* (`params.static.replicas`), not one shared block. To try another policy you change only `policy`; its defaults are already here, and the blocks of unused policies are still validated.
+- The six autoscaler policies fall into three groups:
+  - `static`: a fixed count.
+  - `keda` and `hpa_cpu`: Kubernetes' [HPA](00-index.md#concepts-explained-once-here-pages-link-back), fed with requests in the system or with CPU utilization. Both are *reactive*: they size the fleet for the load that is there now. On the cluster these run Kubernetes' real controller; in the simulator, our re-implementation of its documented algorithm (`policies.py`). The simulated HPA has no scale-up window, so it refuses a `scale_up_window_s` other than 0 instead of silently ignoring it.
+  - `predictive`, `ewma_ucb`, `oracle`: our own controller with three different forecasts. All three compute `replicas = ceil(forecast peak / target_per_replica)`, decide every `control_period_s` (5 s, against the HPA's 15 s; on the real cluster it must equal `cluster.scrape_interval_s`, which the controller checks), and remove a replica only if no decision of the last `scale_down_window_s` needed it. The window is 60 s instead of the HPA's 300 s: it only has to cover about one startup time, because the forecast already looks that far ahead.
+- `tail_s` is used by replays on the real cluster (`replay.py`, page 7), for every autoscaling policy. After the last request ends, the replay keeps recording the replica count for this long, and the replicas held during that time count as cost. The reason: when the traffic stops, an autoscaler still holds its extra replicas for a while (the HPA for its 300 s scale-down window, then the pods drain). Those replicas were bought for this traffic. If the cost clock stopped with the last request, a slow scale-down would look free in a short replay. 360 s covers the HPA's window plus draining. Our controller's policies get the same 360 s although their window is only 60 s: costs are comparable only if every policy is charged over the same stretch of time. The simulator does not read `tail_s`.
+- `predictive` uses the trained forecaster: `variant` picks the feature set and `quantile` picks which of the fitted models, so it must be one of `forecast.quantiles` (`validate_plugins` refuses any other value when the config loads). The quantile is this policy's cost/latency knob.
+- `ewma_ucb` needs no training. It keeps exponentially weighted moving averages (EWMA: a running average in which each new sample counts for `alpha` and the past for `1 − alpha`) of the load's level, its trend and its spread, and provisions for level + trend × horizon + `k` × spread. Adding `k` spreads on top is an "upper confidence bound" (UCB): the noisier the load, the larger the safety margin. `k` is its knob.
+- `oracle` reads the true future peak from the simulator, so it works only there.
 - `victim_selection` and `routing` have only Kubernetes' built-in behaviour today. They are named anyway, so results record which choice produced them once the scale-down research adds alternatives.
 
-### Lines 192–202: `request_action`
+### Lines 271–281: `request_action`
 
 ```yaml
 request_action:                 # what happens to in-flight requests on a removed replica
@@ -292,7 +410,7 @@ request_action:                 # what happens to in-flight requests on a remove
 
 **What it's for.** Defines the Python package `pas`: its dependencies, the `pas` command, and pytest settings. `uv` reads it to build the environment (`uv run ...`).
 
-### Lines 1–28: package, dependencies, entry point, test settings
+### Lines 1–30: package, dependencies, entry point, test settings
 
 ```toml
 [project]
@@ -305,6 +423,8 @@ dependencies = [
     "pyyaml>=6.0",     # config files are YAML
     "httpx>=0.27",     # async HTTP client with streaming (replayer, smoke test)
     "matplotlib>=3.11.2", # result plots (pas analyze)
+    "scikit-learn>=1.9.1",   # gradient-boosted quantile regression (the load forecaster)
+    "numpy>=2.5.4",   # arrays: days of traffic in the simulator and the forecaster
 ]
 
 [project.scripts]
@@ -325,7 +445,8 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 ```
 
-- Only four runtime dependencies; Docker, kind, kubectl and Helm are called as programs through `util.run`, not as Python libraries.
+- Six runtime dependencies; Docker, kind, kubectl and Helm are called as programs through `util.run`, not as Python libraries.
+- `scikit-learn` provides the gradient-boosted trees of the load forecaster (`forecast.py`). `numpy` holds the trace's columns and the simulator's per-request results as arrays (`trace.Workload`, `sim/engine.py`): a fortnight of traffic is millions of numbers, too slow to handle one Python object at a time.
 - `[project.scripts]` makes `pas` a command that calls `pas.cli.main`.
 - The `src/` layout means tests import the installed package, not files that happen to be next to them.
 - `asyncio_mode = "auto"` lets `async def` tests run without a decorator on each.
@@ -555,7 +676,77 @@ class ProfilingCfg(_Strict):
 ```
 Nested sections are nested classes; each level is strict. `ReactionProfilingCfg.policies` is a plain list of names here: whether each name is a Kubernetes autoscaler is checked by the reaction profiler against `autoscalers.HPA_POLICIES`, so the list of those names exists in only one place.
 
-### Lines 179–201: policy sections and the whole config
+### Lines 179–189: `forecast`
+
+```python
+class ForecastCfg(_Strict):
+    horizon_s: int = Field(ge=1)
+    windows_s: list[int] = Field(min_length=1)
+    train_days: tuple[int, int]
+    test_days: tuple[int, int]
+    quantiles: list[float] = Field(min_length=1)
+    idle_keep_fraction: float = Field(gt=0, le=1)
+    max_iter: int = Field(ge=1)
+    learning_rate: float = Field(gt=0)
+    max_leaf_nodes: int = Field(ge=2)
+    models_dir: str
+```
+
+The types and limits of the `forecast` section (what each setting means is explained at `configs/base.yaml` above). `train_days` and `test_days` are `tuple[int, int]`: exactly two whole numbers, first day and end day. `idle_keep_fraction` must be a share in (0, 1], and a tree needs at least 2 leaves to split anything.
+
+### Lines 192–210: the simulated replica's speed
+
+```python
+class ReplicaModelCfg(_Strict):
+    """How fast one simulated replica is. All running requests share the replica:
+    with b of them running, each progresses 1 / slowdown(b) as fast as it would alone."""
+
+    startup_s: float = Field(ge=0)            # replica created -> able to serve
+    startup_jitter_s: float = Field(ge=0)     # each startup is startup_s +- up to this much
+    slots: int = Field(ge=1)                  # most requests running at once; more wait in a queue
+    prefill_base_s: float = Field(ge=0)       # time to the first token, alone: base + per_token x prompt tokens
+    prefill_s_per_token: float = Field(ge=0)
+    tpot_s: float = Field(gt=0)               # time per output token, alone
+    batch_slowdown: float = Field(ge=0)
+    utilization_one_request: float = Field(gt=0, le=1)
+
+    def slowdown(self, running: int) -> float:
+        return 1 + self.batch_slowdown * (running - 1) if running > 1 else 1.0
+
+    def utilization(self, running: int) -> float:
+        """CPU/GPU utilization with `running` requests: rises steeply with the first, then saturates."""
+        return 1 - (1 - self.utilization_one_request) ** running
+```
+
+The one config class with behaviour: two small formulas that say how a simulated replica responds to load. They live here, next to the numbers they use, so the simulator (`sim/engine.py`) and the forecaster's features (`forecast.py`) cannot disagree about them.
+
+- `slowdown(running)`: how many times slower each request progresses when `running` requests share the replica. One request alone: 1.0. Each further one adds `batch_slowdown`: with 0.37 and four running, 1 + 0.37 × 3 = 2.11. This is the simplest model that fits the laptop's capacity profile: batching raises total throughput, but every request in the batch gets slower.
+- `utilization(running)`: the CPU (or GPU) utilization a monitoring system would report. Each running request uses `utilization_one_request` of what is still free: with 0.62, one request reads 62%, two read 1 − 0.38² = 86%, four read 98%. The signal is nearly at its maximum long before the replica is full, which is why the CPU-based HPA cannot tell "busy" from "overloaded" (NOTES.md, Stage 5). The simulator needs this formula only to feed the simulated CPU HPA the signal a real one would get.
+
+### Lines 213–226: `sim`
+
+```python
+class BenchmarkFamilyCfg(_Strict):
+    name: str                          # label in tables and charts
+    role: str | None = None            # what `pas report` draws it as (sim/report.py); absent = table only
+    policy: str
+    grid: dict[str, list[Any]]         # policy setting -> values to try (all combinations)
+
+
+class SimCfg(_Strict):
+    workers: int = Field(ge=1)
+    max_replicas: int = Field(ge=1)
+    benchmark: list[BenchmarkFamilyCfg]
+    hpa_sync_s: float = Field(gt=0)
+    utilization_window_s: float = Field(gt=0)
+    replica: ReplicaModelCfg
+```
+
+- `BenchmarkFamilyCfg` is one entry of `sim.benchmark`. `grid` maps a setting's name to the list of values to try. The values are `Any` because they belong to different policies (a replica count, a quantile, a variant name); each combination is checked properly when the benchmark builds a full config from it, with the policy's own schema in `plugins.py`.
+- `role` is optional (`str | None`, default `None`). A family with a role is drawn in the report's charts as that role; one without appears only in the table. This is one of the few fields with a default in the schema: "no role" is a normal state for a family, not a setting someone forgot. The role names themselves are not checked here. They are known to `sim/report.py` (its `COLORS` table), which skips a role no family has and fails with a clear message when a chart needs one that is missing.
+- `SimCfg` is the whole `sim` section. The order of fields in a class doesn't have to match the YAML: keys are matched by name.
+
+### Lines 229–253: policy sections and the whole config
 
 ```python
 class PluginCfg(_Strict):
@@ -577,6 +768,8 @@ class Config(_Strict):
     trace: TraceCfg
     slo: SloCfg
     profiling: ProfilingCfg
+    forecast: ForecastCfg
+    sim: SimCfg
     autoscaler: PluginCfg
     victim_selection: PluginCfg
     routing: PluginCfg
@@ -584,9 +777,9 @@ class Config(_Strict):
 ```
 
 - All four policy sections share `PluginCfg`: a policy name plus a dict of blocks keyed by policy name. The contents of each block are checked in `plugins.py`, because they differ per policy.
-- `Config` lists the top-level sections; a misspelled section name is an error like any other key.
+- `Config` lists the top-level sections, now including `forecast` and `sim`; a misspelled section name is an error like any other key. Because neither has defaults in the schema, a config file from before they existed fails to load with "field required" instead of silently running with values nobody chose.
 
-### Lines 204–211: `server_url`
+### Lines 256–263: `server_url`
 
 ```python
 def server_url(cfg: Config, target: str) -> str:
@@ -601,7 +794,7 @@ def server_url(cfg: Config, target: str) -> str:
 
 One function decides where requests go, so `smoke`, profilers and replay agree on the port for each target.
 
-### Lines 214–233: `deep_merge` and `parse_set`
+### Lines 266–285: `deep_merge` and `parse_set`
 
 ```python
 def deep_merge(base: dict, override: dict) -> dict:
@@ -630,7 +823,7 @@ def parse_set(expr: str) -> dict:
 - It deep-copies, so merging never modifies `base` (the caller may reuse it).
 - `parse_set` reads the value as YAML: `--set cluster.max_replicas=3` gives the integer 3 and `--set trace.models=[ChatGPT]` a list. The key path is split on dots, so keys themselves cannot contain dots.
 
-### Lines 236–253: `load_config` and `dump_config`
+### Lines 288–305: `load_config` and `dump_config`
 
 ```python
 def load_config(files: list[str | Path] = (), sets: list[str] = ()) -> Config:
@@ -659,7 +852,7 @@ def dump_config(cfg: Config) -> str:
 
 ## `src/pas/plugins.py`
 
-**What it's for.** The registry of pluggable policies: which names exist for each of the four decisions, and the settings schema of each. `config.load_config` calls `validate_plugins`; code that acts on a policy calls `params(cfg, section)` to get its typed settings (`replay.py` for the replica count, `manifests.py` for the drain hook). Interfaces for what each decision means are in `interfaces.py` (page 2).
+**What it's for.** The registry of pluggable policies: which names exist for each of the four decisions, and the settings schema of each. `config.load_config` calls `validate_plugins`; code that acts on a policy calls `params(cfg, section)` to get its typed settings (`replay.py` for the replica count, `manifests.py` for the drain hook, `policies.build_policy` for the autoscaler objects). Interfaces for what each decision means are in `interfaces.py` (page 2).
 
 ### Lines 1–20: module docstring
 
@@ -710,7 +903,7 @@ if TYPE_CHECKING:
 
 `TYPE_CHECKING` imports `Config` only for type checkers: `config.py` imports this module, so a real import back would be circular.
 
-### Lines 34–64: settings schemas
+### Lines 34–86: settings schemas
 
 ```python
 class _Params(BaseModel):
@@ -729,7 +922,7 @@ class _HpaParams(_Params):
     """Settings shared by the policies that run Kubernetes' HPA."""
     scale_up_window_s: int = Field(ge=0, le=3600)     # HPA behavior.scaleUp.stabilizationWindowSeconds
     scale_down_window_s: int = Field(ge=0, le=3600)   # HPA behavior.scaleDown.stabilizationWindowSeconds
-    tail_s: float = Field(ge=0)                       # recording continues this long after the replay
+    tail_s: float = Field(ge=0)                       # recording (and cost) continue this long after a replay
 
 
 class KedaParams(_HpaParams):
@@ -740,6 +933,28 @@ class HpaCpuParams(_HpaParams):
     target_utilization_pct: int = Field(ge=1, le=100)
 
 
+class _ControllerParams(_Params):
+    """Settings shared by the policies our own controller runs (src/pas/policies.py)."""
+    target_per_replica: float = Field(gt=0)           # requests in the system one replica should hold
+    scale_down_window_s: float = Field(ge=0)          # act on the highest recommendation of the last N s
+    control_period_s: float = Field(gt=0)             # how often the controller decides
+    tail_s: float = Field(ge=0)                       # recording (and cost) continue this long after a replay
+
+
+class PredictiveParams(_ControllerParams):
+    variant: str                                      # forecaster feature set (forecast.VARIANTS)
+    quantile: float = Field(gt=0, lt=1)               # must be one of forecast.quantiles (a model per quantile)
+
+
+class EwmaUcbParams(_ControllerParams):
+    alpha: float = Field(gt=0, le=1)
+    k: float = Field(ge=0)
+
+
+class OracleParams(_ControllerParams):
+    pass
+
+
 class DrainParams(_Params):
     timeout_s: int = Field(ge=1)      # Kubernetes kills the pod after this long, drained or not
     settle_s: float = Field(ge=0)     # pause before checking: lets kube-proxy stop sending new connections
@@ -748,13 +963,19 @@ class DrainParams(_Params):
 
 - Same strictness as the main config: unknown keys are errors.
 - `NoParams` is the schema of a policy without settings, so it can still be checked (an empty or missing block).
+- Classes whose name starts with `_` hold the settings several policies share, so each is declared once: `_HpaParams` for the two policies that run Kubernetes' HPA, `_ControllerParams` for the three that run our own controller (`policies.py`, page 11).
+- `_ControllerParams`: `target_per_replica` has the same meaning as KEDA's, so "replicas = ceil(load / target)" can be compared directly between them: KEDA puts in the load now, our controller the forecast. There is no `scale_up_window_s`, because our controller scales up at once. `tail_s` is declared in both shared classes, so every policy that changes the replica count has one, and `replay.py` can read it without asking which kind of policy is running. (`static` has none: with a fixed count there is nothing to record after the traffic.)
+- `PredictiveParams.variant` is a plain string here; `forecast.Forecaster.load` checks it against `forecast.VARIANTS`, the one list of feature sets. `quantile` must lie strictly between 0 and 1. That it is also one of `forecast.quantiles` cannot be checked in this class, which sees only its own block; `validate_plugins` below does it, with the whole config in hand. Whether the model file exists is checked later still: loading it fails with a message saying to run `pas forecast train`.
+- `EwmaUcbParams`: `alpha` in (0, 1], where 1 means "only the newest sample counts"; `k ≥ 0`, where 0 means no safety margin.
+- `OracleParams` adds nothing to the shared settings; it exists so the oracle has its own named schema in `POLICIES`.
 - `DrainParams.timeout_s` is an integer because it becomes Kubernetes' `terminationGracePeriodSeconds`, which takes whole seconds.
 
-### Lines 67–81: `POLICIES`
+### Lines 89–104: `POLICIES`
 
 ```python
 POLICIES: dict[str, dict[str, type[_Params]]] = {
-    "autoscaler": {"static": StaticParams, "keda": KedaParams, "hpa_cpu": HpaCpuParams},
+    "autoscaler": {"static": StaticParams, "keda": KedaParams, "hpa_cpu": HpaCpuParams,
+                   "predictive": PredictiveParams, "ewma_ucb": EwmaUcbParams, "oracle": OracleParams},
     "victim_selection": {"kubernetes_default": NoParams},
     "routing": {"kube_service": NoParams},
     "request_action": {"drain": DrainParams, "abort": NoParams},
@@ -770,9 +991,9 @@ def _validate(section: str, policy: str, block: dict) -> _Params:
         raise PasError(f"{section}.params.{policy}: {problems}") from None
 ```
 
-The single list of what is implemented. Adding a policy is one schema plus one line here; the config accepts the new name everywhere at once. The empty-looking entries for `victim_selection` and `routing` are where the scale-down research will add its own choices.
+The single list of what is implemented. Adding a policy is one schema plus one line here; the config accepts the new name everywhere at once. This table only says which names and settings are valid. What an autoscaler policy *does* is in `policies.py` (`build_policy` turns the name into an object); the simulator and the cluster controller both use that object. The empty-looking entries for `victim_selection` and `routing` are where the scale-down research will add its own choices.
 
-### Lines 84–100: `params` and `validate_plugins`
+### Lines 107–127: `params` and `validate_plugins`
 
 ```python
 def params(cfg: Config, section: str) -> _Params:
@@ -786,6 +1007,10 @@ def params(cfg: Config, section: str) -> _Params:
 
 def validate_plugins(cfg: Config) -> None:
     """Every section names a known policy, and every params block belongs to one and is valid."""
+    quantile = cfg.autoscaler.params.get("predictive", {}).get("quantile")
+    if quantile is not None and quantile not in cfg.forecast.quantiles:
+        raise PasError(f"autoscaler.params.predictive.quantile={quantile} has no model: forecast.quantiles "
+                       f"are {cfg.forecast.quantiles}")
     for section, known in POLICIES.items():
         params(cfg, section)
         for name, block in getattr(cfg, section).params.items():
@@ -796,6 +1021,7 @@ def validate_plugins(cfg: Config) -> None:
 
 - `params` returns the chosen policy's settings as a typed object (`params(cfg, "autoscaler").replicas`). A missing block is treated as empty, so a policy without settings needs no `{}` in the YAML; a policy *with* required settings then fails with a clear "field required".
 - `validate_plugins` also checks blocks of policies that are *not* selected, so a typo in a block you are about to switch to is caught now, not in the next experiment.
+- The first four lines of `validate_plugins` check one thing that spans two sections of the config: the predictive policy's `quantile` must be one of `forecast.quantiles`, because `pas forecast train` fits one model per listed quantile and no others. Without this check, `quantile: 0.85` would pass every schema and fail only when a run tries to load a model file that was never written (in a benchmark: after other simulations have already run). The check runs when the config loads, whichever policy is selected, like the checks of the other unselected blocks. It reads the raw block (`params.get("predictive", {})`), so a config without a predictive block passes.
 - `_validate` turns pydantic's error into a `PasError` that names the place in the config, e.g. `request_action.params.drain: timeout_s: Input should be greater than or equal to 1`, instead of the schema class's name.
 
 ## `src/pas/util.py`

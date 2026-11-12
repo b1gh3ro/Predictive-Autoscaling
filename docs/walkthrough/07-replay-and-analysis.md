@@ -1,12 +1,14 @@
 # SLOs, traces, replay and analysis
 
-This page covers Stage 4: replaying recorded production traffic against a fixed
-number of replicas, and comparing the replays. Read it in data-flow order:
+This page covers replaying recorded production traffic against the real cluster,
+with a fixed number of replicas (Stage 4) or under an autoscaling policy, and
+comparing the replays. Read it in data-flow order:
 `slo.py` (when a request is "too slow"), `trace.py` (which requests to send, and
 when), `replay.py` (`pas replay`: send them and judge each one), `analysis.py`
 (`pas analyze`: compare finished replays), and the Stage 4 measurement script.
-The fixed-replica results are the baseline Stage 5's autoscalers must beat on
-cost versus SLO attainment.
+The fixed-replica results are the baseline any autoscaler must beat on cost
+versus SLO attainment. `trace.py` also loads whole days of the trace as arrays
+for the simulator and the forecaster (pages 11 and 12).
 
 ## `src/pas/slo.py`
 
@@ -231,7 +233,9 @@ reads back. Keep the two in step when adding a field.
 traffic) into a replay schedule: a sorted list of requests, each with a send
 time, prompt length and output length. `replay.py` sends that schedule;
 `pas trace stats` prints `describe` for a window, which is how the default
-window was chosen (NOTES.md, Stage 4, "Choosing a replay window").
+window was chosen (NOTES.md, Stage 4, "Choosing a replay window"). A second
+loader, `load_workload`, returns the same kind of schedule as numpy arrays for
+whole days at a time; the simulator and the forecaster (pages 11 and 12) use it.
 
 ### Lines 1–22: Module docstring: the trace and its transformations
 
@@ -265,7 +269,7 @@ The docstring lists every transformation; the settings live in
 of variation of ~13 is far from the Poisson arrivals of synthetic load tests,
 which is the reason to replay a real trace at all.
 
-### Lines 24–33: Imports
+### Lines 24–35: Imports
 
 ```python
 from __future__ import annotations
@@ -275,14 +279,16 @@ import math
 import random
 from dataclasses import asdict, dataclass
 
+import numpy as np
+
 from pas.config import REPO_ROOT, Config
 from pas.stats import summarize
 from pas.util import PasError
 ```
 
-Standard library only, plus the shared `summarize` for percentiles.
+The standard library and the shared `summarize` for percentiles serve the replay schedule (`load_trace`). `numpy` serves the second half of the file, `Workload`: whole days of the trace as arrays, for the simulator and the forecaster.
 
-### Lines 36–44: `TraceRequest`: one scheduled request
+### Lines 38–46: `TraceRequest`: one scheduled request
 
 ```python
 @dataclass(frozen=True)
@@ -301,7 +307,7 @@ class TraceRequest:
 - `frozen=True`: a request can't be changed after loading, so the schedule
   that was described is the schedule that was sent.
 
-### Lines 47–68: `load_trace`: open the window and filter
+### Lines 49–70: `load_trace`: open the window and filter
 
 ```python
 def load_trace(cfg: Config) -> list[TraceRequest]:
@@ -337,7 +343,7 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
   docstring lists them the other way round. The result is the same, since
   filters don't use the random generator.
 
-### Lines 69–84: `load_trace`: spread, clamp, compress, copy
+### Lines 71–86: `load_trace`: spread, clamp, compress, copy
 
 ```python
             # BurstGPT timestamps are whole seconds, so about half the requests of a window
@@ -370,7 +376,7 @@ def load_trace(cfg: Config) -> list[TraceRequest]:
   so they don't arrive at the same instant as the original.
 - The final sort is needed because jitter can move a copy past later rows.
 
-### Lines 87–111: `describe`: what the replay will look like
+### Lines 89–113: `describe`: what the replay will look like
 
 ```python
 def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
@@ -408,22 +414,129 @@ def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
 - `clamped_input` / `clamped_output` count how many requests the length limits
   changed, so a window where clamping distorts the mix is visible.
 
-## `src/pas/replay.py`
-
-**What it's for.** `pas replay` sends one trace window, open loop, to a fixed
-number of replicas, judges every request against the SLO, and saves per-request
-records plus a summary. `scripts/stage4/replay_fixed.py` calls it once per
-replica count. `replay_summary` is also reused by `analysis.py`, so a saved run
-and a re-analysed run are computed the same way.
-
-### Lines 1–16: Module docstring: what one replay does
+### Lines 116–129: `Workload`: many requests as arrays
 
 ```python
-"""Replay a trace window against a fixed number of replicas (Stage 4).
+# ---------------------------------------------------------------- whole days, as arrays (simulator, forecaster)
+
+@dataclass(frozen=True)
+class Workload:
+    """Many requests as three aligned numpy arrays, sorted by time: the simulator and the
+    forecaster handle days of traffic (millions of requests), too many for one object each."""
+
+    t: np.ndarray               # arrival time in seconds from the start of the window
+    input_tokens: np.ndarray
+    output_tokens: np.ndarray
+    duration_s: float           # length of the window (the last arrival may be earlier)
+
+    def __len__(self) -> int:
+        return len(self.t)
+```
+
+- `load_trace` above returns one Python object per request, which is right for a 20-minute replay of a few hundred requests. The simulator and the forecaster work on whole days: `forecast.train_days` is 40 days. One object per request would be slow and use a lot of memory, so `Workload` holds three numpy arrays instead: element `i` of each array belongs to request `i` ("aligned"), and the requests are sorted by arrival time.
+- With arrays, a question about all requests is one operation on a whole column (for example "how many had arrived by each scrape time", in `forecast.offline_grid`) instead of a Python loop.
+- `duration_s` is kept separately because the last request may arrive well before the window ends; rates and replica-hours must be computed over the whole window, quiet end included.
+- `__len__` makes `len(workload)` the number of requests.
+
+### Lines 132–149: `_trace_columns`: read the file once, then cache it
+
+```python
+def _trace_columns(path) -> dict[str, np.ndarray]:
+    """The whole trace file as arrays. Parsing 1.4 million CSV rows takes seconds, so the
+    result is cached next to the file (rebuilt whenever the CSV is newer than the cache)."""
+    cache = path.with_suffix(".npz")
+    if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
+        with np.load(cache) as z:
+            return dict(z)
+    ts, tokens_in, tokens_out, model = [], [], [], []
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            ts.append(float(row["Timestamp"]))
+            tokens_in.append(int(row["Request tokens"]))
+            tokens_out.append(int(row["Response tokens"]))
+            model.append(row["Model"])
+    cols = {"t": np.array(ts), "input_tokens": np.array(tokens_in), "output_tokens": np.array(tokens_out),
+            "model": np.array(model)}
+    np.savez(cache, **cols)
+    return cols
+```
+
+- Reads the *whole* trace file into four arrays (time, prompt tokens, output tokens, model name), with no filtering: the window and the filters are applied later, so one cache serves every window.
+- A cache is a saved copy of a result that is slow to compute. Parsing 1.4 million CSV rows takes seconds and a benchmark does it in every worker process, so the arrays are saved next to the CSV as `.npz` (numpy's file format for several arrays) and loaded from there next time.
+- A cache must never be staler than its source. The check is the files' modification times: the cache is used only if it is at least as new as the CSV; after a new download it is rebuilt.
+
+### Lines 152–188: `load_workload`: a window of the trace as arrays
+
+```python
+def load_workload(cfg: Config, start_s: float | None = None, duration_s: float | None = None) -> Workload:
+    """A window of the trace as arrays, with the transformations of `load_trace` in the same order.
+
+    The window defaults to the configured one; the forecaster passes whole days
+    instead. Random choices (sub-second spread, rate scaling) come from numpy's
+    generator, seeded like load_trace's, so the two functions agree on which
+    requests exist only when nothing is random (tests/test_trace.py); with
+    randomness they agree statistically, not request by request.
+    """
+    tc = cfg.trace
+    if tc.name != "burstgpt":
+        raise PasError(f"unknown trace.name {tc.name!r} (available: burstgpt)")
+    path = REPO_ROOT / tc.path
+    if not path.exists():
+        raise PasError(f"trace file missing: {path}\nrun: uv run pas fetch-trace")
+    start = tc.window_start_s if start_s is None else start_s
+    duration = tc.window_duration_s if duration_s is None else duration_s
+    cols = _trace_columns(path)
+    keep = (cols["t"] >= start) & (cols["t"] < start + duration)
+    if tc.skip_failed:
+        keep &= cols["output_tokens"] > 0
+    if tc.models:
+        keep &= np.isin(cols["model"], tc.models)
+    rng = np.random.default_rng(cfg.experiment.seed)
+    t = cols["t"][keep] - start
+    if tc.spread_within_second:
+        t = t + rng.random(len(t))
+    tokens_in = np.clip(cols["input_tokens"][keep], 1, tc.max_input_tokens)
+    tokens_out = np.clip(cols["output_tokens"][keep], 1, tc.max_output_tokens)
+    t = t / tc.time_compression
+    # rate_scale 2.4 -> every request twice, and a third copy with probability 0.4.
+    copies = math.floor(tc.rate_scale) + (rng.random(len(t)) < tc.rate_scale % 1)
+    which = np.repeat(np.arange(len(t)), copies)
+    first = np.r_[True, which[1:] != which[:-1]] if len(which) else np.zeros(0, bool)
+    t = t[which] + np.where(first, 0.0, rng.uniform(0, tc.duplicate_jitter_s, len(which)))
+    order = np.argsort(t, kind="stable")
+    return Workload(t[order], tokens_in[which][order], tokens_out[which][order], duration / tc.time_compression)
+```
+
+The same transformations as `load_trace`, in the same order, written for arrays:
+
+- **Window.** `start_s` and `duration_s` default to the configured replay window. The forecaster and the benchmark pass whole days instead (`forecast.train_days`, `forecast.test_days`), in seconds from the start of the trace.
+- **Filter.** `keep` is a boolean array, one entry per row of the file: inside the window, and (if configured) not a failed request and one of the wanted models. `cols["t"][keep]` then selects those rows. `&=` narrows `keep` with a further condition.
+- **Spread, clamp, compress.** As in `load_trace`: a random fraction of a second is added to each whole-second timestamp, lengths are limited to the configured maxima with `np.clip`, and times are divided by `time_compression`.
+- **Rate scaling.** `copies` is how many times each request appears: the whole part of `rate_scale`, plus one more with probability equal to its fractional part. `np.repeat(np.arange(n), copies)` lists each request's index that many times, so `which` maps every output row to its original request. `first` marks the first copy of each request (its index differs from the previous row's); only the later copies get a random delay of up to `duplicate_jitter_s`.
+- **Sort.** `argsort` gives the order that sorts the times; applying it to all three arrays keeps them aligned. `kind="stable"` keeps requests with equal times in their original order, as `load_trace`'s sort does.
+- **Randomness differs from `load_trace`.** Both are seeded with `experiment.seed`, but numpy's generator and Python's `random` produce different numbers, and they are drawn in a different order. So the two functions return exactly the same requests only when nothing is random (no sub-second spread, a whole-number `rate_scale`, no jitter), which `tests/test_trace.py` checks. With randomness they produce the same *kind* of traffic, not the same requests. This is acceptable because the two are not mixed: real replays use `load_trace`; the simulator and the forecaster's training both use `load_workload`.
+- `Workload` drops the per-request metadata that `TraceRequest` carries (model, log type, copy number): the simulator needs only time and lengths.
+
+## `src/pas/replay.py`
+
+**What it's for.** `pas replay` sends one trace window, open loop, to the real
+cluster under the configured autoscaling policy: a fixed number of replicas
+(`static`), one of Kubernetes' autoscalers (`keda`, `hpa_cpu`), or our own
+controller (`predictive`, `ewma_ucb`). It judges every request against the SLO
+and saves per-request records plus a summary. `scripts/stage4/replay_fixed.py`
+calls it once per replica count. `replay_summary` is also reused by
+`analysis.py`, so a saved run and a re-analysed run are computed the same way.
+
+### Lines 1–20: Module docstring: what one replay does
+
+```python
+"""Replay a trace window against the real cluster, under the configured autoscaling policy.
 
 What one replay does:
-  1. Deploy the config and scale to `autoscaler.params.static.replicas`
-     (the "static" policy: no autoscaling yet; autoscalers arrive in Stage 5).
+  1. Deploy the config. Policy static: scale to `autoscaler.params.static.replicas`.
+     Any other policy: start at `cluster.min_replicas` and switch the autoscaler on,
+     either Kubernetes' own (keda, hpa_cpu: an HPA object) or ours (predictive,
+     ewma_ucb: controller.py, a thread in this process).
   2. Wait until every replica is Ready, scraped by Prometheus, and idle.
   3. Prepare one unique prompt per trace request, of exactly its recorded
      length (before the clock starts, so it doesn't disturb the replay).
@@ -431,30 +544,58 @@ What one replay does:
      output length.
   5. Judge each request against the SLO and record which pod served it.
 
-Cost here is simple: N replicas held for the whole replay, so
-replica-seconds = N x duration. With autoscaling (Stage 5) it becomes the
-area under the "holding resources" curve.
+Cost: with a fixed count, N replicas are held for the whole replay, so
+replica-seconds = N x duration. With an autoscaler it is the area under the
+"pods that exist" curve (starting, serving and draining pods all hold their
+CPUs), read from the cluster once per second during the replay and for the
+policy's `tail_s` after it, while the autoscaler still holds extra replicas.
 """
 ```
 
-The cost note is the important design point: with a static replica count, cost
-is simply N times the duration. Stage 5 will replace it with the area under the
-[holding resources](00-index.md#concepts-explained-once-here-pages-link-back)
-curve, which also counts replicas that are starting or draining.
+- Step 1 is where the policies differ. A static run scales to its count and
+  nothing changes afterwards. Any other run starts at `cluster.min_replicas`
+  and lets an autoscaler change the count while the trace is sent. Kubernetes'
+  autoscalers are objects inside the cluster (an HPA). Ours is a thread inside
+  the `pas replay` process that decides every few seconds and runs
+  `kubectl scale` (`controller.py`, page 11).
+- The cost note is the important design point. With a fixed count, cost is N
+  times the duration. With an autoscaler the count changes, so cost is the area
+  under the curve of pods that exist over time: a pod that is starting or
+  draining serves nothing but still
+  [holds resources](00-index.md#concepts-explained-once-here-pages-link-back),
+  so it is counted. The curve is sampled by asking the cluster once per second.
+- The curve does not end with the last request. When the traffic stops, an
+  autoscaler still holds the replicas it added: Kubernetes' HPA waits out its
+  300 s scale-down window, and then the pods drain. Those replicas were bought
+  for this traffic, so the replay keeps reading the cluster for the policy's
+  `tail_s` (360 s in `configs/base.yaml`) after the last request and counts
+  that time as cost too. Without the tail, a policy that is slow to scale
+  down would look cheaper than it is, most of all in a short replay.
 
-### Lines 18–34: Imports
+### Lines 22–49: Imports
 
 ```python
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
 
 from pas.backends import get_backend
 from pas.config import Config, server_url
-from pas.deploy.ops import prepare_replicas, require_healthy
+from pas.controller import Controller, GatewayCounters
+from pas.deploy.autoscalers import HPA_POLICIES
+from pas.deploy.ops import (
+    apply_autoscaler,
+    prepare_replicas,
+    remove_autoscalers,
+    require_healthy,
+    wait_autoscaler_active,
+)
 from pas.loadgen import Planned, open_loop, step_summary, ttft_or_giveup
 from pas.plugins import params
+from pas.policies import build_policy
+from pas.profiling.reaction import Poller
 from pas.profiling.session import session_check
 from pas.prompts import PromptFactory
 from pas.results import RunDir, require_ac_power
@@ -465,23 +606,40 @@ from pas.util import PasError
 ```
 
 The replayer is glue: it reuses the load generator, prompt factory, session
-check, results folder and SLO model rather than having its own versions.
+check, results folder and SLO model rather than having its own versions. For
+autoscaled runs it also reuses the reaction profiler's `Poller` (page 6), which
+reads the HPA, the Deployment and the pods once per second in a background
+thread; `ops.apply_autoscaler` / `remove_autoscalers` for Kubernetes'
+autoscalers; and `policies.build_policy` plus `controller.Controller` for ours.
 
-### Lines 37–42: `replicas_for`: only the static policy
+### Lines 52–58: `held_replica_seconds`: cost of a changing replica count
 
 ```python
-def replicas_for(cfg: Config) -> int:
-    """The replica count to replay with. Only the static policy exists so far (autoscalers: Stage 5)."""
-    if cfg.autoscaler.policy != "static":
-        raise PasError(f"autoscaler.policy={cfg.autoscaler.policy!r}: replays support only a fixed "
-                       "replica count (policy static) so far")
-    return params(cfg, "autoscaler").replicas
+def held_replica_seconds(snapshots: list[dict], start: float, end: float) -> float:
+    """Area under the number of existing pods between two monotonic times, from once-a-second
+    snapshots (profiling.reaction.Poller): each snapshot's count holds until the next one."""
+    total = 0.0
+    for a, b in zip(snapshots, [*snapshots[1:], {"mono": end}], strict=True):
+        total += len(a["pods"]) * max(min(b["mono"], end) - max(a["mono"], start), 0.0)
+    return total
 ```
 
-Autoscaling policies are refused loudly until Stage 5 implements them, so a
-config that names one can't silently be replayed at a fixed count.
+- Each snapshot says which pods existed at one moment (`mono`, a
+  [monotonic](00-index.md#concepts-explained-once-here-pages-link-back) time).
+  The count is assumed to hold until the next snapshot, so the area is a sum of
+  rectangles: pods × seconds until the next snapshot.
+- `zip` pairs every snapshot with its successor; the last one is paired with a
+  stand-in whose time is `end`, so its count holds to the end.
+- `max(min(b, end) - max(a, start), 0)` clips each rectangle to the interval
+  `[start, end]`: snapshots taken before `start` or after `end` add nothing.
+  The caller (`replay_summary`) passes the first request's send time as
+  `start` and the end of the tail as `end`.
+- `len(a["pods"])` counts every pod in the snapshot, whether starting, ready or
+  being deleted. That is the "holding resources" definition of cost.
+- The error is at most one polling interval (1 s) per change of the count,
+  small against replays that last minutes.
 
-### Lines 45–53: `check_kv_capacity`: refuse configs that can't fit
+### Lines 61–69: `check_kv_capacity`: refuse configs that can't fit
 
 ```python
 def check_kv_capacity(cfg: Config) -> None:
@@ -501,17 +659,30 @@ def check_kv_capacity(cfg: Config) -> None:
 - Added after the first Stage 4 run, where 4 × (2048 + 512) tokens exceeded the
   8192-token cache (NOTES.md, Stage 4, 2026-10-11).
 
-### Lines 56–81: `replay_summary`: one dict per replay
+### Lines 72–113: `replay_summary`: one dict per replay
 
 ```python
-def replay_summary(records: list[dict], replicas: int, max_lag_s: float) -> dict:
-    """Everything one replay produced, in one dict: load, latency, SLO attainment, placement, cost."""
+def replay_summary(records: list[dict], replicas: int | None, max_lag_s: float,
+                   snapshots: list[dict] | None = None, tail_s: float = 0.0) -> dict:
+    """Everything one replay produced, in one dict: load, latency, SLO attainment, placement, cost.
+
+    `replicas`: the fixed count, or None for an autoscaled run, whose cost comes from `snapshots`
+    and also covers the `tail_s` seconds after the last request ended: replicas an autoscaler
+    still holds then (Kubernetes' HPA: for 300 s) are part of what the traffic cost.
+    """
     n = len(records)
     # The replay's span, from the first send until the LAST request ended, successful or not
     # (step_summary's wall_s stops at the last successful one, which suits throughput, not cost).
     ends = [r["sent_mono"] + r["e2e_s"] for r in records if r.get("e2e_s") is not None]
     makespan = (max(ends) - min(r["sent_mono"] for r in records)) if ends else 0.0
     share = (lambda key: sum(r[key] for r in records) / n) if n else (lambda key: 0.0)
+    if replicas is None:
+        first = min(r["sent_mono"] for r in records)
+        cost_window = makespan + tail_s
+        replica_seconds = held_replica_seconds(snapshots, first, first + cost_window)
+    else:
+        cost_window = makespan
+        replica_seconds = replicas * makespan
     return {
         **step_summary(records, max_lag_s),
         "replicas": replicas,
@@ -525,9 +696,12 @@ def replay_summary(records: list[dict], replicas: int, max_lag_s: float) -> dict
         # failures at their give-up time, so they can't vanish from the tail.
         "ttft_incl_failures_s": summarize(ttft_or_giveup(r) for r in records),
         "makespan_s": makespan,
-        # Static policy: N replicas are held for the whole replay. (Deploying and settling
-        # before the clock starts are not counted; they are the same for every replica count.)
-        "replica_seconds": replicas * makespan,
+        # Over the cost window: from the first send to the last request's end, plus the tail
+        # of an autoscaled run. (Deploying and settling before the clock starts are not
+        # counted; they are the same for every policy.)
+        "replica_seconds": replica_seconds,
+        "cost_window_s": cost_window,
+        "mean_replicas": replica_seconds / cost_window if cost_window else 0.0,
         "goodput_req_per_s": share("slo_ok") * n / makespan if makespan else 0.0,   # requests meeting the SLO
     }
 ```
@@ -535,15 +709,43 @@ def replay_summary(records: list[dict], replicas: int, max_lag_s: float) -> dict
 - `makespan` runs to the end of the last request of any outcome. An earlier
   version stopped at the last *successful* one, so trailing timeouts were free
   (NOTES.md, Stage 4, review fixes).
+- Cost has two cases, and each has its own `cost_window`, the stretch of time
+  the cost is counted over.
+  - Fixed count (`replicas` is a number): count × makespan. The window is the
+    makespan.
+  - Autoscaled (`replicas` is `None`): `held_replica_seconds` from the first
+    send until `tail_s` seconds after the last request ended. The window is
+    makespan + `tail_s`.
+- Why the tail: when the last request ends, an autoscaler has not yet given
+  back what it added. Kubernetes' HPA keeps its replicas for the 300 s
+  scale-down window, and draining pods still hold their CPUs after that. An
+  earlier version stopped the cost clock with the last request, so in a short
+  replay a slow scale-down cost nothing. Now the replicas held during the tail
+  count against the policy that holds them.
+- The `tail_s` argument defaults to 0, so a caller that passes none (a static
+  run, `analysis.py`) gets the makespan as before. `replay` passes the policy's
+  configured value for autoscaled runs.
+- What this means for comparisons: autoscaling policies are comparable with
+  each other, because all of them have the same `tail_s` in the config. A
+  static run's `replica_seconds` covers a shorter window than an autoscaled
+  run's, so compare those two by `mean_replicas`, or look at `cost_window_s`
+  first. `cost_window_s` is saved in the summary so nobody has to guess which
+  window a number covers.
+- `mean_replicas` is the cost divided by the cost window: the average number
+  of pods held over the time that was charged. For a static run it equals the
+  count.
+- The cost window is from the first send to the last request's end, and for
+  an autoscaled run `tail_s` longer, as the comment and the docstring say.
 - Attainment shares are over all requests, failures included.
 - `requests_per_pod` uses the pod identity each response carries; it shows
   whether the Service spread load evenly. Placement is what later scale-down
   work changes (which replica to remove).
 - `ttft_incl_failures_s` counts a failed request at its give-up time, so a
   timeout can't vanish from the tail exactly when overload is worst.
-- Goodput is requests meeting the SLO per second of makespan.
+- Goodput is requests meeting the SLO per second of makespan (not of the cost
+  window: no requests arrive during the tail).
 
-### Lines 84–99: `_print_summary`: console report
+### Lines 116–131: `_print_summary`: console report
 
 ```python
 def _print_summary(s: dict, session: dict | None) -> None:
@@ -558,21 +760,24 @@ def _print_summary(s: dict, session: dict | None) -> None:
         print(f"  TTFT, all       {fmt_summary(s['ttft_incl_failures_s'], 1000, 'ms')}  "
               f"(failures counted at give-up time; {s['timeouts']} timeouts)")
         print(f"  TPOT            {fmt_summary(s['tpot_s'], 1000, 'ms')}")
-    print(f"  cost            {s['replica_seconds']:.0f} replica-seconds; goodput {s['goodput_req_per_s']:.2f} req/s")
+    print(f"  cost            {s['replica_seconds']:.0f} replica-seconds (mean {s['mean_replicas']:.2f} replicas); goodput {s['goodput_req_per_s']:.2f} req/s")
     print(f"  per pod         {s['requests_per_pod']}")
     if s["generator_lagging"]:
         print("  WARNING: the load generator fell behind the schedule; the trace was not replayed faithfully")
 ```
 
-Prints the summary for the person watching. The generator-lag warning matters:
-if the load generator fell behind, the server saw a smoother load than the
-trace, and the run is not a faithful replay.
+Prints the summary for the person watching. The cost line shows the mean
+number of replicas next to the replica-seconds, which is the easier number to
+read for an autoscaled run. The generator-lag warning matters: if the load
+generator fell behind, the server saw a smoother load than the trace, and the
+run is not a faithful replay.
 
-### Lines 102–124: `replay`: setup and checks
+### Lines 134–168: `replay`: setup and checks
 
 ```python
 def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
-    """`pas replay`: one trace window against a fixed replica count.
+    """`pas replay`: one trace window against the cluster under the configured policy
+    (or, with target local, against the single `pas serve` replica).
 
     check=True first re-measures the profile's reference point (session check)
     and saves it with the results, so each replay records how the machine was
@@ -588,8 +793,19 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
         raise PasError("the configured trace window holds no requests; check trace.window_start_s")
     slo = SloModel.from_profile(cfg)
     check_kv_capacity(cfg)
-    if target == "cluster":
-        replicas = replicas_for(cfg)
+    policy = cfg.autoscaler.policy
+    autoscaled = target == "cluster" and policy != "static"
+    own_policy = None
+    if autoscaled:
+        replicas = None
+        if policy not in HPA_POLICIES:
+            if policy == "oracle":
+                raise PasError("autoscaler.policy=oracle needs the future: it exists only in the simulator")
+            own_policy = build_policy(cfg)   # now, so a missing forecaster stops the run before it starts
+        remove_autoscalers(cfg)     # only one thing may set the replica count
+        prepare_replicas(cfg, cfg.cluster.min_replicas)
+    elif target == "cluster":
+        replicas = params(cfg, "autoscaler").replicas
         prepare_replicas(cfg, replicas)
     else:
         replicas = 1
@@ -597,12 +813,33 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 ```
 
 - Every check that can fail runs before anything slow: AC power, trace window
-  not empty, SLO buildable, KV cache large enough. Only then are replicas
-  deployed and settled (`prepare_replicas`: Ready, scraped, idle).
-- `target` is `cluster` (Kubernetes, N replicas) or a local server from
-  `pas serve` (always one replica).
+  not empty, SLO buildable, KV cache large enough, and (below) a usable
+  policy. Only then are replicas deployed and settled (`prepare_replicas`:
+  Ready, scraped, idle).
+- `target` is `cluster` (Kubernetes) or a local server from `pas serve`
+  (always one replica, never autoscaled).
+- `autoscaled` is true on the cluster with any policy other than `static`.
+  Such a run first deletes every autoscaler object left in the cluster
+  (`remove_autoscalers`): two things setting the replica count would fight
+  each other, and a leftover HPA from a crashed run would be exactly that.
+  It then starts from `cluster.min_replicas`, so every policy begins in the
+  same state. `replicas = None` marks the run as "no fixed count" for the
+  summary.
+- For a policy our own controller runs (anything not in `HPA_POLICIES`), the
+  policy object is built here, before the cluster is touched, and kept in
+  `own_policy` for later. Two failures are caught this way:
+  - `oracle` is refused outright. It reads the true future load, which only
+    the simulator has. Before this check, an oracle replay deployed, sent the
+    whole trace with a controller whose first decision had failed, and
+    reported the error only at the end.
+  - `build_policy` loads the forecaster for `predictive`. If the model file is
+    missing (no `pas forecast train` yet) or was fitted under other settings,
+    it raises now, in the first second, not after replicas were prepared and
+    prompts made.
+- `own_policy` stays `None` for static runs and for Kubernetes' autoscalers,
+  which need no policy object in this process.
 
-### Lines 126–135: `replay`: session check and saved context
+### Lines 170–180: `replay`: session check and saved context
 
 ```python
     session = session_check(cfg, url) if check else None
@@ -614,15 +851,19 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
         out.write_json("session_check.json", session)
     print(f"replay: {window['requests']} requests over {window['replay_duration_s']:g} s "
           f"({window['mean_rate_per_s']:.2f} req/s, peak {window['peak_rate_per_s_10s']:.1f} req/s), "
-          f"{replicas} replica(s) on {target}, power={power}\nresults -> {out.path}")
+          f"{f'policy {policy}' if autoscaled else f'{replicas} replica(s)'} on {target}, power={power}\n"
+          f"results -> {out.path}")
 ```
 
 - The optional session check re-measures the profile's reference point first,
   because this laptop's speed varies ~30% between sessions (NOTES.md, Stage 3).
-  `pas analyze` uses its ratio to correct SLO attainment.
+  `pas analyze` uses its ratio to correct SLO attainment. It runs before any
+  autoscaler is switched on, so its requests cannot trigger a scale-up.
 - `slo.json` saves the exact SLO in effect; see `SloModel.from_description`.
+- The printed line names the policy for an autoscaled run and the replica
+  count otherwise.
 
-### Lines 137–142: `replay`: prompts and plan
+### Lines 182–187: `replay`: prompts and plan
 
 ```python
     print("preparing prompts of exact token lengths ...")
@@ -636,31 +877,131 @@ def replay(cfg: Config, target: str, check: bool = False) -> RunDir:
 - Prompts of exact token lengths are made before the clock starts (making them
   calls the server's tokenizer), so preparation doesn't disturb the replay.
 - Each request's trace metadata rides along as tags and ends up in its record.
+  The `input_tokens` tag is also what the arrival counter below reads.
 
-### Lines 144–156: `replay`: send, judge, save
+### Lines 189–200: `replay`: counting, judging and sending
 
 ```python
-    print("replaying ...")
+    counters = GatewayCounters()
 
     def judge_and_save(r: dict) -> None:
         # Called as each request ends: a crash mid-replay keeps everything measured so far.
+        counters.finished(r.get("completion_tokens") or 0)
         r.update(slo.judge(r["input_tokens"], r["ttft_s"], r["tpot_s"], completed=r["ok"]))
         out.append_jsonl("requests.jsonl", r)
 
-    records = asyncio.run(open_loop(url, backend, plan, timeout_s=cfg.experiment.request_timeout_s,
-                                       on_record=judge_and_save, replicas=replicas))
-    summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s)
+    def send() -> list[dict]:
+        return asyncio.run(open_loop(url, backend, plan, timeout_s=cfg.experiment.request_timeout_s,
+                                     on_record=judge_and_save, on_send=lambda p: counters.arrived(p.tags["input_tokens"]),
+                                     replicas=replicas, policy=policy))
+```
+
+- `GatewayCounters` (`controller.py`) holds four running totals: requests
+  arrived, their prompt tokens, requests completed, their output tokens. They
+  are the inputs of our controller's forecaster; requests in the system is
+  arrived minus completed. In production an API gateway or the model server
+  would export them. llama.cpp exports no request counter, so the load
+  generator, which sees every request leave and return, counts instead.
+- The two hooks of `open_loop` feed the counters: `on_send` adds an arrival
+  just before a request leaves, and `judge_and_save` (the `on_record` hook)
+  adds a completion when it ends. A failed request also counts as completed:
+  it has left the system either way, and not counting it would make the load
+  look higher forever. `completion_tokens` can be missing on a failure, hence
+  `or 0`.
+- The counters are kept for every run, also static ones, where nothing reads
+  them. That costs nothing and keeps one code path.
+- `judge_and_save` still judges and writes each record as its request
+  finishes, so a crash mid-replay keeps every record so far (one of the
+  2026-10-11 fixes).
+- `send` wraps the one call that replays the plan, so the static and the
+  autoscaled branch below share it. `open_loop` sends at the scheduled times
+  regardless of how the servers keep up
+  ([open loop](00-index.md#concepts-explained-once-here-pages-link-back)). Every
+  record is tagged with `replicas` (`None` when autoscaled) and `policy`.
+
+### Lines 202–236: `replay`: run it, static or autoscaled
+
+```python
+    if not autoscaled:
+        print("replaying ...")
+        records, snapshots = send(), None
+    else:
+        # The cluster is read once a second for the whole run: the pods that exist are the cost.
+        poller = Poller(cfg, on_snapshot=lambda snap: out.append_jsonl("timeline.jsonl", snap))
+        poller.start()
+        controller = None
+        try:
+            if policy in HPA_POLICIES:
+                out.write_json("policy.json", apply_autoscaler(cfg))
+                wait_autoscaler_active(cfg)
+                time.sleep(cfg.cluster.scrape_interval_s * 2)   # let the HPA see the idle state first
+            else:
+                controller = Controller(cfg, own_policy, counters, lambda: poller.snapshots[-1]["pods"],
+                                        on_decision=lambda d: out.append_jsonl("decisions.jsonl", d))
+                controller.start()
+            print(f"replaying under policy {policy} ...")
+            records = send()
+            tail_s = params(cfg, "autoscaler").tail_s
+            print(f"requests done; recording the autoscaler for {tail_s:g} s more (what it still holds is cost) ...")
+            time.sleep(tail_s)
+        finally:
+            try:
+                if controller:
+                    controller.stop()        # raises the error that ended its loop, if one did
+            finally:                         # either way, leave no autoscaler and no thread behind
+                remove_autoscalers(cfg)
+                poller.stop()
+        snapshots = poller.snapshots
+    summary = replay_summary(records, replicas, cfg.experiment.max_generator_lag_s, snapshots,
+                             params(cfg, "autoscaler").tail_s if autoscaled else 0.0)
     out.write_json("summary.json", summary)
     _print_summary(summary, session)
     return out
 ```
 
-- `judge_and_save` runs as each request finishes, so a crash mid-replay keeps
-  every record so far (one of the 2026-10-11 fixes).
-- `open_loop` sends at the scheduled times regardless of how the servers keep
-  up ([open loop](00-index.md#concepts-explained-once-here-pages-link-back)).
-- The summary is computed from the records afterwards; `pas analyze` can
-  recompute it the same way.
+- **Static:** just send. No snapshots are needed, because the count is fixed.
+- **Autoscaled:** the `Poller` starts first and appends a snapshot of the HPA,
+  the Deployment and the pods to `timeline.jsonl` once per second. These
+  snapshots are the cost record, and for our controller also its view of the
+  pods.
+- **Kubernetes' autoscalers** (`HPA_POLICIES`: `keda`, `hpa_cpu`): the
+  ScaledObject or HPA is applied and saved as `policy.json`, so the results say
+  exactly what object ran. `wait_autoscaler_active` blocks until the HPA can
+  read its metric; then two scrape intervals pass so that it sees the idle
+  state before load arrives. From there Kubernetes does the scaling by itself.
+- **Our controller** (the other policies): `own_policy` is the policy object
+  built during setup, the same class the simulator runs. `Controller` gets it,
+  the counters and a function returning the pods of the newest snapshot, and
+  writes every decision to `decisions.jsonl`. `controller.start()` begins its
+  background thread; the replay itself runs in the main thread.
+- **The tail.** When `send()` returns, every request has ended, but the
+  autoscaler is left running and the poller keeps taking snapshots for
+  `tail_s` more seconds (`time.sleep(tail_s)`; the printed line says why the
+  run seems to hang). During that time the autoscaler scales down at its own
+  pace, and what it still holds is recorded in `timeline.jsonl`. The autoscaler
+  must stay switched on for the tail: removing it first would freeze the
+  replica count and measure nothing. `params(cfg, "autoscaler").tail_s` works
+  for every autoscaling policy, because both shared settings classes in
+  `plugins.py` declare it.
+- **`try` / `finally`** guarantees the clean-up also when the replay fails or
+  is interrupted: the controller stops, autoscaler objects are removed, the
+  poller stops. Otherwise a crashed run would leave an HPA scaling the cluster
+  during the next experiment.
+- **The inner `try` / `finally`.** `controller.stop()` re-raises an error that
+  ended the controller's thread early. A background thread cannot interrupt
+  the main one, so such an error shows only here, after the trace was sent
+  (and the tail waited out) with the replica count frozen where the controller
+  died. In an earlier version that error, raised inside the outer `finally`,
+  skipped the two clean-up lines after it, leaving the poller's thread
+  running. Now those two lines sit in their own `finally`, so they run whether
+  `controller.stop()` raises or not; the error then continues upward and no
+  summary is written (`requests.jsonl` and `timeline.jsonl` are already on
+  disk).
+- Nothing scales the cluster back down at the end: the replica count stays
+  where the policy left it, and the next run's `prepare_replicas` sets its own.
+- The summary is computed from the records (and snapshots) afterwards. An
+  autoscaled run passes its `tail_s`, so the cost covers the tail that was
+  just recorded; a static run passes 0.
 
 ## `src/pas/analysis.py`
 
@@ -736,7 +1077,7 @@ SURFACE, INK, INK_2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
 Fixed colors for all charts, chosen to stay distinguishable for colour-blind
 readers; the table carries every value as text as well.
 
-### Lines 46–58: `load_run`: one replay folder
+### Lines 46–61: `load_run`: one replay folder
 
 ```python
 def load_run(path: Path) -> dict:
@@ -744,6 +1085,9 @@ def load_run(path: Path) -> dict:
     if not (path / "requests.jsonl").exists():
         raise PasError(f"{path} is not a replay results folder (no requests.jsonl)")
     session = path / "session_check.json"
+    if json.loads((path / "summary.json").read_text()).get("replicas") is None:
+        raise PasError(f"{path} is an autoscaled replay: `pas analyze` compares fixed replica counts; "
+                       "use scripts/stage6/summarize_real.py")
     return {
         "name": path.name,
         "config": yaml.safe_load((path / "config.yaml").read_text()),
@@ -754,11 +1098,17 @@ def load_run(path: Path) -> dict:
     }
 ```
 
+- An autoscaled replay is refused. Its `summary.json` has `"replicas": null`
+  (see `replay_summary`), and everything below groups runs by their fixed
+  replica count and recomputes cost as count × makespan, which has no meaning
+  for a count that changed during the run. A clear error with the name of the
+  script that does handle such runs (`scripts/stage6/summarize_real.py`,
+  page 12) is better than a table with wrong numbers.
 - `slo` is rebuilt from the run's own `slo.json`, not from today's config.
 - The session check is optional (`pas replay` without `--session-check`
   writes none); later code treats a missing one as "not adjusted".
 
-### Lines 61–66: `_attainment`: re-judge every request
+### Lines 64–69: `_attainment`: re-judge every request
 
 ```python
 def _attainment(records: list[dict], slo: SloModel, ttft_scale: float = 1.0) -> float:
@@ -772,7 +1122,7 @@ def _attainment(records: list[dict], slo: SloModel, ttft_scale: float = 1.0) -> 
 Re-judges from the raw TTFT and TPOT, so attainment can be recomputed under a
 different `ttft_scale` without re-running anything.
 
-### Lines 69–98: `run_row`: one row per run
+### Lines 72–101: `run_row`: one row per run
 
 ```python
 def run_row(run: dict, max_lag_s: float) -> dict:
@@ -816,7 +1166,7 @@ def run_row(run: dict, max_lag_s: float) -> dict:
   pod instead would miss a pod that served nothing, since such a pod never
   appears in `requests_per_pod`.
 
-### Lines 101–104: `_mean`: average what exists
+### Lines 104–107: `_mean`: average what exists
 
 ```python
 def _mean(values) -> float | None:
@@ -828,7 +1178,7 @@ def _mean(values) -> float | None:
 Skips `None` (not measured) and NaN, so a run without a session check doesn't
 turn a group's mean into nothing.
 
-### Lines 107–125: `by_setting`: group by replica count
+### Lines 110–128: `by_setting`: group by replica count
 
 ```python
 def by_setting(rows: list[dict], key: str = "replicas") -> list[dict]:
@@ -857,7 +1207,7 @@ def by_setting(rows: list[dict], key: str = "replicas") -> list[dict]:
   much the machine drifted (CLAUDE.md: report spread, not just a mean).
 - `key` is a parameter so later experiments can group by another setting.
 
-### Lines 128–139: `_style`: shared chart look
+### Lines 131–142: `_style`: shared chart look
 
 ```python
 def _style(ax, title: str, xlabel: str, ylabel: str) -> None:
@@ -876,7 +1226,7 @@ def _style(ax, title: str, xlabel: str, ylabel: str) -> None:
 
 Cosmetic: same background, grid and muted axes on every chart.
 
-### Lines 142–159: `plot`: setup
+### Lines 145–162: `plot`: setup
 
 ```python
 def plot(runs: list[dict], rows: list[dict], out_dir: Path) -> list[Path]:
@@ -903,7 +1253,7 @@ def plot(runs: list[dict], rows: list[dict], out_dir: Path) -> list[Path]:
   the rest of `pas` loads fast and works without a display.
 - `new_chart` and `save` keep the three charts consistent.
 
-### Lines 161–173: Chart 1: attainment per replica count
+### Lines 164–176: Chart 1: attainment per replica count
 
 ```python
     # 1. SLO attainment per replica count, one dot per run.
@@ -924,7 +1274,7 @@ def plot(runs: list[dict], rows: list[dict], out_dir: Path) -> list[Path]:
 One dot per run, labelled with the group mean: repeats are visible as separate
 dots rather than averaged away.
 
-### Lines 175–185: Chart 2: cost vs attainment
+### Lines 178–188: Chart 2: cost vs attainment
 
 ```python
     # 2. Cost vs SLO attainment: what each replica count buys.
@@ -945,7 +1295,7 @@ runs of one count overlap, so the count label is placed once, at their mean. An
 autoscaler's runs will later go on the same axes; a good one sits above and to
 the left of the static points.
 
-### Lines 187–206: Chart 3: TTFT distribution
+### Lines 190–209: Chart 3: TTFT distribution
 
 ```python
     # 3. TTFT distribution per replica count, failures counted at their give-up time.
@@ -974,7 +1324,7 @@ the left of the static points.
   their give-up time.
 - Log scale on TTFT because the values span from sub-second to timeouts.
 
-### Lines 209–226: `_fmt` and `table`: the markdown table
+### Lines 212–229: `_fmt` and `table`: the markdown table
 
 ```python
 def _fmt(v, pct: bool = False) -> str:
@@ -1000,7 +1350,7 @@ def table(rows: list[dict]) -> str:
 `_fmt` shows missing values as `-`; `table` builds the same columns for the
 console and the README. The table is the accessible form of the charts.
 
-### Lines 229–250: `analyze`: the command
+### Lines 232–253: `analyze`: the command
 
 ```python
 def analyze(cfg: Config, paths: list[Path]) -> Path:

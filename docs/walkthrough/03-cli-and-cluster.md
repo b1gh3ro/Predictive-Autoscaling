@@ -205,7 +205,7 @@ def cmd_smoke(cfg: Config, args) -> None:
 - `smoke` reads `/metrics` straight from the server, not through Prometheus, so it does not suffer the
   scrape lag described in NOTES.md ("Prometheus lag").
 
-### Lines 146–194: Cluster, profiling, trace, replay, analysis commands
+### Lines 146–188: Cluster, profiling, trace and replay commands
 
 ```python
 # ---------------------------------------------------------------- cluster, measurements, analysis
@@ -251,6 +251,40 @@ def cmd_replay(cfg: Config, args) -> None:
     from pas.replay import replay
 
     replay(cfg, args.target, check=args.session_check)
+```
+
+- Each function imports its module inside the function (the comment says why). They only translate
+  arguments; the real work is in `deploy/cluster.py` (below) and the measurement pages.
+- `cmd_cluster` uses `getattr` so the action name is the function name: `up`, `status`, `down`.
+- `cmd_profile` picks one of three measurements: `startup` and `capacity` (Stage 3), and `reaction` (Stage 5: how fast Kubernetes' autoscalers add and remove replicas, `profiling/reaction.py`).
+- `cmd_replay` replays the trace window under whatever `autoscaler.policy` the config names: a fixed count, one of Kubernetes' autoscalers, or our controller (`replay.py`, page 7).
+
+### Lines 191–219: Forecast, simulation, report and analysis commands
+
+```python
+def cmd_forecast(cfg: Config, args) -> None:
+    from pas import forecast
+    from pas.results import RunDir
+
+    out = RunDir(cfg, "forecast")
+    print(f"fitting forecasters on trace days {cfg.forecast.train_days}, scoring on days {cfg.forecast.test_days} ...")
+    out.write_json("report.json", forecast.train(cfg))
+    print(f"report -> {out.path}")
+
+
+def cmd_sim(cfg: Config, args) -> None:
+    from pas.sim import bench
+
+    if args.action == "run":
+        bench.run(cfg)
+    else:
+        bench.benchmark(cfg, args.config, args.set)
+
+
+def cmd_report(cfg: Config, args) -> None:
+    from pas.sim.report import report
+
+    report(Path(args.benchmark), Path(args.forecast) if args.forecast else None)
 
 
 def cmd_analyze(cfg: Config, args) -> None:
@@ -258,12 +292,15 @@ def cmd_analyze(cfg: Config, args) -> None:
 
     analyze(cfg, [Path(p) for p in args.runs])
 ```
-- Each function imports its module inside the function (the comment says why). They only translate
-  arguments; the real work is in `deploy/cluster.py` (below) and the measurement pages.
-- `cmd_cluster` uses `getattr` so the action name is the function name: `up`, `status`, `down`.
-- `cmd_profile` picks one of three measurements: `startup` and `capacity` (Stage 3), and `reaction` (Stage 5: how fast Kubernetes' autoscalers add and remove replicas, `profiling/reaction.py`).
 
-### Lines 197–238: The argument parser
+These commands touch neither Docker nor the cluster: they work on the trace file and on results folders.
+
+- `pas forecast train` fits the load forecasters on `forecast.train_days` and scores them on `forecast.test_days` (`forecast.train`, page 12). The fitted models go to `forecast.models_dir`; the scores go to `report.json` in a results folder of kind `forecast`. Creating a `RunDir` first means the folder also holds the resolved config and code version, like every measurement, so one can tell later which settings produced a set of models.
+- `pas sim run` simulates the one policy the config names; `pas sim benchmark` simulates every family of `sim.benchmark` across its grid (`sim/bench.py`, page 12). The benchmark is handed the raw `-c` files and `--set` expressions (`args.config`, `args.set`) and not only `cfg`: each simulation runs in a separate worker process that builds its own config from those same overrides plus the settings of its grid point, through `load_config`, so every grid point is validated like a config typed by hand.
+- `pas report FOLDER` prints the cost of each family at equal SLO attainment and writes the table and charts into the benchmark's folder (`sim/report.py`, page 12). With `--forecast FOLDER` it adds a chart of the forecasters' errors from that folder's `report.json`. `cfg` is not used: a report describes finished results, whose own config is saved with them. That includes which family is drawn as what: each family's `role` is set in `sim.benchmark` in `configs/base.yaml`, the benchmark writes it into every row of its results, and the report reads it from there. So this command passes no family names, and renaming a family in the config cannot break the charts.
+- `pas analyze` is the counterpart for real replays (`analysis.py`, page 7).
+
+### Lines 222–270: The argument parser
 
 ```python
 # ---------------------------------------------------------------- argument parsing
@@ -302,22 +339,34 @@ def _parser() -> argparse.ArgumentParser:
             "or how fast Kubernetes' autoscalers react", ("what", "which measurement", ["startup", "capacity", "reaction"]))
     command("trace", cmd_trace, "describe the configured trace window (rate, burstiness, lengths)",
             ("action", "what to do", ["stats"]))
-    command("replay", cmd_replay, "replay the trace window against the configured replica count").add_argument(
+    command("replay", cmd_replay, "replay the trace window under the configured autoscaling policy").add_argument(
         "--session-check", action="store_true",
         help="first re-measure the profile's reference point and save it with the results (~2 min)")
+    command("forecast", cmd_forecast, "fit the load forecasters on the training days and score them on held-out days",
+            ("action", "what to do", ["train"]))
+    command("sim", cmd_sim, "SIMULATE the configured policy, or the whole benchmark, on the held-out days of the trace",
+            ("action", "what to do", ["run", "benchmark"]))
+    rp = command("report", cmd_report, "equal-SLO cost table and charts from a `pas sim benchmark` results folder")
+    rp.add_argument("benchmark", help="results folder of `pas sim benchmark`")
+    rp.add_argument("--forecast", help="results folder of `pas forecast train` (adds the forecast-error chart)")
     command("analyze", cmd_analyze, "tables and charts comparing finished replays").add_argument(
         "runs", nargs="+", help="replay results folders, e.g. results/*_replay_stage4")
     return p
 ```
+
 - `common` holds the flags every command accepts, attached through `parents=[common]`. `-c` and `--set`
   feed `load_config`, the same override system experiment scripts use. `--target` is accepted
   everywhere but only read by `smoke`, `profile capacity` and `replay`.
 - `command()` registers one subcommand and stores its function in `fn`; `main` then calls `args.fn`
   without a lookup table.
+- `forecast` and `sim` are grouped commands like `cluster`: a required word after the command name picks the action. `forecast` has only `train` today; the action word leaves room for others without changing how the command is typed.
+- `report` takes the benchmark's results folder as a positional argument and the forecast folder as an optional flag, because the report can be made without it.
+- The help text of `sim` says SIMULATE in capitals, following the project rule that simulated results are always labelled as such.
+- The help text of `replay` says "under the configured autoscaling policy": a fixed replica count is one such policy (`static`), next to Kubernetes' autoscalers and our controller.
 - The flag defaults here (`--timeout 120`, the smoke prompt, `--max-tokens 64`) are command-line
   conveniences, not experiment settings, so they are not in `configs/base.yaml`.
 
-### Lines 241–263: `main`: one place that turns expected failures into one-line errors
+### Lines 273–295: `main`: one place that turns expected failures into one-line errors
 
 ```python
 def main(argv: list[str] | None = None) -> int:

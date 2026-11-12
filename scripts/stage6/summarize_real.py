@@ -10,8 +10,11 @@ from pathlib import Path
 
 import yaml
 
-from pas.analysis import INK, SERIES, SURFACE, _style
+from pas.analysis import INK, INK_2, SURFACE, _style
 from pas.config import REPO_ROOT
+from pas.sim.report import COLORS
+
+ROLE = {"keda": "keda", "predictive": "ours", "ewma_ucb": "ewma", "hpa_cpu": "cpu"}   # policy -> chart role (its color)
 
 if len(sys.argv) < 2:
     sys.exit(__doc__)
@@ -49,7 +52,8 @@ fig, ax = plt.subplots(figsize=(7, 4.2), facecolor=SURFACE)
 shown = {}
 for r in runs:
     shown.setdefault(r["policy"], r)          # the first run of each policy
-for (policy, r), color in zip(shown.items(), SERIES, strict=False):
+for policy, r in shown.items():
+    color = COLORS.get(ROLE.get(policy), INK_2)      # the same color as in the simulated charts
     snaps = [json.loads(line) for line in (r["path"] / "timeline.jsonl").read_text().splitlines()]
     first = min(json.loads(line)["sent_mono"] for line in (r["path"] / "requests.jsonl").read_text().splitlines())
     ax.step([(s["mono"] - first) / 60 for s in snaps], [len(s["pods"]) for s in snaps], where="post",

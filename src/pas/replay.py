@@ -103,8 +103,9 @@ def replay_summary(records: list[dict], replicas: int | None, max_lag_s: float,
         # failures at their give-up time, so they can't vanish from the tail.
         "ttft_incl_failures_s": summarize(ttft_or_giveup(r) for r in records),
         "makespan_s": makespan,
-        # From the first send to the last request's end. (Deploying and settling before the
-        # clock starts are not counted; they are the same for every policy.)
+        # Over the cost window: from the first send to the last request's end, plus the tail
+        # of an autoscaled run. (Deploying and settling before the clock starts are not
+        # counted; they are the same for every policy.)
         "replica_seconds": replica_seconds,
         "cost_window_s": cost_window,
         "mean_replicas": replica_seconds / cost_window if cost_window else 0.0,

@@ -471,11 +471,12 @@ def same_shape(arrivals: list[float], prompts: list[str], max_tokens: int) -> li
 - The count rule exists because duration-sized steps all got exactly 23 arrivals instead of 30 (NOTES.md, Stage 3).
 - `Planned` gives each request its own prompt, length and tags, as a trace needs; `same_shape` is the capacity-profiling case.
 
-### Lines 126–160: Open loop
+### Lines 126–164: Open loop
 
 ```python
 async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], *, timeout_s: float,
-                    on_record: Callable[[dict], None] | None = None, **tags) -> list[dict]:
+                    on_record: Callable[[dict], None] | None = None,
+                    on_send: Callable[[Planned], None] | None = None, **tags) -> list[dict]:
     """Send each planned request at its time (seconds from now), regardless of how the server is doing.
 
     `lag_s` records how late each request actually left compared with its
@@ -484,7 +485,8 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], 
 
     `on_record` is called with each record as soon as its request ends, so a
     caller can write it to disk immediately: a crash 19 minutes into a replay
-    then keeps 19 minutes of data. Any unexpected error inside one request
+    then keeps 19 minutes of data. `on_send` is called just before each
+    request leaves (the autoscaling controller counts arrivals with it). Any unexpected error inside one request
     becomes a failed record for that request instead of ending the whole run.
     """
     t0 = time.monotonic()
@@ -493,6 +495,8 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], 
     async def one(client: httpx.AsyncClient, p: Planned) -> None:
         sent = now()
         lag = sent.mono - t0 - p.offset
+        if on_send:
+            on_send(p)
         try:
             res = await stream_completion(client, url, backend, p.prompt, p.max_tokens)
         except Exception as e:   # deliberately broad: one bad request must not lose the others
@@ -513,9 +517,11 @@ async def open_loop(url: str, backend: ModelServerBackend, plan: list[Planned], 
 
 - Each request starts as its own task and the scheduler moves on without waiting: a slow server builds a queue instead of slowing the sender.
 - The broad `except` records a failure with its time so far (`e2e_s`), which `ttft_or_giveup` relies on.
+- `on_send` and `on_record` are *hooks*: optional functions the caller passes in, called at fixed moments. `on_send(p)` runs just before a request leaves, `on_record(rec)` as soon as it has ended, successfully or not. Together they mark the two moments a request enters and leaves the system. `replay.py` uses the pair to keep the counters the autoscaling controller reads (requests arrived and their prompt tokens; requests completed and their output tokens), because llama.cpp exports no request counter of its own. The load generator stands where an API gateway would in production. With hooks, `open_loop` itself knows nothing about controllers, and the profilers that pass neither hook are unaffected.
+- Both hooks run inside the event loop, between requests, so they must be quick: a slow hook would delay the next sends and show up as `lag_s`.
 - For scale-down research: requests cut off by a removed replica appear as failed records with partial timing, the data needed to count work lost to an abort.
 
-### Lines 163–191: Summary of one step
+### Lines 167–195: Summary of one step
 
 ```python
 def step_summary(records: list[dict], max_lag_s: float) -> dict:
@@ -553,7 +559,7 @@ def step_summary(records: list[dict], max_lag_s: float) -> dict:
 - Duration runs from the first send to the last *successful* end; failures that end later don't stretch it. The replayer measures cost separately (`makespan_s`).
 - Closed-loop records have no `lag_s`, so `lag` is `{"n": 0}` and `generator_lagging` is false.
 
-### Lines 194–220: Compact step and printed line
+### Lines 198–224: Compact step and printed line
 
 ```python
 def compact_step(step: dict, min_requests: int) -> dict:

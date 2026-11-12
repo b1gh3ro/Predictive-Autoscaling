@@ -57,8 +57,11 @@ def test_an_autoscaled_replay_costs_its_pod_seconds(record):
     assert tail["replica_seconds"] == pytest.approx(8.0 + 2 + 2 * 2) and tail["cost_window_s"] == pytest.approx(7.0)
 
 
-def test_oracle_is_refused_on_the_cluster():
+def test_oracle_is_refused_on_the_cluster(monkeypatch):
     cfg = load_config(sets=["autoscaler.policy=oracle", "experiment.require_ac_power=false"])
+    monkeypatch.setattr("pas.replay.load_trace", lambda cfg: [object()])     # no trace file or profile needed
+    monkeypatch.setattr("pas.replay.SloModel.from_profile", lambda cfg: None)
+    monkeypatch.setattr("pas.replay.check_kv_capacity", lambda cfg: None)
     with pytest.raises(PasError, match="only in the simulator"):
         replay(cfg, "cluster")
 

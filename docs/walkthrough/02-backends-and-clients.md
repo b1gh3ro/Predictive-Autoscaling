@@ -862,9 +862,9 @@ class Prometheus:
 
 ## `src/pas/interfaces.py`
 
-**What it's for.** The four decisions an elastic serving system makes, as abstract interfaces: how many replicas, which replica to remove, where to route, and what to do with requests on a removed replica. Nothing implements them yet (today the choices are Kubernetes behaviours selected in config, registered in `plugins.py`). They exist now because the later research plugs in here, and the design rule must hold from the start.
+**What it's for.** The four decisions an elastic serving system makes, as abstract interfaces: how many replicas, which replica to remove, where to route, and what to do with requests on a removed replica. The first, `AutoscalingPolicy`, is implemented in `policies.py` (page 11). The other three have no implementations yet (the choices are Kubernetes behaviours selected in config, registered in `plugins.py`). They exist now because the later research plugs in here, and the design rule must hold from the start.
 
-### Lines 1–36: docstring and imports
+### Lines 1–38: docstring and imports
 
 ```python
 """Pluggable control-plane interfaces.
@@ -876,19 +876,21 @@ These four interfaces are where the later architectural work plugs in:
   Router             - which replica gets a new request?             (k8s Service, least-loaded, prefix-aware)
   RequestAction      - what happens to requests on a removed replica? (drain now; replay / migrate later)
 
-DESIGN RULE (important for months 5+): every policy is a pure function of an
-`Observation` snapshot. It never calls Kubernetes, Prometheus or a simulator
-itself. Two "environments" build Observations and apply decisions: the real
-cluster driver and the discrete-event simulator (after Stage 5). That is how the
+DESIGN RULE (important for months 5+): a policy decides from `Observation`
+snapshots only (it may remember earlier ones). It never calls Kubernetes,
+Prometheus or a simulator itself. Two "environments" build Observations and
+apply decisions: the real cluster driver and the discrete-event simulator. That is how the
 SAME policy code runs in both. If a policy needs a new signal (for example
 per-request remaining tokens), add it to Observation and fill it in both
 environments. Do not reach around the interface.
 
-STATUS: these interfaces have no implementations yet. Today the policies
-are the Kubernetes behaviours selected in config (registry: plugins.py):
-static replica count, the ReplicaSet's own victim choice, the Service's
-routing, and drain (preStop hook) or abort on scale-down. Implementations
-of these interfaces arrive with the autoscalers (Stage 5) and the simulator.
+STATUS: AutoscalingPolicy is implemented (src/pas/policies.py) and runs in
+both environments: the simulator (sim/engine.py) and the real cluster
+(controller.py). The other three still have only Kubernetes' behaviours,
+selected in config (registry: plugins.py): the ReplicaSet's own victim
+choice, the Service's routing, and drain (preStop hook) or abort on
+scale-down. The simulator imitates the victim choice and drain; it routes
+to the least-loaded replica (sim/engine.py says why).
 
 Why the victim selector and request action are separate interfaces even
 though only defaults exist: the field map suggests the biggest recoverable
@@ -905,12 +907,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 ```
 
-The docstring is the design document; the key points:
+What to take from it:
 
-- **Policies are pure functions of an `Observation`.** A policy never calls Kubernetes or Prometheus. The environment (the real cluster driver, or the planned Phase 3 simulator) builds the snapshot and applies the decision, so the *same* policy code runs on the cluster and in the simulator. A new signal is added to `Observation` and filled in by both environments.
+- **Policies decide from an `Observation` only.** A policy never calls Kubernetes or Prometheus. An *environment* builds the snapshot and applies the decision. There are two: the discrete-event simulator (`sim/engine.py`) and the controller on the real cluster (`controller.py`). So the *same* policy object runs in both, and a result from the simulator is about the code that would run on a cluster. A new signal is added to `Observation` and filled in by both environments.
+- "It may remember earlier ones": the implemented policies keep memory between calls (recent recommendations, a smoothed load level), so a policy is not a pure function of one snapshot. The rule is about where its information comes from: a policy reads nothing except the `Observation`s it is handed and changes nothing except its own memory.
+- **Status.** Only the autoscaling decision has our own implementations. Victim choice, routing and the request action on the real cluster are still Kubernetes' behaviours; the simulator imitates two of them (it removes replicas in Kubernetes' order and drains them). Routing is the exception: the simulator sends each request to the ready replica with the fewest requests, as an LLM gateway would, while a Kubernetes Service picks a pod per connection and spreads load less evenly. The same router serves every simulated policy, so none is favoured, but it is one more way the simulator differs from the laptop cluster.
 - **Victim selection and request action are separate on purpose.** The working hypothesis is that much recoverable waste is scale-down lag: replicas pinned by long requests. Picking the replica with the least remaining work, or replaying or migrating its requests, changes only these hooks, not the autoscaler.
 
-### Lines 39–42: replica phases and in-flight requests
+### Lines 41–44: replica phases and in-flight requests
 
 ```python
 class ReplicaPhase(StrEnum):
@@ -923,7 +927,7 @@ class ReplicaPhase(StrEnum):
 - `frozen=True` makes snapshots immutable, so a policy cannot change the state it was given.
 - `target_output_tokens` is known in replay and simulation but not in production; a policy that uses it is an oracle unless it models the uncertainty.
 
-### Lines 45–82: `ReplicaState` and `Observation`
+### Lines 47–84: `ReplicaState` and `Observation`
 
 ```python
 @dataclass(frozen=True)
@@ -968,12 +972,14 @@ class Observation:
 
 - Per replica: phase, timestamps (cost starts at `created_s`, usefulness at `ready_s`), load, and its in-flight requests. That is what a victim selector needs to estimate remaining work.
 - `kv_usage` is optional because llama.cpp does not expose it (see `Metric`).
-- `extra` allows trying a signal before committing it to the schema.
+- `extra` allows trying a signal before committing it to the schema. The implemented policies read most of their inputs from it: `in_system` (requests running + queued, as of the last scrape), `scrape_s` (when that scrape was, so a policy can tell a new sample from a repeated one), `counters` (requests arrived and completed, prompt and output tokens so far: the forecaster's inputs), `utilization` (per ready replica, for the CPU HPA; simulator only) and `future_peak` (the true peak load ahead; simulator only, for the oracle). The first three are filled in by both environments.
 
-### Lines 85–100: scaling, victim and routing policies
+### Lines 87–104: scaling, victim and routing policies
 
 ```python
 class AutoscalingPolicy(ABC):
+    period_s: float = 15.0   # how often the environment asks (Kubernetes' HPA: every 15 s)
+
     @abstractmethod
     def desired_replicas(self, obs: Observation) -> int:
         """Return the target replica count. The environment applies the actuation delays."""
@@ -991,9 +997,10 @@ class Router(ABC):
         """Choose a replica id for a new request."""
 ```
 
-Each is one method from a snapshot to a decision. `desired_replicas` returns only a target; the environment adds the real delays (startup, drain), so a policy cannot pretend scaling is instant.
+- Each is one method from a snapshot to a decision. `desired_replicas` returns only a target; the environment adds the real delays (startup, drain), so a policy cannot pretend scaling is instant.
+- `period_s` is how often the environment should call `desired_replicas`. It is a class attribute with a default of 15 s, the sync period of Kubernetes' HPA; a policy that decides at another pace sets its own value (our controller policies use `control_period_s`, 5 s). The pace belongs to the policy because it is part of what is being compared: a policy asked three times as often reacts sooner. Both environments read it: the simulator schedules its next "policy decides" event `period_s` later, and the cluster controller sleeps that long between decisions. On the cluster `period_s` must equal `cluster.scrape_interval_s` (`Controller` refuses anything else): there each decision reads the counters afresh, so one decision is one metric sample, and the forecasters count their history in samples one scrape interval apart.
 
-### Lines 103–120: request actions
+### Lines 107–124: request actions
 
 ```python
 class RequestActionKind(StrEnum):

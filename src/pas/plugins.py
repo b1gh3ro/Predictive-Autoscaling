@@ -47,7 +47,7 @@ class _HpaParams(_Params):
     """Settings shared by the policies that run Kubernetes' HPA."""
     scale_up_window_s: int = Field(ge=0, le=3600)     # HPA behavior.scaleUp.stabilizationWindowSeconds
     scale_down_window_s: int = Field(ge=0, le=3600)   # HPA behavior.scaleDown.stabilizationWindowSeconds
-    tail_s: float = Field(ge=0)                       # recording continues this long after the replay
+    tail_s: float = Field(ge=0)                       # recording (and cost) continue this long after a replay
 
 
 class KedaParams(_HpaParams):

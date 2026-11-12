@@ -19,6 +19,9 @@ changing code, `docs/ONBOARDING.md`.
 | 8 | [08-scripts.md](08-scripts.md) | `scripts/stage2/`, `scripts/docs_sync.py` |
 | 9 | [09-tests-setup-and-cluster.md](09-tests-setup-and-cluster.md) | tests of config, backend, manifests, ops, autoscalers and the reaction profiler, CLI, the drain hook, this walkthrough |
 | 10 | [10-tests-measurement.md](10-tests-measurement.md) | tests of load generation, results, profilers, SLO, trace, replay, analysis |
+| 11 | [11-simulator-and-policies.md](11-simulator-and-policies.md) | `sim/engine.py`, `policies.py`, `controller.py` |
+| 12 | [12-forecast-and-benchmark.md](12-forecast-and-benchmark.md) | `forecast.py`, `sim/bench.py`, `sim/report.py`, `scripts/sim/`, `scripts/stage6/` |
+| 13 | [13-tests-simulation.md](13-tests-simulation.md) | tests of the simulator, policies, forecaster, benchmark report, controller |
 
 (`src/pas/` is left out of paths in the table.)
 
@@ -34,10 +37,23 @@ changing code, `docs/ONBOARDING.md`.
      ├─ profile startup|capacity|reaction ► profiling/ ──► results/<run>/ and profiles/<hw>/<model>.yaml
      │                           (reaction applies KEDA/HPA objects from autoscalers.py via ops.py)
      ├─ trace / replay ────────► trace.py ─► replay.py ─► loadgen.py ─► model servers
-     └─ analyze ───────────────► analysis.py: finished replays ─► table and charts
+     │                           (replay runs under autoscaler.policy: a fixed count, Kubernetes'
+     │                           HPA objects from autoscalers.py, or our controller.py thread)
+     ├─ analyze ───────────────► analysis.py: finished replays ─► table and charts
+     ├─ forecast train ────────► forecast.py: fit on trace days, score on held-out days
+     │                           ─► data/forecasters/ (models) and results/<run>/report.json
+     ├─ sim run|benchmark ─────► sim/bench.py ─► sim/engine.py: the trace against SIMULATED replicas
+     │                           ─► results/<run>/ (summary or runs.jsonl, replica timelines)
+     └─ report ────────────────► sim/report.py: a benchmark folder ─► equal-SLO cost table and charts
 
     Experiments drive the cluster through deploy/ops.py (prepare_replicas, measurement_session).
     Prometheus scrapes every replica's /metrics; prom.py reads it back.
+
+    One set of policy objects, two environments that call them:
+
+    policies.py (build_policy) ─┬─► sim/engine.py   simulated replicas, simulated time (pas sim)
+                                └─► controller.py   real pods via kubectl scale (pas replay)
+    The predictive policy gets its forecast from forecast.py in both.
 
 ## One home per fact
 
@@ -53,6 +69,10 @@ changing code, `docs/ONBOARDING.md`.
 | Running a shell command / waiting | `util.run` / `util.wait_until` | everything |
 | What "meets the SLO" means | `slo.SloModel.judge` (one request); `capacity._meets_slo` (one load step, by its p95) | replay and analysis; capacity verdicts |
 | One step's throughput and latency | `loadgen.step_summary` | profilers, session check, replay |
+| The autoscaling policies' logic | `policies.py` (`build_policy`) | the simulator (`sim/engine.py`) and the cluster controller (`controller.py`) |
+| The forecaster's feature formulas | `forecast._columns` | training (`forecast.features`) and the running controller (`Forecaster.observe_and_predict`) |
+| The simulated replica's speed | `sim.replica` in `configs/base.yaml` (formulas: `config.ReplicaModelCfg`) | the simulator, the forecaster's training data and features |
+| The benchmark's families, grids and chart roles | `sim.benchmark` in `configs/base.yaml` (each family's `role` is saved in every row of `runs.jsonl`) | `pas sim benchmark`; `pas report` (reads the roles from the rows; role colors: `sim/report.COLORS`) |
 
 ## Concepts (explained once here; pages link back)
 
