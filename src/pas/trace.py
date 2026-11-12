@@ -28,6 +28,8 @@ import math
 import random
 from dataclasses import asdict, dataclass
 
+import numpy as np
+
 from pas.config import REPO_ROOT, Config
 from pas.stats import summarize
 from pas.util import PasError
@@ -109,3 +111,78 @@ def describe(cfg: Config, requests: list[TraceRequest]) -> dict:
         "clamped_input": sum(r.input_tokens == cfg.trace.max_input_tokens for r in requests),
         "clamped_output": sum(r.output_tokens == cfg.trace.max_output_tokens for r in requests),
     }
+
+
+# ---------------------------------------------------------------- whole days, as arrays (simulator, forecaster)
+
+@dataclass(frozen=True)
+class Workload:
+    """Many requests as three aligned numpy arrays, sorted by time: the simulator and the
+    forecaster handle days of traffic (millions of requests), too many for one object each."""
+
+    t: np.ndarray               # arrival time in seconds from the start of the window
+    input_tokens: np.ndarray
+    output_tokens: np.ndarray
+    duration_s: float           # length of the window (the last arrival may be earlier)
+
+    def __len__(self) -> int:
+        return len(self.t)
+
+
+def _trace_columns(path) -> dict[str, np.ndarray]:
+    """The whole trace file as arrays. Parsing 1.4 million CSV rows takes seconds, so the
+    result is cached next to the file (rebuilt whenever the CSV is newer than the cache)."""
+    cache = path.with_suffix(".npz")
+    if cache.exists() and cache.stat().st_mtime >= path.stat().st_mtime:
+        with np.load(cache) as z:
+            return dict(z)
+    ts, tokens_in, tokens_out, model = [], [], [], []
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            ts.append(float(row["Timestamp"]))
+            tokens_in.append(int(row["Request tokens"]))
+            tokens_out.append(int(row["Response tokens"]))
+            model.append(row["Model"])
+    cols = {"t": np.array(ts), "input_tokens": np.array(tokens_in), "output_tokens": np.array(tokens_out),
+            "model": np.array(model)}
+    np.savez(cache, **cols)
+    return cols
+
+
+def load_workload(cfg: Config, start_s: float | None = None, duration_s: float | None = None) -> Workload:
+    """A window of the trace as arrays, with the transformations of `load_trace` in the same order.
+
+    The window defaults to the configured one; the forecaster passes whole days
+    instead. Random choices (sub-second spread, rate scaling) come from numpy's
+    generator, seeded like load_trace's, so the two functions agree on which
+    requests exist only when nothing is random (tests/test_trace.py); with
+    randomness they agree statistically, not request by request.
+    """
+    tc = cfg.trace
+    if tc.name != "burstgpt":
+        raise PasError(f"unknown trace.name {tc.name!r} (available: burstgpt)")
+    path = REPO_ROOT / tc.path
+    if not path.exists():
+        raise PasError(f"trace file missing: {path}\nrun: uv run pas fetch-trace")
+    start = tc.window_start_s if start_s is None else start_s
+    duration = tc.window_duration_s if duration_s is None else duration_s
+    cols = _trace_columns(path)
+    keep = (cols["t"] >= start) & (cols["t"] < start + duration)
+    if tc.skip_failed:
+        keep &= cols["output_tokens"] > 0
+    if tc.models:
+        keep &= np.isin(cols["model"], tc.models)
+    rng = np.random.default_rng(cfg.experiment.seed)
+    t = cols["t"][keep] - start
+    if tc.spread_within_second:
+        t = t + rng.random(len(t))
+    tokens_in = np.clip(cols["input_tokens"][keep], 1, tc.max_input_tokens)
+    tokens_out = np.clip(cols["output_tokens"][keep], 1, tc.max_output_tokens)
+    t = t / tc.time_compression
+    # rate_scale 2.4 -> every request twice, and a third copy with probability 0.4.
+    copies = math.floor(tc.rate_scale) + (rng.random(len(t)) < tc.rate_scale % 1)
+    which = np.repeat(np.arange(len(t)), copies)
+    first = np.r_[True, which[1:] != which[:-1]] if len(which) else np.zeros(0, bool)
+    t = t[which] + np.where(first, 0.0, rng.uniform(0, tc.duplicate_jitter_s, len(which)))
+    order = np.argsort(t, kind="stable")
+    return Workload(t[order], tokens_in[which][order], tokens_out[which][order], duration / tc.time_compression)

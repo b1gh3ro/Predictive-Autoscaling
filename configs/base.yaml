@@ -156,6 +156,61 @@ profiling:                      # `pas profile startup|capacity` (Stage 3), `pas
   # between sessions but only 2-5% within one (NOTES.md, Stage 3).
   session_tolerance: 0.10
 
+forecast:                       # the load forecaster of the predictive controller (src/pas/forecast.py)
+  # What is forecast: the PEAK number of requests in the system during the next horizon_s.
+  # horizon = how long a scale-up takes to help (replica startup + metric and decision delay):
+  # capacity for a burst must be ordered that long before the burst.
+  horizon_s: 60
+  # Trailing windows (seconds) the features are computed over; multiples of cluster.scrape_interval_s.
+  windows_s: [5, 15, 30, 60, 120, 300, 900]
+  # Days of the trace (0-based, end exclusive). Models are fitted on train_days and judged on
+  # test_days, which they have never seen: a forecast is only as good as its held-out error.
+  train_days: [0, 40]
+  test_days: [47, 61]
+  quantiles: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]   # one model per quantile
+  idle_keep_fraction: 0.1       # training keeps this share of fully idle moments (nights dominate otherwise)
+  # Gradient-boosted trees (scikit-learn HistGradientBoostingRegressor, quantile loss).
+  max_iter: 200
+  learning_rate: 0.1
+  max_leaf_nodes: 31
+  models_dir: data/forecasters  # fitted models (gitignored; rebuilt by `pas forecast train`)
+
+sim:                            # discrete-event simulator (`pas sim ...`). Its results are SIMULATED, always labelled so
+  hpa_sync_s: 15                # Kubernetes' HPA decides once per sync period (measured: Stage 5)
+  utilization_window_s: 15      # metrics-server's CPU resolution: the CPU HPA sees an average this old
+  # `pas sim benchmark`: every family below is simulated on forecast.test_days once per
+  # combination of its grid values (overrides of that policy's autoscaler.params). Each family
+  # then gets its own cost-vs-SLO curve, so policies are compared at their best settings, not
+  # at one arbitrary setting each.
+  workers: 12                   # simulations run in parallel processes
+  max_replicas: 64              # the simulated fleet's limit (cluster.max_replicas is the laptop's: 4)
+  benchmark:
+    - {name: "static", policy: static, grid: {replicas: [1, 2, 3, 4, 6, 8, 12]}}
+    - {name: "CPU HPA", policy: hpa_cpu, grid: {target_utilization_pct: [30, 50, 70, 90]}}
+    - {name: "KEDA (300 s scale-down window)", policy: keda, grid: {target_per_replica: [0.5, 1, 1.5, 2, 3]}}
+    - {name: "KEDA (60 s scale-down window)", policy: keda,
+       grid: {target_per_replica: [0.5, 1, 1.5, 2, 3], scale_down_window_s: [60]}}
+    - {name: "EWMA-UCB", policy: ewma_ucb, grid: {k: [0, 1, 2, 4, 8]}}
+    - {name: "predictive (rate)", policy: predictive,
+       grid: {variant: [rate], quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}}
+    - {name: "predictive (rate + length)", policy: predictive,
+       grid: {variant: [rate_length], quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}}
+    - {name: "oracle", policy: oracle, grid: {target_per_replica: [1.5, 2, 3, 4]}}
+  # One simulated replica. Its SPEED is fitted to this laptop's measured capacity profile
+  # (profiles/laptop-cpu; NOTES.md, Stage 3): idle TTFT 0.11 s + 4.5 ms per prompt token, 22 ms
+  # per output token alone, ~46 ms with 4 running. What differs from the laptop, on purpose:
+  # every simulated replica has its own hardware (laptop replicas share one CPU: Stage 4), and
+  # startup_s is GPU-like, ASSUMED from the literature (the laptop's own is 2.3 s).
+  replica:
+    startup_s: 50
+    startup_jitter_s: 5
+    slots: 4
+    prefill_base_s: 0.11
+    prefill_s_per_token: 0.0045
+    tpot_s: 0.022
+    batch_slowdown: 0.37        # each extra running request slows all of them by this fraction
+    utilization_one_request: 0.62   # CPU utilization with one request running (measured: Stage 5)
+
 # Pluggable policies (src/pas/plugins.py). Each section: `policy` picks one, and
 # `params` holds one settings block per policy, so switching policy needs no other edit.
 
@@ -164,8 +219,11 @@ autoscaler:                     # how many replicas (bounds: cluster.min_replica
   # keda:    Kubernetes' HPA fed by KEDA with requests in the system (running + queued) per replica
   # hpa_cpu: Kubernetes' HPA on CPU utilization (the naive baseline: CPU reads ~60% with one
   #          request and ~100% when full, so it can't tell "busy" from "overloaded"; NOTES.md, Stage 5)
-  # Planned: ewma_ucb (Stage 6). Both HPA policies run Kubernetes' real controller: its 15 s sync,
-  # 10% tolerance and stabilization windows are part of what is measured.
+  # predictive: OUR controller: forecast the peak load one startup time ahead, provision for it now
+  # ewma_ucb:   a forecaster without training (smoothed level + trend + k x spread), same controller
+  # oracle:     the predictive controller with a perfect forecast (simulator only: an upper bound)
+  # On the cluster both HPA policies run Kubernetes' real controller (15 s sync, 10% tolerance,
+  # stabilization windows); the simulator runs our re-implementation of it (src/pas/policies.py).
   policy: static
   params:
     static:
@@ -180,6 +238,25 @@ autoscaler:                     # how many replicas (bounds: cluster.min_replica
       scale_up_window_s: 0
       scale_down_window_s: 300
       tail_s: 360
+    predictive:
+      variant: rate_length      # which trained forecaster: rate (request-rate features) or rate_length (+ sequence lengths)
+      quantile: 0.9             # provision for this quantile of the forecast peak: the cost/latency knob
+      target_per_replica: 3     # requests in the system one replica should hold (as for keda)
+      scale_down_window_s: 60   # remove a replica only if no forecast of the last N s needed it
+      control_period_s: 5       # how often the controller decides (Kubernetes' HPA: every 15 s)
+      tail_s: 120
+    ewma_ucb:
+      alpha: 0.3                # smoothing of level, trend and spread per sample (1 = no memory)
+      k: 2.0                    # provision for level + trend x horizon + k x spread: the cost/latency knob
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 120
+    oracle:
+      target_per_replica: 3
+      scale_down_window_s: 60
+      control_period_s: 5
+      tail_s: 120
 
 victim_selection:               # which replica to remove on scale-down
   policy: kubernetes_default    # Kubernetes' own choice; ours come with the scale-down research

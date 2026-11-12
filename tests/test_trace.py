@@ -65,3 +65,16 @@ def test_describe_handles_copies_past_the_window_end(burstgpt):
     cfg = burstgpt([(99, "ChatGPT", 100, 10)], window_start_s=0, window_duration_s=100,
                    rate_scale=3, duplicate_jitter_s=30)   # copies may land up to 30 s after the end
     assert describe(cfg, load_trace(cfg))["requests"] == 3
+
+
+def test_workload_arrays_match_load_trace_when_nothing_is_random(burstgpt, monkeypatch):
+    from pas.trace import load_workload
+
+    cfg = burstgpt(ROWS, window_start_s=10, window_duration_s=40, max_input_tokens=2048, max_output_tokens=512,
+                   time_compression=2, rate_scale=2, duplicate_jitter_s=0)
+    reqs, w = load_trace(cfg), load_workload(cfg)
+    assert w.t.tolist() == [r.t for r in reqs] and w.duration_s == 20
+    assert w.input_tokens.tolist() == [r.input_tokens for r in reqs]
+    assert w.output_tokens.tolist() == [r.output_tokens for r in reqs]
+    whole_day = load_workload(cfg, 0, 100)               # an explicit window overrides the configured one
+    assert len(whole_day) == 2 * 5 and whole_day.duration_s == 50

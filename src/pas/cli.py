@@ -188,6 +188,36 @@ def cmd_replay(cfg: Config, args) -> None:
     replay(cfg, args.target, check=args.session_check)
 
 
+def cmd_forecast(cfg: Config, args) -> None:
+    from pas import forecast
+    from pas.results import RunDir
+
+    out = RunDir(cfg, "forecast")
+    print(f"fitting forecasters on trace days {cfg.forecast.train_days}, scoring on days {cfg.forecast.test_days} ...")
+    out.write_json("report.json", forecast.train(cfg))
+    print(f"report -> {out.path}")
+
+
+def cmd_sim(cfg: Config, args) -> None:
+    from pas.sim import bench
+
+    if args.action == "run":
+        bench.run(cfg)
+    else:
+        bench.benchmark(cfg, args.config, args.set)
+
+
+# The benchmark families the report's charts show, by role (names as in sim.benchmark).
+REPORT_FAMILIES = {"cpu": "CPU HPA", "keda": "KEDA (300 s scale-down window)", "ewma": "EWMA-UCB",
+                   "ours": "predictive (rate + length)", "ours_rate": "predictive (rate)"}
+
+
+def cmd_report(cfg: Config, args) -> None:
+    from pas.sim.report import report
+
+    report(Path(args.benchmark), Path(args.forecast) if args.forecast else None, REPORT_FAMILIES)
+
+
 def cmd_analyze(cfg: Config, args) -> None:
     from pas.analysis import analyze
 
@@ -233,6 +263,13 @@ def _parser() -> argparse.ArgumentParser:
     command("replay", cmd_replay, "replay the trace window against the configured replica count").add_argument(
         "--session-check", action="store_true",
         help="first re-measure the profile's reference point and save it with the results (~2 min)")
+    command("forecast", cmd_forecast, "fit the load forecasters on the training days and score them on held-out days",
+            ("action", "what to do", ["train"]))
+    command("sim", cmd_sim, "SIMULATE the configured policy, or the whole benchmark, on the held-out days of the trace",
+            ("action", "what to do", ["run", "benchmark"]))
+    rp = command("report", cmd_report, "equal-SLO cost table and charts from a `pas sim benchmark` results folder")
+    rp.add_argument("benchmark", help="results folder of `pas sim benchmark`")
+    rp.add_argument("--forecast", help="results folder of `pas forecast train` (adds the forecast-error chart)")
     command("analyze", cmd_analyze, "tables and charts comparing finished replays").add_argument(
         "runs", nargs="+", help="replay results folders, e.g. results/*_replay_stage4")
     return p

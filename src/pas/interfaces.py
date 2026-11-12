@@ -15,11 +15,12 @@ SAME policy code runs in both. If a policy needs a new signal (for example
 per-request remaining tokens), add it to Observation and fill it in both
 environments. Do not reach around the interface.
 
-STATUS: these interfaces have no implementations yet. Today the policies
-are the Kubernetes behaviours selected in config (registry: plugins.py):
-static replica count, the ReplicaSet's own victim choice, the Service's
-routing, and drain (preStop hook) or abort on scale-down. Implementations
-of these interfaces arrive with the autoscalers (Stage 5) and the simulator.
+STATUS: AutoscalingPolicy is implemented (src/pas/policies.py) and runs in
+both environments: the simulator (sim/engine.py) and the real cluster
+(controller.py). The other three still have only Kubernetes' behaviours,
+selected in config (registry: plugins.py): the ReplicaSet's own victim
+choice, the Service's routing, and drain (preStop hook) or abort on
+scale-down; the simulator imitates those.
 
 Why the victim selector and request action are separate interfaces even
 though only defaults exist: the field map suggests the biggest recoverable
@@ -83,6 +84,8 @@ class Observation:
 
 
 class AutoscalingPolicy(ABC):
+    period_s: float = 15.0   # how often the environment asks (Kubernetes' HPA: every 15 s)
+
     @abstractmethod
     def desired_replicas(self, obs: Observation) -> int:
         """Return the target replica count. The environment applies the actuation delays."""

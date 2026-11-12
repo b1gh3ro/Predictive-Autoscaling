@@ -176,6 +176,55 @@ class ProfilingCfg(_Strict):
     session_tolerance: float = Field(gt=0)
 
 
+class ForecastCfg(_Strict):
+    horizon_s: int = Field(ge=1)
+    windows_s: list[int] = Field(min_length=1)
+    train_days: tuple[int, int]
+    test_days: tuple[int, int]
+    quantiles: list[float] = Field(min_length=1)
+    idle_keep_fraction: float = Field(gt=0, le=1)
+    max_iter: int = Field(ge=1)
+    learning_rate: float = Field(gt=0)
+    max_leaf_nodes: int = Field(ge=2)
+    models_dir: str
+
+
+class ReplicaModelCfg(_Strict):
+    """How fast one simulated replica is. All running requests share the replica:
+    with b of them running, each progresses 1 / slowdown(b) as fast as it would alone."""
+
+    startup_s: float = Field(ge=0)            # replica created -> able to serve
+    startup_jitter_s: float = Field(ge=0)     # each startup is startup_s +- up to this much
+    slots: int = Field(ge=1)                  # most requests running at once; more wait in a queue
+    prefill_base_s: float = Field(ge=0)       # time to the first token, alone: base + per_token x prompt tokens
+    prefill_s_per_token: float = Field(ge=0)
+    tpot_s: float = Field(gt=0)               # time per output token, alone
+    batch_slowdown: float = Field(ge=0)
+    utilization_one_request: float = Field(gt=0, le=1)
+
+    def slowdown(self, running: int) -> float:
+        return 1 + self.batch_slowdown * (running - 1) if running > 1 else 1.0
+
+    def utilization(self, running: int) -> float:
+        """CPU/GPU utilization with `running` requests: rises steeply with the first, then saturates."""
+        return 1 - (1 - self.utilization_one_request) ** running
+
+
+class BenchmarkFamilyCfg(_Strict):
+    name: str                          # label in tables and charts
+    policy: str
+    grid: dict[str, list[Any]]         # policy setting -> values to try (all combinations)
+
+
+class SimCfg(_Strict):
+    workers: int = Field(ge=1)
+    max_replicas: int = Field(ge=1)
+    benchmark: list[BenchmarkFamilyCfg]
+    hpa_sync_s: float = Field(gt=0)
+    utilization_window_s: float = Field(gt=0)
+    replica: ReplicaModelCfg
+
+
 class PluginCfg(_Strict):
     """Selects one implementation of a pluggable interface; params holds one block per policy.
 
@@ -195,6 +244,8 @@ class Config(_Strict):
     trace: TraceCfg
     slo: SloCfg
     profiling: ProfilingCfg
+    forecast: ForecastCfg
+    sim: SimCfg
     autoscaler: PluginCfg
     victim_selection: PluginCfg
     routing: PluginCfg
