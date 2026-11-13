@@ -1534,7 +1534,7 @@ docstring is explicit about what this shows: that the controller works end to
 end on Kubernetes. It does not measure savings, because the laptop's replicas
 share one CPU.
 
-### Lines 1–30: docstring
+### Lines 1–32: docstring
 
 ```python
 """Real cluster: the predictive controller against KEDA on the same trace window, in one session.
@@ -1549,8 +1549,10 @@ comparison is the simulated benchmark (`pas sim benchmark`).
 Settings that differ from configs/base.yaml (SETS), and why:
   2 threads per replica      replicas then add some capacity (see above)
   emulated 50 s startup      the GPU-like startup the forecaster's horizon assumes
-  35% of the trace's rate    a load one replica cannot carry but four can
-  prompts capped at 1024     a 2048-token prompt alone takes ~17 s to prefill at 2 threads
+  20% of the trace's rate    a load one replica cannot carry but four can (35% and 40% overloaded
+                             even four: two calibration runs, NOTES.md)
+  prompts capped at 512,     shorter requests, so the window still holds ~120 of them at that load
+  outputs at 256             (a 2048-token prompt alone takes ~17 s to prefill at 2 threads)
   TPOT limit 150 ms          the 100 ms limit was set for 4-thread replicas
 
 The forecaster is the one fitted for the simulated benchmark (full trace rate,
@@ -1578,7 +1580,7 @@ Usage (cluster up):  uv run python scripts/stage6/compare_real.py
   more than one replica.
 - **The forecaster is not refitted for these settings.** It was trained on
   the full trace rate and on the speed of a 4-thread replica; here the rate
-  is 35% of that and replicas have 2 threads. Some of its features turn
+  is 20% of that and replicas have 2 threads. Some of its features turn
   arrivals into expected load using the replica's speed, so on these slower
   replicas they understate the load. The docstring states this instead of
   hiding it: a forecaster used outside the conditions it was fitted for is
@@ -1595,7 +1597,7 @@ Usage (cluster up):  uv run python scripts/stage6/compare_real.py
   a steady drift cancels out. Each run also records a
   [session check](00-index.md#concepts-explained-once-here-pages-link-back).
 
-### Lines 32–39: imports and settings
+### Lines 34–41: imports and settings
 
 ```python
 from pas.config import load_config
@@ -1603,8 +1605,8 @@ from pas.deploy.ops import measurement_session
 from pas.replay import replay
 
 SETS = ["experiment.name=stage6", "backend.params.threads=2", "hardware.cpus_per_replica=2",
-        "cluster.emulated_startup_delay_s=50", "trace.rate_scale=0.35", "trace.max_input_tokens=1024",
-        "slo.tpot_ms=150"]
+        "cluster.emulated_startup_delay_s=50", "trace.rate_scale=0.2", "trace.max_input_tokens=512",
+        "trace.max_output_tokens=256", "slo.tpot_ms=150"]
 ORDER = ["keda", "predictive", "predictive", "keda"]
 ```
 
@@ -1613,7 +1615,7 @@ ORDER = ["keda", "predictive", "predictive", "keda"]
 results folders' names, which is how the summary script's usage line finds
 them.
 
-### Lines 41–44: four replays in one session
+### Lines 43–46: four replays in one session
 
 ```python
 with measurement_session():
