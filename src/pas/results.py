@@ -54,16 +54,21 @@ class RunDir:
 def power_source() -> str:
     """'ac', 'battery' or 'unknown'.
 
-    On WSL2 the battery belongs to Windows, so ask Windows (Win32_Battery:
-    BatteryStatus 1 = discharging, 2 = on AC). On plain Linux, read
-    /sys/class/power_supply. A desktop or server without a battery is 'ac'.
+    On WSL2 the battery belongs to Windows, so ask Windows whether mains power
+    is connected (the battery driver's PowerOnline). Win32_Battery.BatteryStatus,
+    asked before 2026-11-13, said "on AC" for half an hour while the battery
+    drained from 48% to 40%, and a measurement ran throttled (NOTES.md, Stage 6).
+    On plain Linux, read /sys/class/power_supply. A desktop or server without a
+    battery is 'ac'.
     """
     if shutil.which("powershell.exe"):
-        out = run(["powershell.exe", "-NoProfile", "-Command", "(Get-CimInstance Win32_Battery).BatteryStatus"],
-                  echo=False, capture=True, check=False).stdout.strip()
-        if out == "":
+        out = run(["powershell.exe", "-NoProfile", "-Command",
+                   "(Get-CimInstance -Namespace root\\wmi -ClassName BatteryStatus).PowerOnline"],
+                  echo=False, capture=True, check=False).stdout.split()
+        if not out:
             return "ac"   # no battery reported
-        return {"1": "battery", "2": "ac"}.get(out, "unknown")
+        # One line per battery: on mains if any says True.
+        return "ac" if "True" in out else "battery" if "False" in out else "unknown"
     supplies = list(Path("/sys/class/power_supply").glob("*/online"))
     if not supplies:
         return "ac"

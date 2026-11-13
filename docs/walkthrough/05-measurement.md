@@ -73,22 +73,27 @@ class RunDir:
 - `config.yaml` and `environment.json` are written before measuring, so even a run that crashes early says what it was.
 - `append_jsonl` reopens the file per line, so a crash loses at most the request in progress.
 
-### Lines 54–82: Power source, and refusing battery runs
+### Lines 54–87: Power source, and refusing battery runs
 
 ```python
 def power_source() -> str:
     """'ac', 'battery' or 'unknown'.
 
-    On WSL2 the battery belongs to Windows, so ask Windows (Win32_Battery:
-    BatteryStatus 1 = discharging, 2 = on AC). On plain Linux, read
-    /sys/class/power_supply. A desktop or server without a battery is 'ac'.
+    On WSL2 the battery belongs to Windows, so ask Windows whether mains power
+    is connected (the battery driver's PowerOnline). Win32_Battery.BatteryStatus,
+    asked before 2026-11-13, said "on AC" for half an hour while the battery
+    drained from 48% to 40%, and a measurement ran throttled (NOTES.md, Stage 6).
+    On plain Linux, read /sys/class/power_supply. A desktop or server without a
+    battery is 'ac'.
     """
     if shutil.which("powershell.exe"):
-        out = run(["powershell.exe", "-NoProfile", "-Command", "(Get-CimInstance Win32_Battery).BatteryStatus"],
-                  echo=False, capture=True, check=False).stdout.strip()
-        if out == "":
+        out = run(["powershell.exe", "-NoProfile", "-Command",
+                   "(Get-CimInstance -Namespace root\\wmi -ClassName BatteryStatus).PowerOnline"],
+                  echo=False, capture=True, check=False).stdout.split()
+        if not out:
             return "ac"   # no battery reported
-        return {"1": "battery", "2": "ac"}.get(out, "unknown")
+        # One line per battery: on mains if any says True.
+        return "ac" if "True" in out else "battery" if "False" in out else "unknown"
     supplies = list(Path("/sys/class/power_supply").glob("*/online"))
     if not supplies:
         return "ac"
@@ -107,9 +112,9 @@ def require_ac_power(cfg: Config) -> str:
     return source
 ```
 
-On battery the laptop throttles its CPU: TTFT was 3x and TPOT 1.5x worse (NOTES.md, 2026-10-04). So battery runs are refused by default and the power source is always recorded. On WSL2 only Windows sees the battery, hence `powershell.exe`. `unknown` only warns, so machines we can't read aren't blocked.
+On battery the laptop throttles its CPU: TTFT was 3x and TPOT 1.5x worse (NOTES.md, 2026-10-04). So battery runs are refused by default and the power source is always recorded. On WSL2 only Windows sees the battery, hence `powershell.exe`. It asks the battery driver whether mains power is connected (`PowerOnline`, one line per battery). The more common `Win32_Battery.BatteryStatus` is not used any more: on 2026-11-13 it reported "on AC" for half an hour while the battery drained, and a two-hour measurement started throttled and had to be thrown away. `unknown` only warns, so machines we can't read aren't blocked.
 
-### Lines 85–99: Model file hash, cached
+### Lines 90–104: Model file hash, cached
 
 ```python
 def file_sha256(path: Path) -> str:
@@ -131,7 +136,7 @@ def file_sha256(path: Path) -> str:
 
 The hash proves which exact weights were measured. Hashing 500 MB takes seconds, so the digest is cached next to the model, valid while size and modification time are unchanged.
 
-### Lines 102–126: Code state: which code produced this run
+### Lines 107–131: Code state: which code produced this run
 
 ```python
 def _git(*args: str) -> str:
@@ -164,7 +169,7 @@ def code_state() -> dict:
 - `functools.cache` runs git once per process. Python loads a program's code when it starts, so a script running for hours keeps executing that code even if files are edited or commits made meanwhile. Asking git again for each results folder would record code the process isn't running.
 - `git_dirty` counts only changes under `CODE_PATHS` (untracked files included). Edits to NOTES.md, docs or the committed profile file can't change a measurement, so they don't mark a run unreproducible. Each `git status --porcelain -z` entry is `XY path` (two status letters, a space, the path), ended by a NUL byte; with `-z` paths are never quoted. `_git` removes only trailing newlines: a plain edit shows as ` M path`, and `strip()` would eat that leading space, shift the path by one character and miss the change (a bug found while writing this walkthrough).
 
-### Lines 129–153: Environment snapshot
+### Lines 134–158: Environment snapshot
 
 ```python
 def environment_snapshot(cfg: Config, power: str | None = None) -> dict:

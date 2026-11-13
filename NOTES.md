@@ -748,3 +748,9 @@ with prompts up to 512 (on battery), four replicas were overloaded for the whole
 so both policies sat at the maximum. The comparison uses 20% of the rate, prompts <= 512, outputs <= 256.
 In the 35% calibration run (AC) the controller scaled the real Deployment from 1 to 4 pods within about a
 minute of the first requests and all 106 requests completed.
+
+**2026-11-13: a power check that lied.** `Win32_Battery.BatteryStatus` reported 2 ("on AC") while the
+laptop was unplugged: the charge fell from 48% to 40% in the 30 minutes of the first comparison run. That
+run (KEDA; 46% attainment, 68% of the reference throughput in its session check) was discarded and the
+batch restarted. `results.power_source` now asks the battery driver (`root\wmi` `BatteryStatus.PowerOnline`),
+which matched reality when checked (charging, 5 W charge rate).
