@@ -19,6 +19,8 @@ learned, and what surprised us. Numbers are single runs unless a spread is given
 12. SIMULATED: the saving grows with replica startup time (9% at 10 s, 19% at 50 s, 28% at 120 s, at 97% attainment), and sequence-length features add little over request-rate features on this trace (6% fewer replica-hours at 99% attainment, 1% at 98%) (Stage 6).
 13. The forecaster is calibrated on days it never saw: its 0.9-quantile forecast covers the true peak of the next minute 92% of the time; "the load stays as now", the reactive assumption, covers it 13% of the time (Stage 6).
 14. With 2 threads per replica instead of 4, four laptop replicas give 2.1x one replica's throughput (1.3x with 4 threads; 2.5-2.8x with 1 thread, but then a replica is too slow to meet the TPOT target) (Stage 6, quick check).
+15. **On the real laptop cluster the predictive controller works but does not save: 16% more replicas than KEDA (1.99 vs 1.72) for the same SLO attainment within run-to-run spread (78.9% vs 77.0%; 2 runs each).** It had a second replica ready 49 s earlier (87 s vs 136 s). Misses were mostly per-token speed, i.e. replicas contending for one CPU, which more replicas cannot fix (Stage 6).
+16. `Win32_Battery.BatteryStatus` can report "on AC" while the battery drains; the power check now asks the battery driver (Stage 6).
 
 ## Environment
 
@@ -754,3 +756,29 @@ laptop was unplugged: the charge fell from 48% to 40% in the 30 minutes of the f
 run (KEDA; 46% attainment, 68% of the reference throughput in its session check) was discarded and the
 batch restarted. `results.power_source` now asks the battery driver (`root\wmi` `BatteryStatus.PowerOnline`),
 which matched reality when checked (charging, 5 W charge rate).
+
+### 2026-11-13: real cluster, KEDA vs predictive (results/20261113-02..03_replay_stage6; docs/figures/real/)
+`scripts/stage6/compare_real.py`: AC (checked with the new power check), ABBA order, session check each,
+default trace window at 20% rate (128 requests, 0.11 req/s mean, peak 0.5), prompts <= 512, outputs <= 256,
+2 threads per replica, emulated 50 s startup, TPOT limit 150 ms, cost over makespan + 360 s tail.
+
+| run | policy | ok | SLO attainment | TTFT p50 / p95 / p99 (s) | replica-seconds | mean replicas | machine |
+|---|---|---|---|---|---|---|---|
+| 1 | keda | 128/128 | 79.7% | 3.9 / 7.1 / 9.9 | 2523 | 1.64 | 76% |
+| 2 | predictive | 128/128 | 79.7% | 3.8 / 6.7 / 11.1 | 2973 | 1.93 | 76% |
+| 3 | predictive | 128/128 | 78.1% | 4.0 / 9.5 / 14.9 | 3146 | 2.04 | 74% |
+| 4 | keda | 128/128 | 74.2% | 4.1 / 9.4 / 13.8 | 2768 | 1.80 | 72% |
+
+- **No saving on the laptop: the predictive controller held 16% more replicas (1.99 vs 1.72) for an
+  attainment difference (78.9% vs 77.0%) inside the spread of KEDA's own two runs (5.5 points).** The
+  machine slowed 76% -> 72% over the session, which the ABBA order spreads over both policies.
+- Misses are mostly TPOT (22, 23, 24, 30 requests) not TTFT (4, 3, 5, 8): contention between replicas
+  sharing the CPU, which more replicas do not relieve (4 replicas = 2.1x one).
+- The machinery behaves as designed: second replica ready 87 s after the first request (both predictive
+  runs) vs 136 s (both KEDA runs); peak 4 pods (predictive) vs 2 and 3 (KEDA); at the end of the window
+  KEDA holds its second pod ~3 minutes longer.
+- This contradicts the simulated saving only in appearance: the simulator's replicas do not share
+  hardware. It does show that the saving depends on extra replicas actually adding capacity, and that a
+  forecaster fitted for one setup (full rate, 4-thread speed) should not be expected to transfer.
+- The "machine" column is the session check against the 4-thread profile; 2-thread replicas are expected
+  below 100%. Only its drift within the session matters here.

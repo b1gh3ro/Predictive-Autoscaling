@@ -12,7 +12,8 @@ cost-latency analysis. The benchmark is **simulated** (replica speed measured
 on this laptop, 50 s startup assumed): 14–19% fewer replica-hours than KEDA at
 the same SLO attainment. The controller also runs on the real kind cluster
 (`pas replay --set autoscaler.policy=predictive`); there the numbers are
-"machinery only", because laptop replicas share one CPU. Slides:
+"machinery only", because laptop replicas share one CPU: measured there, it
+used 16% more replicas than KEDA for the same SLO attainment. Slides:
 https://claude.ai/artifact/Myd5nHzbfHKm9eLmLBRQjY (source in `data/deck/`,
 not in git). 310 tests pass, lint clean, walkthrough in sync.
 

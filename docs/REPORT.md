@@ -165,7 +165,41 @@ carries most of the signal.
 
 ### Real cluster (measured; machinery only)
 
-REAL_CLUSTER_SECTION
+The same controller code, driving a real Deployment of llama.cpp servers on
+the kind cluster, against real KEDA: one 20-minute window of the trace (128
+requests), two runs per policy in the order KEDA, predictive, predictive, KEDA,
+on AC power. Replicas have 2 threads and a 50 s emulated startup; the load is
+20% of the trace's rate with prompts up to 512 tokens.
+
+| run | policy | completed | requests in SLO | TTFT p50 / p95 (s) | mean replicas | machine speed |
+|---|---|---|---|---|---|---|
+| 1 | KEDA | 128/128 | 79.7% | 3.9 / 7.1 | 1.64 | 76% |
+| 2 | predictive | 128/128 | 79.7% | 3.8 / 6.7 | 1.93 | 76% |
+| 3 | predictive | 128/128 | 78.1% | 4.0 / 9.5 | 2.04 | 74% |
+| 4 | KEDA | 128/128 | 74.2% | 4.1 / 9.4 | 1.80 | 72% |
+
+![Pods held during the replay](figures/real/replicas.png)
+
+- **It works.** The controller scaled the real Deployment, had a second
+  replica ready 87 s after the first request where KEDA needed 136 s (both
+  runs of each), went up to 4 pods in the burst, and released capacity sooner
+  at the end. Every request completed under both policies.
+- **It did not pay on the laptop.** The predictive controller held 16% more
+  replicas on average (1.99 against 1.72) for an attainment of 78.9% against
+  77.0%, a difference smaller than the spread between KEDA's own two runs
+  (5.5 points, with the machine slowing from 76% to 72% of its reference speed
+  over the session).
+- **Why.** Of the requests that missed, most missed the per-token target (22–30
+  per run, against 3–8 missing the first-token target). Token speed on the
+  laptop depends on how many replicas share the CPU, so extra replicas barely
+  help: four replicas deliver 2.1× the throughput of one. Headroom that pays
+  when each replica has its own hardware is only cost here. The forecaster was
+  also used unchanged from the simulated benchmark (full traffic rate, 4-thread
+  replica speed), so its load features do not describe this setup.
+
+This run therefore validates the machinery end to end and nothing more. The
+size of the saving is the simulated result; confirming it needs replicas that
+do not share hardware.
 
 ## Limits
 

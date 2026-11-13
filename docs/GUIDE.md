@@ -120,6 +120,11 @@ how to run it, what to check, what to understand) and waits for confirmation.
 16. **Sequence-length features add little on this trace** (1–6% fewer
     replica-hours); the request rate carries most of the signal.
 
+17. **Measured on the laptop cluster: the controller works on real Kubernetes
+    but does not save there.** Second replica ready 49 s earlier than under
+    KEDA; 16% more replicas; SLO attainment equal within run-to-run spread.
+    Laptop replicas share one CPU, so headroom has no payoff (finding 9).
+
 ## 4. What the laptop can and can't tell us
 
 It can validate the machinery end to end (deployment, monitoring, replay, SLO
