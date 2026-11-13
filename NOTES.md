@@ -15,6 +15,10 @@ learned, and what surprised us. Numbers are single runs unless a spread is given
 8. The default 20-minute window asks for ~1.7x what even 4 laptop replicas deliver, so every fixed count was overloaded: 5-11% SLO attainment; 41-57% of requests were given up after 300 s without data (Stage 4).
 9. **The WSL Linux clock runs fast: monotonic time advanced 60.4 s while Windows' clock advanced 55.5 s (+9%, 2026-10-19, idle).** WSL steps the wall clock back by 1-2 s every ~32 s. Stage 4 replays show +1.2-2.3% over 20 min. Every duration measured in Linux (ours and Kubernetes' timers) is in this fast clock; not yet fixed (Stage 5).
 10. The CPU HPA reacts ~6x slower than KEDA on requests in the system (first extra replica serving after p50 38 s vs ~6 s) and overshoots (4 replicas where KEDA chose 3); both keep extra replicas ~300 s after the load (the scale-down window) plus ~5 s of draining (Stage 5, laptop, 3 runs each; KEDA's decision delay is biased low, see there).
+11. **SIMULATED: the predictive controller needs 14-19% fewer replica-hours than KEDA at the same SLO attainment** (615 vs 757 at 97%, 693 vs 807 at 98%, 914 vs 1102 at 99%; 14 held-out days of BurstGPT, replica speed as measured here, 50 s startup assumed). An oracle with a perfect forecast needs ~465: the forecaster recovers a third to a half of the gap. Most of the saving is on the way down (replicas released minutes sooner after a surge), not from anticipating bursts (Stage 6).
+12. SIMULATED: the saving grows with replica startup time (9% at 10 s, 19% at 50 s, 28% at 120 s, at 97% attainment), and sequence-length features add little over request-rate features on this trace (6% fewer replica-hours at 99% attainment, 1% at 98%) (Stage 6).
+13. The forecaster is calibrated on days it never saw: its 0.9-quantile forecast covers the true peak of the next minute 92% of the time; "the load stays as now", the reactive assumption, covers it 13% of the time (Stage 6).
+14. With 2 threads per replica instead of 4, four laptop replicas give 2.1x one replica's throughput (1.3x with 4 threads; 2.5-2.8x with 1 thread, but then a replica is too slow to meet the TPOT target) (Stage 6, quick check).
 
 ## Environment
 
@@ -622,3 +626,125 @@ All 263 requests ok. What it shows:
 - The profile file was NOT updated with these numbers (reverted) until the two issues above are fixed and
   the measurement is repeated.
 
+
+
+## Stage 6 — predictive controller, forecaster, simulated benchmark (2026-11-12 to 2026-11-13)
+
+The course deliverables (project D12): a predictive autoscaling controller, a forecasting module using
+request-rate and sequence-length features, a benchmark against reactive HPA / KEDA, and a cost-latency
+analysis under bursty production traffic. Decided 2026-11-12 (the user gave full autonomy): stay in this
+repo; benchmark in a simulator, because laptop replicas barely add capacity (Stage 4); run the same
+controller on the real cluster to validate the machinery.
+
+### What was built
+- `sim/engine.py`: discrete-event simulator. A replica has `slots` running requests; with b running, each
+  progresses 1/slowdown(b) as fast (one "virtual clock" per replica). Policies see metrics as of the last
+  5 s scrape. Cost = every second a replica exists (starting, serving, draining).
+- `policies.py`: static; Kubernetes' HPA re-implemented from its documented algorithm (15 s sync, 10%
+  tolerance, double-or-+4 scale-up limit, scale-down stabilization window) with the KEDA and the CPU
+  metric; our controller (predictive, EWMA-UCB, oracle): replicas = ceil(max(forecast peak, load now) /
+  target per replica), up at once, down after a 60 s window, a decision every 5 s.
+- `forecast.py`: target = the peak, over the next 60 s, of the ideal concurrency (requests that would be in
+  the system if each were served at once). Features over 7 trailing windows (5 s to 15 min): arrival rate,
+  in-system count and its recent maximum ("rate"); plus prompt-token rate, mean prompt length, mean output
+  length of recently finished requests and the implied offered load ("rate_length"). Gradient-boosted
+  trees with the quantile loss, one model per quantile, predicting the ratio (peak + 1) / (load now + 1).
+- `controller.py` + `replay.py`: the same policy objects on the real cluster (`kubectl scale`), fed by
+  request counters from the load generator (standing in for a gateway: llama.cpp exports no request
+  counter). `pas replay` now runs any policy; cost of an autoscaled run = pod-seconds, including a tail
+  after the traffic.
+- `sim/bench.py`, `sim/report.py`: every policy family across its knob; cost at equal SLO attainment.
+
+### Choices that matter for trusting the numbers
+- **The trace is replayed unscaled.** First attempt: 5x the traffic by copying each request (to load a
+  fleet of fast GPU-like replicas). Dropped: the copies arrive within seconds of the original, which makes
+  bursts artificially predictable and would flatter the forecaster. Instead the simulated replica has the
+  speed of our measured llama.cpp server (so the real trace needs 1 to ~60 of them), and the only assumed
+  numbers are the 50 s startup and that replicas do not share hardware.
+- **Held-out data.** Forecasters are fitted on trace days 0-39 and judged on days 47-60 (316,224 requests).
+  The controller's scale-down window and target were checked on days 40-46 (validation), not on the test
+  days; the defaults (60 s, target 3) were on the best curve there and were kept.
+- **Every policy is swept across its knob** and families are compared as curves; costs are read off each
+  family's frontier at 97 / 98 / 99% attainment by interpolation (no extrapolation).
+- **The HPA baseline** follows Kubernetes' documented rules, each covered by a unit test with hand-computed
+  cases (tests/test_policies.py). It has not been compared run-for-run with the real HPA's timeline
+  measured in Stage 5; that comparison is still to do.
+
+### Bugs found on the way (each would have changed results)
+- The simulated HPA forgot scale-up recommendations when computing its scale-down window (found by a unit
+  test); fixed before the final runs.
+- CPU utilization was averaged over replicas that were still starting during part of the window (biased
+  the CPU HPA low); fixed.
+- The two forecaster variants were fitted on different random samples of idle moments; now the same.
+- Autoscaled replays on the cluster counted cost only until the last request ended, which hides replicas
+  an autoscaler holds afterwards (KEDA: 300 s); cost now includes a `tail_s` (360 s for every policy).
+- scikit-learn's `predict` takes ~2.5 ms for one row; a fortnight has 240,000 decisions. `FastTrees` walks
+  all trees at once with numpy (0.13 ms, identical output, tested).
+
+### Forecast accuracy on the held-out days (docs/figures/sim/forecast_report.json; 167,312 moments with load)
+Pinball loss in requests in the system (lower is better); coverage = share of moments with forecast >= true peak.
+
+| quantile | "load stays as now" | rate features | rate + length features | coverage (rate + length) |
+|---|---|---|---|---|
+| 0.5 | 0.782 | 0.330 | 0.322 | 62% |
+| 0.9 | 1.402 | 0.217 | 0.211 | 92% |
+| 0.99 | 1.541 | 0.072 | 0.064 | 98.9% |
+
+"Load stays as now" covers the true peak 13% of the time. Length features lower the loss by 3% (q 0.9) to
+11% (q 0.99). Fitting stops early (scikit-learn's early stopping), e.g. 136 trees for one model.
+
+### SIMULATED benchmark (docs/figures/sim/; results/20261112-045953_sim_benchmark, commit 00cb737, clean)
+14 held-out days, 316,224 requests, fleet limit 64, SLO: TTFT <= 5x idle TTFT of the prompt, TPOT <= 100 ms.
+Replica-hours needed for the same SLO attainment (the always-on minimum of 1 replica is 336 h):
+
+| policy family | 97% | 98% | 99% | best point |
+|---|---|---|---|---|
+| static | 1739 | 2738 | 3622 | 99.46% at 4032 h |
+| CPU HPA | 718 | 879 | 1157 | 99.46% at 1917 h |
+| KEDA (300 s scale-down window) | 757 | 807 | 1102 | 99.42% at 1552 h |
+| KEDA (60 s scale-down window) | 797 | 901 | not reached | 98.41% at 1139 h |
+| EWMA-UCB | 732 | 840 | 1554 | 99.06% at 1679 h |
+| predictive (rate) | 622 | 702 | 968 | 99.08% at 1061 h |
+| predictive (rate + length) | 615 | 693 | 914 | 99.00% at 915 h |
+| oracle | 461 | 463 | 465 | 100.00% at 670 h |
+
+What it shows:
+- Predictive vs KEDA (300 s): 19%, 14%, 17% fewer replica-hours at 97 / 98 / 99%. Against the best reactive
+  family at each level (CPU HPA at 97%, KEDA at 98% and 99%): 14%, 14%, 17%.
+- Every autoscaler needs 2.3-4x fewer replica-hours than a static fleet at the same attainment.
+- The oracle needs ~465 h: bursts that start from nothing are not predictable from load metrics, and the
+  gap that remains (693 vs 463 at 98%) is larger than the gap we closed (807 vs 693).
+- KEDA with a 60 s window is worse than with 300 s: a short window alone does not explain our saving; the
+  forecast is what makes a short window safe.
+- EWMA-UCB (no training) is about as good as KEDA: smoothing plus a spread margin is not a forecast.
+- Surge close-up (timeline.png): both KEDA and the predictive controller are surprised by the largest
+  surge and order the 64-replica limit (a queue builds, and the in-system count includes it); the
+  predictive controller is back near the needed ~20 within 4 minutes, KEDA holds 64 for 8.
+- The predictive controller's best point is 99.0%: for stricter targets it needs a lower target per
+  replica (not swept) or a better forecast.
+- p99 TTFT is 9-30 s for every policy: long prompts are slow on this replica even when idle (2048 tokens:
+  9.3 s), which is why the SLO is relative to the idle TTFT.
+
+### SIMULATED: startup-time sensitivity (scripts/sim/startup_sensitivity.py; docs/figures/sim/startup_sensitivity.json)
+Forecast horizon = startup + 10 s; forecasters refitted per startup time. Replica-hours at 97% / 98%:
+
+| startup | KEDA | predictive | saving | oracle |
+|---|---|---|---|---|
+| 10 s | 544 / 544 | 492 / 492 | 9% / 9% | 431 |
+| 50 s | 757 / 807 | 615 / 693 | 19% / 14% | 461 / 463 |
+| 120 s | 1202 / 1275 | 862 / 1057 | 28% / 17% | 485 |
+
+At 10 s the cheapest setting of both already exceeds 98%, so those cells are upper bounds. At 120 s neither
+reaches 99% within the swept settings.
+
+### Real cluster
+Quick check (AC, closed loop of 3 requests per replica, 128 in / 128 out, 60 s, 2 runs each): with 2
+threads per replica, 1 replica 35.2 / 35.7 tok/s and 4 replicas 73.6 / 74.0 tok/s (2.1x); with 1 thread,
+20.6 / 19.3 and 57.3 / 48.2 tok/s (2.5-2.8x) but TPOT 100-150 ms. So real-cluster autoscaling runs use 2
+threads per replica, and their numbers are "machinery only".
+
+Calibration (not results): at 35% of the default window's rate with prompts up to 1024 tokens, and at 40%
+with prompts up to 512 (on battery), four replicas were overloaded for the whole run (10-22% attainment),
+so both policies sat at the maximum. The comparison uses 20% of the rate, prompts <= 512, outputs <= 256.
+In the 35% calibration run (AC) the controller scaled the real Deployment from 1 to 4 pods within about a
+minute of the first requests and all 106 requests completed.

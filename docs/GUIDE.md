@@ -7,6 +7,14 @@ with its conditions, in `NOTES.md`.
 
 ## 1. Goal
 
+**The course deliverable (project D12, 2026-11):** a predictive autoscaling
+framework for containerized model services: a predictive controller, a
+forecasting module using request-rate and sequence-length features, a
+benchmark against reactive HPA / KEDA, and a cost-latency analysis under
+bursty production traffic. All four exist; `docs/REPORT.md` is the one-page
+account. The longer research goal below is what the testbed was started for
+and what continues after it.
+
 **One year:** serve LLMs on fewer GPU-hours than today's autoscalers while still
 meeting latency targets (TTFT and TPOT SLOs) under bursty real traffic, through
 an architectural change to the serving system (months 5+).
@@ -35,7 +43,7 @@ start), Llumnix (live request migration).
 | Phase | Content | Status |
 |---|---|---|
 | 1 | Laptop testbed: llama.cpp, kind, Prometheus/Grafana, replayer, autoscalers | **in progress** |
-| 1b | Discrete-event simulator running the same policy code with GPU-like replicas (pulled forward from Phase 3; decided 2026-10-12). Replica speed from published GPU profiles (e.g. Vidur; to be fact-checked), autoscaler delays from Stage 5 (decided 2026-10-19) | next |
+| 1b | Discrete-event simulator running the same policy code (pulled forward from Phase 3; decided 2026-10-12). Replica speed from our measured llama.cpp server, not from published GPU profiles (decided 2026-11-12: fewer assumptions); startup time assumed | **done** (calibration against GPUs: Phase 2) |
 | 2 | Real GPUs with vLLM: validate the simulator (a short, targeted run; cold start and capacity) | not started (GPU access to be arranged) |
 | 3 | More workloads (Azure, ServeGen…), published baselines | not started |
 | 4 | The waste decomposition study (main deliverable) | not started |
@@ -47,8 +55,8 @@ start), Llumnix (live request migration).
 | 3 | Startup breakdown; per-replica capacity | done (decided: length-scaled SLO; runs with and without emulated 50 s startup) |
 | 4 | Trace replay at fixed replica counts | done (laptop replicas barely add capacity) |
 | 5 | Autoscaler reaction times on the laptop (KEDA, CPU HPA): `pas profile reaction`. Reduced 2026-10-19 from a full replay comparison, which would mostly measure laptop CPU contention | **measured once; repeat pending** (clock drift and a start-phase artifact found; NOTES.md) |
-| 6 | EWMA-UCB predictive controller | moved to the simulator (2026-10-19) |
-| 7 | First comparison: violations, TTFT percentiles, replica-seconds | moved to the simulator (2026-10-19) |
+| 6 | Predictive controller (quantile load forecaster; EWMA-UCB as a baseline), in the simulator and on the cluster | done (2026-11-13) |
+| 7 | Comparison: cost at equal SLO attainment against CPU HPA, KEDA and an oracle | done, simulated (2026-11-13); real cluster: machinery only |
 
 Working style: one stage at a time; each ends with a report (what was built,
 how to run it, what to check, what to understand) and waits for confirmation.
@@ -100,6 +108,18 @@ how to run it, what to check, what to understand) and waits for confirmation.
     step; the CPU HPA ~38 s, climbing one replica per 15 s sync and overshooting.
     Both keep extra replicas ~300 s after the load (the scale-down window).
 
+14. **SIMULATED: forecasting saves 14–19% of the replica-hours KEDA needs at
+    the same SLO attainment** (14 held-out days of BurstGPT; replica speed as
+    measured, 50 s startup assumed). The saving grows with startup time (9% at
+    10 s, 28% at 120 s). A perfect forecast would save about 40–58%: sudden
+    bursts are not predictable from load metrics.
+15. **SIMULATED: most of the saving is on the way down.** After a surge the
+    predictive controller releases replicas within minutes; Kubernetes' HPA
+    holds them for its 300 s window. Shortening that window without a forecast
+    makes KEDA worse, not better.
+16. **Sequence-length features add little on this trace** (1–6% fewer
+    replica-hours); the request rate carries most of the signal.
+
 ## 4. What the laptop can and can't tell us
 
 It can validate the machinery end to end (deployment, monitoring, replay, SLO
@@ -133,8 +153,9 @@ mode "Best performance"; measurements refuse to run on battery.
    `docs/walkthrough/00-index.md`.
 2. **Backends are swappable:** code outside `backends/` never mentions
    llama.cpp; vLLM is one new module.
-3. **Policies are pure functions of an `Observation`,** so the same policy code
-   drives the real cluster and the simulator.
+3. **Policies decide from `Observation`s only,** so the same policy code
+   drives the real cluster (`controller.py`) and the simulator (`sim/engine.py`).
+   They may remember earlier observations, but read nothing else.
 4. **Scale-down is three choices:** how many replicas, which ones, and what
    happens to their in-flight requests (drain / abort now; replay / migrate
    later). The month-5+ change plugs into the last two.
