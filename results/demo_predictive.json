@@ -1,0 +1,403 @@
+{
+ "policy": "predictive",
+ "minutes": 3.0,
+ "load": 0.2,
+ "requests": 37,
+ "completed": 37,
+ "in_slo": 36,
+ "mean_replicas": 2.041258775959126,
+ "samples": [
+  {
+   "t": 0.00024111499806167558,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 5.000812234997284,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 10.001496380995377,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 15.001966605996131,
+   "in_system": 1,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 20.002254418999655,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 25.002577389997896,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 30.002947216002212,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 35.00390316300036,
+   "in_system": 2,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 40.00576287599688,
+   "in_system": 2,
+   "desired": 1,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 45.00901032299589,
+   "in_system": 2,
+   "desired": 2,
+   "starting": 0,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 50.012322673996096,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 1,
+   "serving": 1,
+   "draining": 0
+  },
+  {
+   "t": 55.012684305998846,
+   "in_system": 2,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 60.012994167002034,
+   "in_system": 3,
+   "desired": 3,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 65.0131828980011,
+   "in_system": 1,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 70.01354782199633,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 75.01407608199952,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 80.01469949199964,
+   "in_system": 1,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 85.01506752099522,
+   "in_system": 2,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 90.01562692199514,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 95.0158458320002,
+   "in_system": 1,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 100.01623415899667,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 105.01676911299728,
+   "in_system": 1,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 110.01756739999837,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 115.01787318100105,
+   "in_system": 0,
+   "desired": 3,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 120.01857925299555,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 3,
+   "draining": 0
+  },
+  {
+   "t": 125.02513981499942,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 130.0257262449959,
+   "in_system": 2,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 135.02617493300204,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 140.0268802770006,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 145.02956244500092,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 150.0316594600008,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 155.0323110909958,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 160.03244354699564,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 165.03263920099562,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 170.03308140599984,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 175.03326285100047,
+   "in_system": 3,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 180.03373006000038,
+   "in_system": 1,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 185.03510849300073,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 190.03539943399664,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 195.03578935399855,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 200.03638396699534,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 205.03683912599809,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 210.0373894029981,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 215.04180623799766,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 220.042835526001,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 225.04320857799758,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 230.0439780989982,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 235.04730387000018,
+   "in_system": 0,
+   "desired": 2,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  },
+  {
+   "t": 240.04819866499747,
+   "in_system": 0,
+   "desired": 1,
+   "starting": 0,
+   "serving": 2,
+   "draining": 0
+  }
+ ]
+}
