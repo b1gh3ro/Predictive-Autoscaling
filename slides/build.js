@@ -153,17 +153,17 @@ pres.addSection({ title: section });
 section = "How it works";
 pres.addSection({ title: section });
 {
-  const s = slide(false, "First, a real testbed to measure what matters",
-    "MEASURED on the laptop cluster (3 runs per policy; times in the WSL clock, which runs about 9% fast)",
-    "Before any prediction we built a testbed with real model servers and measured the things the simulator would later need. Three findings. One: KEDA reacts in about six seconds, the CPU HPA in about thirty-eight, climbing one replica per sync, because CPU utilization saturates. Two: both keep extra replicas for the 300 second window, and the default scale-down kills in-flight requests, which we fixed with a drain hook. Three, the honest one: on a laptop four replicas produce only 1.3 times the tokens of one, because they share the CPU and memory. So the laptop validates the machinery, and the quantitative benchmark runs in a simulator whose replica speed and autoscaler timings come from these measurements.");
+  const s = slide(false, "First, we measured real servers on a laptop",
+    "MEASURED on the laptop cluster, 3 runs each",
+    "Before any prediction we built a testbed with real model servers and measured the things the simulator would later need. Three findings. One: KEDA reacts in about six seconds, the CPU HPA in about thirty-eight, climbing one replica per sync, because CPU utilization saturates. Two: both keep extra replicas for five minutes after the load is gone, because of Kubernetes' default 300 second wait. Three, the honest one: on a laptop four replicas produce only 1.3 times the tokens of one, because they share the CPU and memory. So the laptop validates the machinery, and the quantitative benchmark runs in a simulator whose replica speed and autoscaler timings come from these measurements.");
   const items = [
-    { big: "6 s vs 38 s", head: "until the first extra replica serves", body: "KEDA on requests in the system against the CPU HPA, which also overshoots: CPU cannot tell busy from overloaded." },
-    { big: "300 s", head: "extra replicas kept after the load ends", body: "Kubernetes’ default scale-down window. Removing a replica also killed 4 of 6 running requests until we added a drain hook." },
-    { big: "1.3×", head: "the output of one replica, from four", body: "Laptop replicas share one CPU, so the laptop cannot show what autoscaling saves. That is why the benchmark is simulated." },
+    { big: "6 s vs 38 s", head: "to add a server when load rises", body: "KEDA, which counts requests, reacts in 6 s. The CPU-based HPA takes 38 s: a busy server and an overloaded one both show full CPU." },
+    { big: "300 s", head: "extra servers kept after the load is gone", body: "Kubernetes waits 5 minutes before removing servers, and pays for them the whole time." },
+    { big: "1.3×", head: "the output of four laptop servers vs one", body: "They share one CPU, so adding servers barely helps on a laptop. That is why the cost comparison runs in a simulator." },
   ];
   const gap = 0.25, w = (CW - 2 * gap) / 3;
   items.forEach((it, i) => card(s, M + i * (w + gap), TOP, w, 3.3, it));
-  para(s, [{ text: "kind cluster, llama.cpp model server, Prometheus and Grafana, KEDA, a replayer for the BurstGPT trace, per-request SLO judging and cost accounting." }], M, 5.4, 11.5, 0.9, 16);
+  para(s, [{ text: "What runs on the laptop: Kubernetes, AI model servers (llama.cpp), metrics (Prometheus), KEDA, and a tool that replays real recorded traffic." }], M, 5.4, 11.5, 0.9, 16);
 }
 
 // ---------------------------------------------------------------- 5 forecast
@@ -192,7 +192,7 @@ pres.addSection({ title: section });
 // ---------------------------------------------------------------- 6 accuracy
 {
   const s = slide(false, "On unseen days, the forecast is calibrated",
-    "Held-out days 47–60 of BurstGPT, 167,000 moments with load · error = pinball loss, in requests in the system",
+    "Tested on days 47–60 of the traffic, which the model never saw",
     "Does the forecaster work on data it has not seen? Two numbers. The 0.9 quantile model covers the true peak 92 percent of the time on the test days, so the quantile means what it says. And the reactive assumption, that the next minute looks like now, covers the peak only 13 percent of the time; its error is two to twenty times larger. The sequence-length features help a little: 3 percent lower error at the 0.9 quantile, 11 percent at 0.99. I will come back to what that is worth in replicas.");
   s.addText([{ text: "92%", options: { fontSize: 44, bold: true, color: C.accent2, breakLine: true } },
              { text: "of the time the 0.9-quantile forecast is at or above the true peak. It was asked for 90%.", options: { fontSize: 15, color: C.text2 } }],
@@ -292,7 +292,7 @@ pres.addSection({ title: section });
 // ---------------------------------------------------------------- 12 real
 {
   const s = slide(false, "On real Kubernetes it runs, but the laptop shows no saving",
-    "MEASURED on the laptop cluster, AC power · 128 requests per run, order KEDA, ours, ours, KEDA · KEDA’s two runs: 80% and 74%",
+    "MEASURED on the laptop cluster · 2 runs each · KEDA’s own two runs differed: 80% and 74%",
     "Did we run it for real? Yes. This is the same controller code driving a real Kubernetes Deployment of llama.cpp servers, against real KEDA, on the same twenty minutes of the trace, two runs each in alternating order. The chart shows it doing what it is designed to do: it orders the second replica 49 seconds earlier, goes higher during the burst, and lets go sooner at the end. All requests completed. But I want to be straightforward about the numbers: on the laptop it used 16 percent more replicas than KEDA, and the latency difference, 79 against 77 percent, is smaller than the difference between KEDA's own two runs. The reason is the one from the testbed slide: laptop replicas share one CPU, so most misses here are slow token generation, which more replicas do not fix. Headroom that pays on independent hardware is pure cost here. So this slide proves the machinery; the size of the saving is the simulated result, and confirming it needs GPUs.");
   chart(s, "real_cluster.png", "Step chart of pods held over 26 minutes on the real cluster. The predictive controller goes from 1 to 2 pods within a minute and reaches 4 twice in the first 8 minutes; KEDA goes to 2 pods after about a minute and a half and stays there. Near the end KEDA holds 2 pods about 3 minutes longer.", M, TOP, 6.4);
   const x = 7.4, w = W - M - x;
