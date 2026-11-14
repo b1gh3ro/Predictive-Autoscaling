@@ -307,10 +307,10 @@ pres.addSection({ title: section });
 {
   const s = slide(false, "What these results do not show",
     "Every number reruns identically from config.yaml and its fixed seed",
-    "The limits, stated plainly. The headline savings come from a simulator. Its replica speed and the autoscaler timings are measured, but on a CPU server, and the GPU-like startup time is an assumption. It is one trace from one service. The replica model is simple. And the real-cluster run shows the controller works, not how much it saves. Finally, even our best forecaster is far from the oracle: bursts that start from nothing cannot be predicted from load metrics, so there is real room for better signals.");
+    "The limits, stated plainly. The headline savings come from a simulator. Its replica speed and the autoscaler timings are measured, but on a CPU server, and the GPU-like startup time is an assumption. And the model ages: on the same service's traffic six weeks later the saving held, eleven to fifteen percent, but seven months later it was gone until we retrained, and even then it paid only at the strictest target. The replica model is simple. And the real-cluster run shows the controller works, not how much it saves. Finally, even our best forecaster is far from the oracle: bursts that start from nothing cannot be predicted from load metrics, so there is real room for better signals.");
   const items = [
     { head: "The savings are simulated", body: "Replica speed is measured on a CPU server; the 50 s startup and independent replicas are assumed. No GPU was used." },
-    { head: "One trace, one service", body: "The forecaster was fitted on earlier days of the same service. Another workload needs its own fit." },
+    { head: "The model ages", body: "On the same service's later traffic the saving held 6 weeks on (11–15%), but 7 months on it was gone until retrained." },
     { head: "A simple replica model", body: "Requests share a replica evenly. A long prompt stalling its neighbours, which we measured on the CPU, is not modelled." },
     { head: "The real-cluster run is small", body: "It proves the controller works on Kubernetes. On a laptop it cannot confirm the size of the savings." },
   ];

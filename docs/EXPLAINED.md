@@ -289,6 +289,38 @@ against 968), 1% at 98%. On this trace, the request rate carries most of the sig
 
 ![Feature comparison](figures/ablation.png)
 
+### On traffic the project never looked at
+
+The trace has two later files from the same service. The models trained on days 0–39 of file 1
+were used **unchanged** on 14 days of each (`python -m autoscaler unseen`, SIMULATED, CPU HPA,
+KEDA, ours and the oracle; `results/unseen.json`):
+
+| | File 2, days 78–91 (~6 weeks later) | File 3, days 243–256 (~7 months later) |
+|---|---|---|
+| Requests | 1.58 million | 1.27 million |
+| Forecast high enough (asked: 90%) | 90% | 78% |
+| "Next minute = now" high enough | 6% | 8% |
+| Replica-hours at 97% (KEDA / CPU HPA / ours / oracle) | 1525 / 1248 / 1303 / 1085 | 1957 / 2828 / 1902 / 1522 |
+| at 98% | 1527 / 1350 / 1340 / 1085 | 1957 / 3539 / 2054 / 1523 |
+| at 99% | 1665 / 1671 / 1478 / 1085 | 4811 / 6115 / not reached / 1523 |
+| Ours against KEDA | **11–15% fewer** | 3% fewer to 5% more; 99% not reached |
+
+- **Six weeks later the result holds.** The forecast stays calibrated (90%) and the saving
+  against KEDA is 11–15%. The CPU HPA does better here than on file 1: it is 4% cheaper than
+  ours at 97%, equal at 98%, and 12% dearer at 99%.
+- **Seven months later the old model has gone stale.** The traffic is far burstier (its
+  forecast error is about 6 times that on file 1), the forecast is high enough only 78% of the
+  time, and the saving is gone.
+- **Retrained on that period** (file 3, days 225–242; tested on the same days 243–256) the
+  forecast is calibrated again (92%). It reaches 99% with 32% fewer replica-hours than KEDA
+  (3255 against 4811), but at 97–98% it costs 10% more (2146 against 1957): on traffic this
+  bursty a cautious forecast keeps more headroom than those targets need.
+  (A one-off check, saved in `results/unseen/BurstGPT_3_retrained/`.)
+
+So the forecaster must be retrained as traffic changes, and how much it saves depends on the
+traffic. File 2 also contains repeated days (days 61–64 equal days 68–71) and outage days (77,
+94–109); the window used avoids both.
+
 ## 8. The real cluster
 
 Measured: the same controller code, scaling real llama.cpp servers on a local Kubernetes
@@ -331,8 +363,10 @@ is the simulated result, and confirming it needs replicas that do not share hard
    a long prompt slows its neighbours more than that.
 3. **The simulated Kubernetes autoscaler** follows the documented rules, each covered by a
    test, but was not compared step by step with a recording of the real one.
-4. **One trace from one service.** The forecaster is fitted on earlier days of the same
-   service it is tested on. Another service needs its own fit.
+4. **One service, and the model ages.** Tested on later traffic of the same service, the
+   saving held six weeks later (11–15% against KEDA) but was gone seven months later until the
+   model was retrained, and even then it paid only at the strictest target (99%). The
+   forecaster must be retrained as traffic changes; another service needs its own fit.
 5. **Above 99% attainment** our controller's tested settings stop. Stricter targets need
    fewer requests per replica or a better forecast.
 6. **On the real cluster** the request counters come from the load generator, standing in
@@ -393,6 +427,7 @@ unchanged; the sequence-length features would have to be replaced, for example b
     uv run python -m autoscaler train          # fit and score the forecasters, ~90 s
     uv run python -m autoscaler benchmark      # SIMULATED: every policy, table and charts, ~6 min
     uv run python -m autoscaler sensitivity    # SIMULATED: startup 10 / 50 / 120 s, ~15 min
+    uv run python -m autoscaler unseen         # SIMULATED: the trained model on two later traffic files, ~20 min
 
     uv run python -m autoscaler simulate --set policy.name=keda            # one policy
     uv run python -m autoscaler simulate --set policy.predictive.quantile=0.99

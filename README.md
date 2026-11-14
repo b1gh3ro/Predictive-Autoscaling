@@ -32,6 +32,7 @@ controller works but does not save, because laptop replicas share one CPU
     uv run python -m autoscaler train          # fit and score the forecasters (~90 s)
     uv run python -m autoscaler benchmark      # SIMULATED: every policy, the table and the charts (~6 min)
     uv run python -m autoscaler sensitivity    # SIMULATED: replicas that start in 10 / 50 / 120 s (~15 min)
+    uv run python -m autoscaler unseen         # SIMULATED: the trained model on two later traffic files (~20 min)
     uv run python -m autoscaler demo           # REAL: the controller on the Kubernetes cluster (kubernetes/README.md)
 
 The same seed gives the same numbers on every run.
