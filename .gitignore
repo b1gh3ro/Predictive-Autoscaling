@@ -5,3 +5,6 @@ results/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# PowerPoint/Word lock files while a document is open
+~$*
