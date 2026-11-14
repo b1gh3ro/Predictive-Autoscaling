@@ -48,6 +48,6 @@ The same seed gives the same numbers on every run.
 | `autoscaler/benchmark.py` | Runs every policy; the comparison table and charts |
 | `autoscaler/cluster.py` | Runs a policy on the real Kubernetes cluster |
 
-About 1,500 lines of Python. The measurements the simulator is calibrated on were made with
+The measurements the simulator is calibrated on were made with
 an earlier testbed, the `predictive-autoscaling` repository, which also creates the local
 Kubernetes cluster the demo uses.
