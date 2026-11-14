@@ -7,3 +7,4 @@ results/benchmark/timeline_*.npz
 results/sensitivity/*/timeline_*.npz
 ~$*
 node_modules/
+results/unseen/*/timeline_*.npz

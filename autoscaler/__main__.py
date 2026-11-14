@@ -6,6 +6,7 @@
   benchmark     SIMULATED: every policy across its knob, then the table and charts   (~6 min)
   report        the table and charts again, from the saved benchmark
   sensitivity   SIMULATED: the benchmark for replicas that start in 10, 50 and 120 s (~15 min)
+  unseen        SIMULATED: the trained models, unchanged, on two later traffic files (~20 min)
   demo          REAL: run a policy on the Kubernetes cluster for a few minutes       (see kubernetes/README.md)
 """
 
@@ -78,6 +79,57 @@ def cmd_sensitivity(cfg, args) -> None:
                   f"({saving}), oracle {show(oracle)}")
 
 
+def cmd_unseen(cfg, args) -> None:
+    """Does the result hold on traffic the project never looked at? The forecasters fitted on
+    file 1 (days 0-39) are used unchanged on two later files of the trace: first their accuracy,
+    then the benchmark of KEDA, CPU HPA, our controller and the oracle."""
+    import pickle
+    import urllib.request
+
+    import numpy as np
+
+    from autoscaler import benchmark, forecaster
+    from autoscaler.policies import build_policy
+
+    q = cfg.policy.predictive.quantile
+    families = [f for f in cfg.benchmark.families if f.name in cfg.unseen.families]
+    rows = []
+    for tr in cfg.unseen.traces:
+        path = forecaster.ROOT / tr.path
+        if not path.exists():
+            print(f"downloading {tr.url} ...", flush=True)
+            urllib.request.urlretrieve(tr.url, path)
+        overrides = [*args.set, f"trace.path={tr.path}", f"forecast.test_days={tr.days}"]
+        cfg_t = load_settings(overrides)
+        print(f"\n=== {tr.name} ===", flush=True)
+        # 1. Forecast accuracy, with the saved models (nothing is refitted).
+        build_policy(cfg_t)                                   # fails loudly if the models are missing
+        accuracy = {}
+        for fs in forecaster.FEATURE_SETS:
+            x, now, y = forecaster.dataset(cfg_t, tr.days, fs)
+            busy = (now > 0) | (y > 0)
+            model = pickle.loads(forecaster.model_path(cfg_t, fs, q).read_bytes())["model"]   # our own file
+            predicted = (now + 1) * np.exp(model.predict(x)) - 1
+            accuracy[fs] = forecaster.score(y[busy], predicted[busy], q)
+        accuracy["reactive"] = forecaster.score(y[busy], now[busy], q)      # "the next minute = now"
+        print(f"  forecast (q={q:g}) high enough: {accuracy['rate_length']['coverage']:.0%} of the time; "
+              f"'next minute = now' high enough: {accuracy['reactive']['coverage']:.0%}", flush=True)
+        # 2. The benchmark on these days.
+        runs = benchmark.run_benchmark(cfg_t, overrides, benchmark.RESULTS / "unseen" / tr.path.split("/")[-1][:-4],
+                                       families)
+        rows.append({"trace": tr.name, "days": tr.days, "requests": runs[0]["requests"], "accuracy": accuracy,
+                     **benchmark.equal_slo_table(runs)})
+    (benchmark.RESULTS / "unseen.json").write_text(json.dumps(rows, indent=2) + "\n")
+    print("\nSIMULATED. Replica-hours at equal SLO attainment, on traffic the models never saw:")
+    show = lambda v: f"{v:.0f}" if v is not None else "not reached"   # noqa: E731
+    for r in rows:
+        for level in (f"{x:.0%}" for x in benchmark.LEVELS):
+            keda, ours = r["KEDA"][level], r["predictive"][level]
+            saving = f"{1 - ours / keda:.0%} fewer" if keda and ours else "n/a"
+            print(f"  {r['trace']}, {level} in SLO: KEDA {show(keda)}, CPU HPA {show(r['CPU HPA'][level])}, "
+                  f"predictive {show(ours)} ({saving}), oracle {show(r['oracle'][level])}")
+
+
 def cmd_fetch_trace(cfg, args) -> None:
     from autoscaler.trace import fetch_trace
 
@@ -95,7 +147,7 @@ def main() -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     commands = {"fetch-trace": cmd_fetch_trace, "train": cmd_train, "simulate": cmd_simulate,
-                "benchmark": cmd_benchmark, "report": cmd_report, "sensitivity": cmd_sensitivity, "demo": cmd_demo}
+                "benchmark": cmd_benchmark, "report": cmd_report, "sensitivity": cmd_sensitivity, "unseen": cmd_unseen, "demo": cmd_demo}
     for name, fn in commands.items():
         p = sub.add_parser(name)
         p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
