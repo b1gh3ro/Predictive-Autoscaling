@@ -137,7 +137,7 @@ pres.addSection({ title: section });
 // ---------------------------------------------------------------- 3 built
 {
   const s = slide(false, "What we built, against the four deliverables",
-    "The whole project is about 1,100 lines of Python, run from one command line",
+    "The whole project is about 1,500 lines of Python, run from one command line",
     "How the work maps onto the four deliverables of the problem statement. The design decision worth pointing out is the first card: the autoscaling policy is a plain object that sees an observation and returns a replica count. It does not know whether it is talking to Kubernetes or to the simulator. That is why the benchmark results apply to the same code that runs on the cluster.");
   const items = [
     { kicker: "1 · PREDICTIVE CONTROLLER", head: "One policy, two environments", body: "The same controller code scales a real Kubernetes Deployment and the simulated fleet." },
