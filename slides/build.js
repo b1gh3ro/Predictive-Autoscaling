@@ -191,16 +191,16 @@ pres.addSection({ title: section });
 
 // ---------------------------------------------------------------- 6 accuracy
 {
-  const s = slide(false, "On unseen days, the forecast is calibrated",
+  const s = slide(false, "On 14 days it never saw, the forecast can be trusted",
     "Tested on days 47–60 of the traffic, which the model never saw",
     "Does the forecaster work on data it has not seen? Two numbers. The 0.9 quantile model covers the true peak 92 percent of the time on the test days, so the quantile means what it says. And the reactive assumption, that the next minute looks like now, covers the peak only 13 percent of the time; its error is two to twenty times larger. The sequence-length features help a little: 3 percent lower error at the 0.9 quantile, 11 percent at 0.99. I will come back to what that is worth in replicas.");
   s.addText([{ text: "92%", options: { fontSize: 44, bold: true, color: C.accent2, breakLine: true } },
-             { text: "of the time the 0.9-quantile forecast is at or above the true peak. It was asked for 90%.", options: { fontSize: 15, color: C.text2 } }],
+             { text: "of the time the forecast was high enough. We asked it to be high enough 90% of the time, so its safety margin means what it says.", options: { fontSize: 15, color: C.text2 } }],
             { x: M, y: TOP, w: 5.2, h: 1.55, margin: 0, valign: "top", isTextBox: true });
   s.addText([{ text: "13%", options: { fontSize: 44, bold: true, color: C.accent1, breakLine: true } },
-             { text: "is how often “the load stays as it is now” covers the peak. That is the assumption a reactive autoscaler makes.", options: { fontSize: 15, color: C.text2 } }],
+             { text: "is how often “the next minute will be like now” is high enough. That is what KEDA assumes.", options: { fontSize: 15, color: C.text2 } }],
             { x: M, y: 3.45, w: 5.2, h: 1.75, margin: 0, valign: "top", isTextBox: true });
-  para(s, [{ text: "Length features lower the error by 3% at the 0.9 quantile and 11% at 0.99." }], M, 5.25, 5.2, 0.8, 15);
+  para(s, [{ text: "Adding question and answer lengths makes the forecast 3–11% more accurate." }], M, 5.25, 5.2, 0.8, 15);
   chart(s, "forecast.png", "Bar chart of forecast error per quantile on the held-out days: assuming the load stays as now gives 0.8 to 1.5 requests; the forecasters give 0.33 falling to 0.06, with the sequence-length features slightly lower at every quantile", 6.3, TOP, 6.4);
 }
 

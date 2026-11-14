@@ -160,10 +160,15 @@ def _save(plt, fig, path: Path) -> Path:
     return path
 
 
+# How each policy is named in the charts.
+LABELS = {"predictive": "ours (predictive)", "predictive (rate only)": "ours, arrival counts only",
+          "oracle": "oracle (perfect forecast)"}
+
+
 def frontier_chart(rows: list[dict], families: list[str], title: str, path: Path) -> Path:
     """Cost against SLO violations: one curve per family (and the oracle's, dashed)."""
-    plt, fig, ax = _new_chart(title, "requests violating the SLO (%, log scale; left is better)",
-                              "cost (replica-hours; lower is better)")
+    plt, fig, ax = _new_chart(title, "requests answered too slowly (%; left is better)",
+                              "cost (server-hours; lower is better)")
     groups = by_family(rows)
     for name in [*families, "oracle"]:
         if name not in groups:
@@ -172,7 +177,7 @@ def frontier_chart(rows: list[dict], families: list[str], title: str, path: Path
         ax.plot([100 * (1 - r["slo_attainment"]) for r in front], [r["replica_hours"] for r in front],
                 color=COLORS[name], linewidth=2, marker="o", markersize=6, markeredgecolor=SURFACE,
                 linestyle="--" if name == "oracle" else "-",
-                label=name + (" (perfect forecast: a bound)" if name == "oracle" else ""))
+                label=LABELS.get(name, name))
     ax.set_xscale("log")
     ax.set_xlim(0.08, 8)
     ax.set_xticks([0.1, 0.3, 1, 3], ["0.1", "0.3", "1", "3"])
@@ -187,8 +192,8 @@ def nearest(rows: list[dict], family: str, level: float) -> dict:
 
 def surge_chart(folder: Path, picks: list[dict], path: Path, minutes: float = 40) -> Path:
     """Replicas held around the largest surge of the test days, one line per picked run."""
-    plt, fig, ax = _new_chart("Replicas held around the largest surge of the test days (simulated)",
-                              "minutes", "replicas (starting + serving + draining)")
+    plt, fig, ax = _new_chart("Servers running around the biggest burst of the test days (simulated)",
+                              "minutes", "servers (including starting and stopping)")
     series = [(row["family"], np.load(folder / f"timeline_{row['run']:03d}.npz")) for row in picks]
     t, load = series[0][1]["t"], series[0][1]["in_system"].astype(float)
     per_minute = int(60 / (t[1] - t[0]))                    # smooth over a minute: find a surge, not a blip
@@ -198,19 +203,20 @@ def surge_chart(folder: Path, picks: list[dict], path: Path, minutes: float = 40
         shown = (z["t"] >= start) & (z["t"] <= stop)
         held = (z["starting"] + z["serving"] + z["draining"])[shown]
         ax.step((z["t"][shown] - start) / 60, held, where="post", color=COLORS[name], linewidth=2,
-                linestyle="--" if name == "oracle" else "-", label=name)
+                linestyle="--" if name == "oracle" else "-", label=LABELS.get(name, name))
     ax.legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper left")
     return _save(plt, fig, path)
 
 
 def forecast_chart(report: dict, path: Path) -> Path:
     """Forecast error on the test days, per quantile: "the load stays as now" against the two feature sets."""
-    plt, fig, ax = _new_chart("Forecast error on the held-out days (lower is better)", "forecast quantile",
-                              "pinball loss (requests in system)")
+    plt, fig, ax = _new_chart("How far off the forecast is, on 14 days it never saw (lower is better)",
+                              "how cautious the forecast is (0.9 = high enough 90% of the time)",
+                              "forecast error (requests)")
     quantiles = [f"{m['quantile']:g}" for m in report["models"] if m["features"] == "rate"]
-    groups = [("load stays as now (reactive)", GRID, [report["reactive"][q]["pinball"] for q in quantiles]),
-              ("forecast: request-rate features", GREEN, [m["pinball"] for m in report["models"] if m["features"] == "rate"]),
-              ("forecast: + sequence-length features", ORANGE,
+    groups = [("no forecast: next minute = now (what KEDA assumes)", GRID, [report["reactive"][q]["pinball"] for q in quantiles]),
+              ("our model: arrival counts", GREEN, [m["pinball"] for m in report["models"] if m["features"] == "rate"]),
+              ("our model: + question and answer lengths", ORANGE,
                [m["pinball"] for m in report["models"] if m["features"] == "rate_length"])]
     x, width = np.arange(len(quantiles)), 0.26
     for i, (label, color, values) in enumerate(groups):
@@ -231,9 +237,9 @@ def write_report(folder: Path = RESULTS / "benchmark") -> None:
     (RESULTS / "equal_slo.json").write_text(json.dumps(equal_slo_table(rows), indent=2) + "\n")
     charts = [
         frontier_chart(rows, ["KEDA", "CPU HPA", "EWMA-UCB", "predictive"],
-                       "Cost against SLO violations on the held-out days (simulated)", FIGURES / "frontier.png"),
+                       "Cost against slow answers over 14 days of real traffic (simulated)", FIGURES / "frontier.png"),
         frontier_chart(rows, ["predictive (rate only)", "predictive"],
-                       "What the sequence-length features add (simulated)", FIGURES / "ablation.png"),
+                       "What adding question and answer lengths changes (simulated)", FIGURES / "ablation.png"),
         surge_chart(folder, [nearest(rows, "KEDA", 0.98), nearest(rows, "predictive", 0.98),
                              nearest(rows, "oracle", 0.999)], FIGURES / "surge.png"),
     ]
