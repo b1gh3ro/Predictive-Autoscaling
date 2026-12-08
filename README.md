@@ -5,7 +5,16 @@ startup time ahead**, the forecaster behind it, and a benchmark against Kubernet
 reactive autoscalers (CPU HPA and KEDA) on 14 days of real, bursty traffic.
 
 **Start with [docs/EXPLAINED.md](docs/EXPLAINED.md):** the problem, the idea, how each piece
-works, the results and their limits. The slides are `docs/Predictive-Autoscaling-D12.pptx`.
+works, the results and their limits.
+
+| File in `docs/` | What it is |
+|---|---|
+| `Predictive-Autoscaling-D12.pptx` | Final presentation |
+| `D12-Evaluation-Review.pptx` | Evaluation review: problem, objectives, solution, architecture, approach, technologies |
+| `D12-Literature-Survey.pptx` | Literature survey (14 papers + HPA/KEDA) |
+| `D12-Project-Report.pdf` / `.docx` | Project report |
+| `D12-Abstract.pdf` / `.docx` | One-page abstract |
+| `STUDY-GUIDE.pdf` | Study guide for the team |
 
 ## The result in one table
 
