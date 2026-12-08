@@ -30,7 +30,7 @@ then check with `kubectl --context kind-pas -n llm get pods` (one `llm-server` p
 
 ## Running the demo
 
-    cd ~/predictive-autoscaling-final
+    cd ~/predictive-autoscaling/D12
     uv run python -m autoscaler demo                          # our predictive controller, 6 minutes
     uv run python -m autoscaler demo --set policy.name=keda   # Kubernetes' KEDA, for comparison
     uv run python -m autoscaler demo --minutes 3              # shorter
