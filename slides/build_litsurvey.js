@@ -113,7 +113,10 @@ pres.addSection({ title: section });
   s.addText("Predictive autoscaling for containerized LLM services: what has been done before", { placeholder: "title", y: 2.0, h: 2.2, fontSize: 44 });
   s.addText("14 papers and 2 industry tools, from classic cloud autoscaling to today’s LLM serving systems, and the gap our project fills.",
             { x: M, y: 4.35, w: 9.5, h: 1.2, fontSize: 20, color: C.accent4, margin: 0, valign: "top", isTextBox: true });
-  s.addText("Project D12 · Mohammed Mujtabaa · Nanditha Azmera · Mohammed Saad", { placeholder: "body" });
+  s.addText([{ text: "Team", options: { bold: true, color: C.accent3, breakLine: true } },
+             { text: "Mohammed Mujtabaa (100523733071) · Nanditha Azmera (100523729055) · Mohammed Saad (100523733069)", options: { color: C.background1 } }],
+            { x: M, y: 5.65, w: CW, h: 0.9, fontSize: 16, margin: 0, valign: "top", paraSpaceAfter: 4, isTextBox: true });
+  s.addText("COE · University College of Engineering, Osmania University (UCEOU)", { placeholder: "body" });
   s.addNotes("What to say: This is our literature survey for project D12. Before building anything we looked at what others have done on autoscaling, which means automatically changing the number of servers to match the traffic. We read work from three worlds: classic cloud autoscaling, machine-learning model serving, and the newest systems for serving large language models. At the end we show what is missing, and how our project fills that gap.\n\nLikely question: Why only 14 papers? Answer: We picked the papers that are most cited or most directly related to our problem in each area, rather than listing everything. Each one changed a decision in our design.");
 }
 
