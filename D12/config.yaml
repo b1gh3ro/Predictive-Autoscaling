@@ -1,0 +1,90 @@
+# Every setting of the project, in one file. Change a value here, or for one run on the
+# command line:  uv run python -m autoscaler simulate --set policy.name=keda --set replica.startup_s=120
+
+seed: 0                           # every random choice comes from this: same seed, same results
+
+trace:                            # the recorded traffic that is replayed
+  url: https://github.com/HPMLL/BurstGPT/releases/download/v2.0/BurstGPT_1.csv   # 52 MB
+  path: data/BurstGPT_1.csv       # 61 days of an Azure OpenAI service, 1.4 million requests
+  max_input_tokens: 2048          # longer prompts are cut to this (the trace's 99th percentile is ~3400)
+  max_output_tokens: 512          # longer outputs are cut to this
+
+slo:                              # when is a request "fast enough"? (SLO = service-level objective)
+  ttft_scale: 5                   # first token within 5x the time the same prompt takes on an idle replica
+  tpot_ms: 100                    # and at most 100 ms per further output token
+
+replica:                          # ONE simulated replica (model server)
+  # Speed: fitted to our measured llama.cpp server (docs/EXPLAINED.md, "Where the numbers come from").
+  prefill_base_s: 0.11            # time to the first token, alone = base + per_token x prompt tokens
+  prefill_s_per_token: 0.0045
+  tpot_s: 0.022                   # time per output token, alone
+  slots: 4                        # requests running at once; more wait in the replica's queue
+  batch_slowdown: 0.37            # each extra running request slows all of them by this fraction
+  utilization_one_request: 0.62   # CPU utilization with one request running (measured)
+  # ASSUMED, not measured: a GPU replica needs about this long to load its model.
+  startup_s: 50
+  startup_jitter_s: 5             # each startup is startup_s plus or minus up to this
+
+fleet:
+  min_replicas: 1
+  max_replicas: 64
+
+metrics:                          # how the autoscalers see the system
+  scrape_interval_s: 5            # load metrics are read this often, so they are up to 5 s old
+  hpa_sync_s: 15                  # Kubernetes' HPA decides once per 15 s
+  utilization_window_s: 15        # CPU utilization is an average over this long
+
+forecast:
+  horizon_s: 60                   # predict the peak load of the next 60 s (startup + decision delay)
+  windows_s: [5, 15, 30, 60, 120, 300, 900]   # features are computed over these trailing windows
+  train_days: [0, 40]             # fit on trace days 0..39
+  test_days: [47, 61]             # judge on days 47..60, which the models never see
+  quantiles: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]   # one model per quantile
+  idle_keep_fraction: 0.1         # training keeps 10% of the moments with no load at all (nights dominate otherwise)
+  max_iter: 200                   # at most this many trees per model (fitting stops earlier when it stops improving)
+  learning_rate: 0.1
+  max_leaf_nodes: 31
+
+policy:                           # the autoscaling policy to run, and each policy's settings
+  name: predictive                # static | hpa_cpu | keda | ewma_ucb | predictive | oracle
+  static:     {replicas: 2}
+  hpa_cpu:    {target_utilization_pct: 70, scale_down_window_s: 300}
+  keda:       {target_per_replica: 3, scale_down_window_s: 300}
+  ewma_ucb:   {alpha: 0.3, k: 2.0, target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
+  predictive: {features: rate_length, quantile: 0.9, target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
+  oracle:     {target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
+
+cluster:                          # the real Kubernetes cluster used by `python -m autoscaler demo`
+  context: kind-pas               # kubectl context: the demo never touches any other cluster
+  namespace: llm
+  deployment: llm-server          # the Deployment of llama.cpp model servers that is scaled
+  url: http://localhost:8000      # where the cluster's Service is reachable from the laptop
+  model: qwen2.5-0.5b-instruct
+  max_replicas: 4                 # 4 replicas x 4 CPUs is all the laptop can host
+  request_timeout_s: 300          # a request is given up after this long without data
+  prometheus: http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090   # where KEDA reads its metric
+  demo_window_start_s: 2406000    # which part of the trace the demo replays (day 28, a busy stretch)
+  demo_max_input_tokens: 512      # the demo uses shorter requests, so a few minutes hold enough of them
+  demo_max_output_tokens: 256
+
+benchmark:                        # `python -m autoscaler benchmark`
+  workers: 12                     # simulations run in parallel
+  # Each family is one policy run once per value of its knob (the setting that trades cost for
+  # latency), so every policy gets a whole cost-versus-latency curve, not one arbitrary point.
+  families:
+    - {name: "static",                     policy: static,     vary: {replicas: [1, 2, 3, 4, 6, 8, 12]}}
+    - {name: "CPU HPA",                    policy: hpa_cpu,    vary: {target_utilization_pct: [20, 30, 40, 50, 60, 70, 80]}}
+    - {name: "KEDA",                       policy: keda,       vary: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}}
+    - {name: "KEDA (60 s window)",         policy: keda,       vary: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}, fixed: {scale_down_window_s: 60}}
+    - {name: "EWMA-UCB",                   policy: ewma_ucb,   vary: {k: [0, 1, 2, 4, 8, 16]}}
+    - {name: "predictive (rate only)",     policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: rate}}
+    - {name: "predictive",                 policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: rate_length}}
+    - {name: "oracle",                     policy: oracle,     vary: {target_per_replica: [1.5, 2, 3, 4]}}
+
+unseen:                           # `python -m autoscaler unseen`: the trained models, unchanged, on later traffic
+  # Two later files of the same public trace, recorded after the 61 days we train and test on.
+  # The windows avoid outage days (file 2: day 77 and days 94-109 carry almost no traffic).
+  traces:
+    - {name: "file 2, days 78-91",   url: https://github.com/HPMLL/BurstGPT/releases/download/v2.0/BurstGPT_2.csv, path: data/BurstGPT_2.csv, days: [78, 92]}
+    - {name: "file 3, days 243-256", url: https://github.com/HPMLL/BurstGPT/releases/download/v2.0/BurstGPT_3.csv, path: data/BurstGPT_3.csv, days: [243, 257]}
+  families: ["CPU HPA", "KEDA", "predictive", "oracle"]

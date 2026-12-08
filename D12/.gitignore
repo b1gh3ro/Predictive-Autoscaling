@@ -1,0 +1,10 @@
+data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+results/benchmark/timeline_*.npz
+results/sensitivity/*/timeline_*.npz
+~$*
+node_modules/
+results/unseen/*/timeline_*.npz
