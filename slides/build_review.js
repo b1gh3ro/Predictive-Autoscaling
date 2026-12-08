@@ -134,7 +134,7 @@ pres.addSection({ title: section });
   s.addText("Problem · objectives · solution · architecture · approach · technologies · results so far",
             { x: M, y: 4.15, w: CW, h: 0.85, fontSize: 20, color: C.accent4, margin: 0, valign: "top", isTextBox: true });
   s.addText([{ text: "Team", options: { bold: true, color: C.accent3, breakLine: true } },
-             { text: "Mohammed Mujtabaa · Nanditha · Azmera · Mohammed Saad", options: { color: C.background1 } }],
+             { text: "Mohammed Mujtabaa · Nanditha Azmera · Mohammed Saad", options: { color: C.background1 } }],
             { x: M, y: 5.1, w: CW, h: 0.9, fontSize: 18, margin: 0, valign: "top", paraSpaceAfter: 4, isTextBox: true });
   s.addText("Docker · Kubernetes · llama.cpp · scikit-learn · BurstGPT traffic", { placeholder: "body" });
   s.addNotes("Introduce the team and the project in one sentence: we built an autoscaler that predicts how busy an AI chatbot service will be in the next minute and starts servers before the rush, instead of after it. This review answers five questions in order: what the problem is, what our objectives are, what our solution is, how we approached it and with which technologies, and what we have achieved so far.\n\nLikely question: what does autoscaling mean? Answer: automatically changing how many copies of a server are running, so there are enough when traffic is high and few when it is low.");
