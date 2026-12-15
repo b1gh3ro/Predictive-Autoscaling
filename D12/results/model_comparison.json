@@ -1,0 +1,46 @@
+{
+  "quantile": 0.9,
+  "test_rows": 167312,
+  "models": {
+    "next minute = now": {
+      "pinball": 1.4017902512786187,
+      "coverage": 0.12682891842784738,
+      "mean_over": 0.007657976075422442,
+      "mean_under": 1.5566938374123072,
+      "ms_per_forecast": 0.0,
+      "parameters": 0
+    },
+    "gradient-boosted trees (ours)": {
+      "pinball": 0.21098156550566513,
+      "coverage": 0.9150509228268146,
+      "mean_over": 1.3143132582310928,
+      "mean_under": 0.0883891552028399,
+      "ms_per_forecast": 0.08202209449882503,
+      "parameters": 12200
+    },
+    "linear": {
+      "pinball": 0.3441047731756645,
+      "coverage": 0.8612113894998565,
+      "mean_over": 2.206559635335641,
+      "mean_under": 0.1371653440467783,
+      "ms_per_forecast": 0.01043562500126427,
+      "parameters": 26
+    },
+    "MLP (2 x 64)": {
+      "pinball": 0.21204423819052373,
+      "coverage": 0.9050396863345128,
+      "mean_over": 1.2680897330653518,
+      "mean_under": 0.09470584987109845,
+      "ms_per_forecast": 0.030853917000058573,
+      "parameters": 5889
+    },
+    "LSTM (raw 15-min history)": {
+      "pinball": 0.21856561060259808,
+      "coverage": 0.9181110739217749,
+      "mean_over": 1.3702286523829403,
+      "mean_under": 0.0906030504047823,
+      "ms_per_forecast": 0.3596663539938163,
+      "parameters": 5025
+    }
+  }
+}

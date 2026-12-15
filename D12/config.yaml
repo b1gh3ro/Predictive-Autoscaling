@@ -46,13 +46,14 @@ forecast:
   max_leaf_nodes: 31
 
 policy:                           # the autoscaling policy to run, and each policy's settings
-  name: predictive                # static | hpa_cpu | keda | ewma_ucb | predictive | oracle
+  name: predictive                # static | hpa_cpu | keda | ewma_ucb | recent_max | predictive | oracle
   static:     {replicas: 2}
   hpa_cpu:    {target_utilization_pct: 70, scale_down_window_s: 300}
   keda:       {target_per_replica: 3, scale_down_window_s: 300}
   ewma_ucb:   {alpha: 0.3, k: 2.0, target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
   predictive: {features: rate_length, quantile: 0.9, target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
   oracle:     {target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
+  recent_max: {window_s: 120, margin: 1.33, target_per_replica: 3, scale_down_window_s: 60, control_period_s: 5}
 
 cluster:                          # the real Kubernetes cluster used by `python -m autoscaler demo`
   context: kind-pas               # kubectl context: the demo never touches any other cluster
@@ -80,6 +81,22 @@ benchmark:                        # `python -m autoscaler benchmark`
     - {name: "predictive (rate only)",     policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: rate}}
     - {name: "predictive",                 policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: rate_length}}
     - {name: "oracle",                     policy: oracle,     vary: {target_per_replica: [1.5, 2, 3, 4]}}
+
+ablations:                        # `python -m autoscaler ablations`: questions a reviewer asks, answered by runs
+  # Does KEDA do as well with a better-tuned scale-down wait? (300 s and 60 s are in the benchmark.)
+  # Where does our saving come from: our controller with KEDA's 300 s wait, and with 120 s.
+  families:
+    - {name: "KEDA (120 s window)",        policy: keda,       vary: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}, fixed: {scale_down_window_s: 120}}
+    - {name: "KEDA (180 s window)",        policy: keda,       vary: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}, fixed: {scale_down_window_s: 180}}
+    - {name: "KEDA (600 s window)",        policy: keda,       vary: {target_per_replica: [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]}, fixed: {scale_down_window_s: 600}}
+    - {name: "predictive (120 s window)",  policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {scale_down_window_s: 120}}
+    - {name: "predictive (300 s window)",  policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {scale_down_window_s: 300}}
+    # No machine learning: max load of the last 2 min + a margin, in our controller (same 60 s wait).
+    - {name: "recent max + margin",        policy: recent_max, vary: {margin: [0, 0.5, 1, 1.5, 2, 3, 4, 6, 8]}}
+    # Our controller with forecasters refitted on the inputs it really sees (python -m autoscaler train-live).
+    - {name: "predictive (live-trained)",  policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: rate_length_live}}
+    # The same, with a small neural network (MLP) as the forecaster (python -m autoscaler train-mlp).
+    - {name: "predictive MLP (live-trained)", policy: predictive, vary: {quantile: [0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99]}, fixed: {features: mlp_live}}
 
 unseen:                           # `python -m autoscaler unseen`: the trained models, unchanged, on later traffic
   # Two later files of the same public trace, recorded after the 61 days we train and test on.

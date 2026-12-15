@@ -174,6 +174,23 @@ class EwmaUcbPolicy(ForecastPolicy):
         return self.level + max(self.trend, 0.0) * self.steps_ahead + self.p.k * self.spread
 
 
+class RecentMaxPolicy(ForecastPolicy):
+    """A forecaster without training, the fairest simple rival: the highest load of the last
+    `window_s` seconds plus a fixed margin. Same controller as ours; only the forecast differs."""
+
+    def __init__(self, cfg, p):
+        super().__init__(p)
+        self.seen: list[tuple[float, int]] = []             # (scrape time, requests in the system)
+        self.last_scrape = None
+
+    def forecast_peak(self, obs: Observation) -> float:
+        if obs.scrape_s != self.last_scrape:
+            self.last_scrape = obs.scrape_s
+            self.seen.append((obs.scrape_s, obs.in_system))
+            self.seen = [(t, x) for t, x in self.seen if t > obs.scrape_s - self.p.window_s]
+        return max(x for _, x in self.seen) + self.p.margin
+
+
 class OraclePolicy(ForecastPolicy):
     def forecast_peak(self, obs: Observation) -> float:
         if obs.future_peak is None:
@@ -194,6 +211,8 @@ def build_policy(cfg):
         return PredictivePolicy(cfg, p)
     if name == "ewma_ucb":
         return EwmaUcbPolicy(cfg, p)
+    if name == "recent_max":
+        return RecentMaxPolicy(cfg, p)
     if name == "oracle":
         return OraclePolicy(p)
     raise SystemExit(f"unknown policy {name!r}")

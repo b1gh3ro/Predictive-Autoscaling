@@ -43,6 +43,8 @@ from autoscaler.simulator import demand, service_s
 from autoscaler.trace import Workload, load_days
 
 FEATURE_SETS = {"rate": False, "rate_length": True}    # name -> also uses the sequence-length features?
+# Models fitted on the inputs the controller really sees (live_training.py): name -> the feature formulas they use.
+LIVE_SETS = {"rate_length_live": "rate_length", "mlp_live": "rate_length"}
 COUNTERS = ("requests", "prompt_tokens", "completed", "generation_tokens")
 LONGEST_FIXED_WINDOW_S = 900                            # the longest window `_feature_columns` always uses
 
@@ -229,9 +231,10 @@ class FastTrees:
 class Forecaster:
     """A fitted model plus the recent history it needs, fed one Observation at a time."""
 
-    def __init__(self, cfg, feature_set: str, model):
+    def __init__(self, cfg, feature_set: str, model, predictor=None):
         check_windows(cfg)
-        self.cfg, self.feature_set, self.trees = cfg, feature_set, FastTrees(model)
+        # predictor: anything with predict_one(row) -> ratio; by default the fitted trees.
+        self.cfg, self.feature_set, self.trees = cfg, feature_set, predictor or FastTrees(model)
         self.step = cfg.metrics.scrape_interval_s
         self.rows = max(cfg.forecast.windows_s) // self.step + 1      # history needed by the longest window
         self.history = {key: [] for key in (*COUNTERS, "in_system")}
@@ -240,8 +243,8 @@ class Forecaster:
 
     @classmethod
     def load(cls, cfg, feature_set: str, quantile: float) -> Forecaster:
-        if feature_set not in FEATURE_SETS:
-            raise SystemExit(f"unknown feature set {feature_set!r} (available: {', '.join(FEATURE_SETS)})")
+        if feature_set not in FEATURE_SETS and feature_set not in LIVE_SETS:
+            raise SystemExit(f"unknown feature set {feature_set!r} (available: {', '.join([*FEATURE_SETS, *LIVE_SETS])})")
         path = model_path(cfg, feature_set, quantile)
         if not path.exists():
             raise SystemExit(f"no fitted forecaster at {path}\nrun: uv run python -m autoscaler train")
@@ -249,7 +252,11 @@ class Forecaster:
         if saved["fingerprint"] != _fingerprint(cfg):
             raise SystemExit(f"{path} was fitted with other settings (horizon, windows, scrape interval or "
                              "replica speed); run: uv run python -m autoscaler train")
-        return cls(cfg, feature_set, saved["model"])
+        if saved.get("kind") == "mlp":                   # a small neural network (mlp_forecaster.py)
+            from autoscaler.mlp_forecaster import MlpPredictor
+
+            return cls(cfg, LIVE_SETS[feature_set], None, MlpPredictor(saved))
+        return cls(cfg, LIVE_SETS.get(feature_set, feature_set), saved["model"])
 
     def predict(self, obs) -> float:
         """The forecast peak of requests in the system over the next horizon. It is recomputed

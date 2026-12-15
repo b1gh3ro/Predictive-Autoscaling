@@ -58,3 +58,18 @@ def test_our_controller_holds_replicas_for_its_window():
 def test_oracle_exists_only_in_the_simulator():
     with pytest.raises(SystemExit):
         policy("oracle").desired_replicas(obs())
+
+
+def test_recent_max_forecasts_the_highest_recent_load_plus_the_margin():
+    p = policy("recent_max", "policy.recent_max.margin=1", "policy.recent_max.window_s=120")
+    assert p.forecast_peak(obs(0, in_system=5)) == 6
+    assert p.forecast_peak(obs(60, in_system=2)) == 6             # 5 was seen 60 s ago: still counts
+    assert p.forecast_peak(obs(125, in_system=2)) == 3            # now older than the window
+
+
+def test_live_trained_forecasters_load_with_the_usual_feature_formulas():
+    from autoscaler import forecaster
+    if not forecaster.model_path(load_settings(), "rate_length_live", 0.9).exists():
+        pytest.skip("run: uv run python -m autoscaler train-live")
+    p = policy("predictive", "policy.predictive.features=rate_length_live")
+    assert p.forecaster.feature_set == "rate_length"

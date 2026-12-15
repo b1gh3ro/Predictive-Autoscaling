@@ -62,3 +62,17 @@ def test_pinball_loss_charges_misses_by_the_quantile():
     y = np.array([10.0])
     assert forecaster.pinball_loss(y, np.array([8.0]), 0.9) == pytest.approx(1.8)    # 2 too low, at 0.9 each
     assert forecaster.pinball_loss(y, np.array([12.0]), 0.9) == pytest.approx(0.2)   # 2 too high, at 0.1 each
+
+
+def test_mlp_predictor_is_two_relu_layers_and_stays_in_the_training_range():
+    import numpy as np
+
+    from autoscaler.mlp_forecaster import MlpPredictor
+
+    eye = np.eye(2)
+    saved = {"mean": np.zeros(2), "std": np.ones(2), "lo": -1.0, "hi": 1.0,
+             "layers": [(eye, np.zeros(2)), (eye, np.zeros(2)), (np.array([[1.0, 1.0]]), np.zeros(1))]}
+    p = MlpPredictor(saved)
+    assert p.predict_one(np.array([0.2, -5.0])) == 0.2          # ReLU drops the negative input
+    assert p.predict_one(np.array([np.nan, 0.3])) == 0.3        # missing becomes 0 after scaling
+    assert p.predict_one(np.array([4.0, 4.0])) == 1.0           # capped at the training range

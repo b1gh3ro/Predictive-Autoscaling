@@ -7,6 +7,11 @@
   report        the table and charts again, from the saved benchmark
   sensitivity   SIMULATED: the benchmark for replicas that start in 10, 50 and 120 s (~15 min)
   unseen        SIMULATED: the trained models, unchanged, on two later traffic files (~20 min)
+  ablations     SIMULATED: KEDA with other scale-down waits; ours with KEDA's wait  (~5 min)
+  compare-models  the forecast from linear, MLP and LSTM models against ours (needs: uv sync --extra deep)
+  train-live    SIMULATED: refit the forecasters on the inputs the controller really sees (after train)
+  train-mlp     the same, with a small neural network instead of trees (needs: uv sync --extra deep)
+  robustness    SIMULATED: the final contenders with two more seeds and on unseen traffic (~30 min)
   demo          REAL: run a policy on the Kubernetes cluster for a few minutes       (see kubernetes/README.md)
 """
 
@@ -130,6 +135,45 @@ def cmd_unseen(cfg, args) -> None:
                   f"predictive {show(ours)} ({saving}), oracle {show(r['oracle'][level])}")
 
 
+def cmd_ablations(cfg, args) -> None:
+    """Questions a reviewer asks, answered by runs: would KEDA do as well with a better-tuned
+    scale-down wait, and how much of our saving is the forecast rather than the shorter wait?
+    Same test days and method as the benchmark; the benchmark's own rows are reused, not rerun."""
+    from autoscaler import benchmark
+
+    runs = benchmark.run_benchmark(cfg, args.set, benchmark.RESULTS / "ablations", cfg.ablations.families)
+    table = benchmark.equal_slo_table(benchmark.load_runs(benchmark.RESULTS / "benchmark") + runs)
+    (benchmark.RESULTS / "ablations.json").write_text(json.dumps(table, indent=2) + "\n")
+    show = lambda v: f"{v:.0f}" if v is not None else "not reached"   # noqa: E731
+    print("\nSIMULATED. Replica-hours at equal SLO attainment (97% / 98% / 99%):")
+    for name, costs in table.items():
+        print(f"  {name:28s} " + " / ".join(show(v) for v in costs.values()))
+
+
+def cmd_compare_models(cfg, args) -> None:
+    from autoscaler import benchmark, model_comparison
+
+    model_comparison.run(cfg, benchmark.RESULTS)
+
+
+def cmd_train_live(cfg, args) -> None:
+    from autoscaler import live_training
+
+    live_training.train(cfg, args.set)
+
+
+def cmd_train_mlp(cfg, args) -> None:
+    from autoscaler import mlp_forecaster
+
+    mlp_forecaster.train(cfg, args.set)
+
+
+def cmd_robustness(cfg, args) -> None:
+    from autoscaler import robustness
+
+    robustness.run(cfg, args.set)
+
+
 def cmd_fetch_trace(cfg, args) -> None:
     from autoscaler.trace import fetch_trace
 
@@ -147,7 +191,7 @@ def main() -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     commands = {"fetch-trace": cmd_fetch_trace, "train": cmd_train, "simulate": cmd_simulate,
-                "benchmark": cmd_benchmark, "report": cmd_report, "sensitivity": cmd_sensitivity, "unseen": cmd_unseen, "demo": cmd_demo}
+                "benchmark": cmd_benchmark, "report": cmd_report, "sensitivity": cmd_sensitivity, "unseen": cmd_unseen, "ablations": cmd_ablations, "compare-models": cmd_compare_models, "train-live": cmd_train_live, "train-mlp": cmd_train_mlp, "robustness": cmd_robustness, "demo": cmd_demo}
     for name, fn in commands.items():
         p = sub.add_parser(name)
         p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
